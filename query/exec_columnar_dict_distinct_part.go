@@ -78,6 +78,10 @@ const (
 	dictDistinctSkewMinBytesPerShard = 128 << 10
 	dictDistinctSkewMinVals          = 1024
 	dictDistinctSkewMaxShards        = 64
+
+	// Minimum MaxMemoryBytes required before Phase-1 spill to disk activates.
+	// Smaller budgets fail closed with ErrMemoryLimitExceeded directly.
+	dictDistinctMinSpillBudget = int64(32 << 10)
 )
 
 var dictDistinctPairSetPool sync.Pool // *pairFlatSet
@@ -124,12 +128,15 @@ var (
 	dictDistinctPartExecHits               atomic.Int64
 	dictDistinctPartLastNumParts           atomic.Int64
 	dictDistinctPartLastInitWorkers        atomic.Int64
+	dictDistinctPartSpillEvents            atomic.Int64
 	dictDistinctPhase2SkewForceDisable     atomic.Bool
 	dictDistinctPhase2SkewMinBytesOverride atomic.Int64
 	dictDistinctPhase2SkewLastShardedParts atomic.Int64
 	dictDistinctPhase2SkewLastMaxShards    atomic.Int64
 	dictDistinctPhase2SkewOOMFallbacks     atomic.Int64
 	dictDistinctPhase2SkewInjectShardOOM   atomic.Bool
+	dictDistinctPhase2SpillInjectRetryOOM  atomic.Bool
+	dictDistinctPhase2SpillOOMRetries      atomic.Int64
 	dictDistinctPhase2SkewOnMerge          atomic.Pointer[func(partIdx, shard int)]
 )
 
@@ -3341,7 +3348,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 
 	numParts, partShift := chooseDictDistinctParts(workers, maxMem)
 	pressureWatermark := (maxMem * 3) / 4
+	spillWatermark := (maxMem * 7) / 8
 	tinyBudget := maxMem > 0 && maxMem < 1<<20
+	allowSpill := maxMem >= dictDistinctMinSpillBudget
 
 	var preFilter *columnarPreFilterSpec
 	useLazyDictLike := hasFastFilter && !sameColDictFilter && !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter)
@@ -3419,7 +3428,125 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		workerCompTbls   = make([]*dictDistinctPhase2Table, phase1Workers)
 		workerCompSets   = make([]*pairFlatSet, phase1Workers)
 		workerCompSetMem = make([]int64, phase1Workers)
+
+		spillStoreMu     sync.Mutex
+		spillStorePtr    atomic.Pointer[dictEvalSpillStore]
+		spilledPartRecs  []atomic.Int64
+		spilledPartVals  []atomic.Int64
+		spilledPartBytes []atomic.Int64
+		spillRequested   atomic.Bool
+		workerMu         = make([]sync.Mutex, phase1Workers)
 	)
+	getOrCreateSpillStore := func() *dictEvalSpillStore {
+		if s := spillStorePtr.Load(); s != nil {
+			return s
+		}
+		spillStoreMu.Lock()
+		defer spillStoreMu.Unlock()
+		if s := spillStorePtr.Load(); s != nil {
+			return s
+		}
+		spilledPartRecs = make([]atomic.Int64, numParts)
+		spilledPartVals = make([]atomic.Int64, numParts)
+		spilledPartBytes = make([]atomic.Int64, numParts)
+		s := newDictEvalSpillStore(numParts, maxMem, &curMem, &peakMem, "")
+		spillStorePtr.Store(s)
+		return s
+	}
+	spillWorkerPart := func(wp *dictDistinctWorkerParts, pi int) (int64, error) {
+		if wp == nil {
+			return 0, nil
+		}
+		pb := &wp.parts[pi]
+		if pb.recCount == 0 {
+			return 0, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		s := getOrCreateSpillStore()
+		var recsSpilled, bytesSpilled int64
+		for ci := range pb.chunks {
+			ch := &pb.chunks[ci]
+			if ch.recs > 0 && len(ch.data) > 0 {
+				if err := s.AppendChunk(pi, ch.data, ch.recs); err != nil {
+					return 0, err
+				}
+				recsSpilled += int64(ch.recs)
+				bytesSpilled += int64(len(ch.data))
+			}
+		}
+		if pb.curRecs > 0 && len(pb.buf) > 0 {
+			if err := s.AppendChunk(pi, pb.buf, pb.curRecs); err != nil {
+				return 0, err
+			}
+			recsSpilled += int64(pb.curRecs)
+			bytesSpilled += int64(len(pb.buf))
+		}
+		if recsSpilled > 0 {
+			spilledPartRecs[pi].Add(recsSpilled)
+			spilledPartVals[pi].Add(int64(pb.valCount))
+			spilledPartBytes[pi].Add(bytesSpilled)
+			dictDistinctPartSpillEvents.Add(1)
+		}
+		freed := pb.accounted
+		pb.releaseAll(&curMem)
+		return freed, nil
+	}
+	spillWorkerParts := func(wp *dictDistinctWorkerParts) (int64, error) {
+		if wp == nil {
+			return 0, nil
+		}
+		var totalFreed int64
+		for pi := 0; pi < numParts; pi++ {
+			if wp.parts[pi].recCount == 0 {
+				continue
+			}
+			freed, err := spillWorkerPart(wp, pi)
+			if err != nil {
+				return totalFreed, err
+			}
+			totalFreed += freed
+		}
+		if s := spillStorePtr.Load(); s != nil && maxMem > 0 && curMem.Load() >= spillWatermark {
+			if err := s.DropWriterBuffers(); err != nil {
+				return totalFreed, err
+			}
+		}
+		return totalFreed, nil
+	}
+	var releaseComp, releaseScratch func(w int)
+	spillIdlePeersAndDrop := func(selfID int) error {
+		if !allowSpill {
+			return nil
+		}
+		spillRequested.Store(true)
+		for other := 0; other < phase1Workers; other++ {
+			if other == selfID {
+				continue
+			}
+			if !workerMu[other].TryLock() {
+				continue
+			}
+			_, serr := spillWorkerParts(workerParts[other])
+			if releaseComp != nil {
+				releaseComp(other)
+			}
+			if releaseScratch != nil {
+				releaseScratch(other)
+			}
+			workerMu[other].Unlock()
+			if serr != nil {
+				return serr
+			}
+		}
+		if s := spillStorePtr.Load(); s != nil {
+			if derr := s.DropWriterBuffers(); derr != nil {
+				return derr
+			}
+		}
+		return nil
+	}
 	if preFilter != nil {
 		preFilter.setMemoryBudget(&curMem, maxMem)
 		defer preFilter.release()
@@ -3491,7 +3618,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		return wp
 	}
 
-	releaseComp := func(w int) {
+	releaseComp = func(w int) {
 		if t := workerCompTbls[w]; t != nil {
 			if t.accounted > 0 {
 				curMem.Add(-t.accounted)
@@ -3506,7 +3633,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		}
 	}
 
-	releaseScratch := func(w int) {
+	releaseScratch = func(w int) {
 		if sc := workerScratches[w]; sc != nil {
 			if sc.accounted > 0 {
 				curMem.Add(-sc.accounted)
@@ -3518,6 +3645,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	}
 
 	defer func() {
+		if s := spillStorePtr.Load(); s != nil {
+			s.Close()
+		}
 		for w := 0; w < phase1Workers; w++ {
 			releaseScratch(w)
 			releaseComp(w)
@@ -3607,12 +3737,20 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			}
 			if err := compactOne(pi); err != nil {
 				releaseComp(w)
+				if allowSpill && errors.Is(err, ErrMemoryLimitExceeded) {
+					_, serr := spillWorkerParts(wp)
+					return serr
+				}
 				return err
 			}
 		}
 		if skipPart >= 0 {
 			if err := compactOne(skipPart); err != nil {
 				releaseComp(w)
+				if allowSpill && errors.Is(err, ErrMemoryLimitExceeded) {
+					_, serr := spillWorkerParts(wp)
+					return serr
+				}
 				return err
 			}
 		}
@@ -3671,6 +3809,27 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				wantCap = chooseNextDictSlabCap(len(pb.chunks), cap(pb.buf), recSize, minSlabCap, maxSlabCap, maxMem, curVal)
 				proj = pb.projectedBytesAfterAppend(recSize, wantCap)
 				if proj > pb.accounted && curVal+(proj-pb.accounted) > maxMem {
+					if allowSpill {
+						if _, err := spillWorkerParts(wp); err != nil {
+							return nil, 0, err
+						}
+						if err := spillIdlePeersAndDrop(w); err != nil {
+							return nil, 0, err
+						}
+						curVal = curMem.Load()
+						wantCap = chooseNextDictSlabCap(len(pb.chunks), cap(pb.buf), recSize, minSlabCap, maxSlabCap, maxMem, curVal)
+						if wantCap < recSize {
+							wantCap = recSize
+						}
+						proj = pb.projectedBytesAfterAppend(recSize, wantCap)
+						if proj > pb.accounted && curVal+(proj-pb.accounted) > maxMem && wantCap > recSize {
+							wantCap = recSize
+							proj = pb.projectedBytesAfterAppend(recSize, wantCap)
+						}
+						if proj <= pb.accounted || curVal+(proj-pb.accounted) <= maxMem {
+							return pb, wantCap, nil
+						}
+					}
 					return nil, 0, ErrMemoryLimitExceeded
 				}
 			}
@@ -3684,7 +3843,16 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			delta := curBytes - pb.accounted
 			if !tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
 				if err := compactAllWorkerParts(w, wp, partIdx); err != nil {
+					if allowSpill && errors.Is(err, ErrMemoryLimitExceeded) {
+						_, serr := spillWorkerParts(wp)
+						return serr
+					}
 					return err
+				}
+				if allowSpill && maxMem > 0 && curMem.Load() >= spillWatermark {
+					if _, serr := spillWorkerParts(wp); serr != nil {
+						return serr
+					}
 				}
 				return nil
 			}
@@ -3775,6 +3943,29 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		}
 		if batch.Rows == 0 {
 			return nil
+		}
+		if allowSpill {
+			workerMu[workerID].Lock()
+			defer func() {
+				if spillRequested.Load() {
+					if releaseComp != nil {
+						releaseComp(workerID)
+					}
+					if releaseScratch != nil {
+						releaseScratch(workerID)
+					}
+				}
+				workerMu[workerID].Unlock()
+			}()
+			if spillRequested.Load() {
+				if curMem.Load() < maxMem/2 {
+					spillRequested.Store(false)
+				} else if wp := workerParts[workerID]; wp != nil {
+					if _, serr := spillWorkerParts(wp); serr != nil {
+						return serr
+					}
+				}
+			}
 		}
 
 		if !schemaReady.Load() {
@@ -4619,8 +4810,27 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			sc.activeCodes = activeCodes
 			sc.valNodes = valNodes
 			if curB := sc.approxBytes(); curB > sc.accounted {
-				if !tryReserveAtomicMem(&curMem, &peakMem, curB-sc.accounted, maxMem) {
-					return ErrMemoryLimitExceeded
+				need := curB - sc.accounted
+				if !tryReserveAtomicMem(&curMem, &peakMem, need, maxMem) {
+					okReserved := false
+					if allowSpill {
+						for attempt := 0; attempt < 4 && !okReserved; attempt++ {
+							if _, serr := spillWorkerParts(wp); serr != nil {
+								return serr
+							}
+							if serr := spillIdlePeersAndDrop(workerID); serr != nil {
+								return serr
+							}
+							if tryReserveAtomicMem(&curMem, &peakMem, need, maxMem) {
+								okReserved = true
+								break
+							}
+							runtime.Gosched()
+						}
+					}
+					if !okReserved {
+						return ErrMemoryLimitExceeded
+					}
 				}
 				sc.accounted = curB
 			}
@@ -4991,6 +5201,31 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		}
 	}
 
+	spillStore := spillStorePtr.Load()
+	if spillStore != nil {
+		// Flush remaining in-memory Phase-1 rows for every spilled partition
+		// (so Phase 2 reads them cleanly from disk with no live pairSet state
+		// populated before ForEachChunk reserves its read buffer), and flush
+		// unspilled partitions too when Phase 2 needs RAM headroom.
+		flushAll := maxMem > 0 && curMem.Load() > maxMem/2
+		for w := 0; w < phase1Workers; w++ {
+			wp := workerParts[w]
+			if wp == nil {
+				continue
+			}
+			for pi := 0; pi < numParts; pi++ {
+				if wp.parts[pi].recCount > 0 && (flushAll || spillStore.HasSpilled(pi)) {
+					if _, err := spillWorkerPart(wp, pi); err != nil {
+						return nil, true, err
+					}
+				}
+			}
+		}
+		if err := spillStore.SealForRead(); err != nil {
+			return nil, true, err
+		}
+	}
+
 	var initWorkers int64
 	for w := 0; w < phase1Workers; w++ {
 		if workerParts[w] != nil {
@@ -5030,6 +5265,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			recs += pb.recCount
 			vals += pb.valCount
 			bytesSum += pb.totalBytes
+		}
+		if spillStore != nil {
+			recs += int(spilledPartRecs[pi].Load())
+			vals += int(spilledPartVals[pi].Load())
+			bytesSum += int(spilledPartBytes[pi].Load())
 		}
 		if recs > 0 {
 			nonEmptyParts[nonEmptyCount] = pi
@@ -5107,7 +5347,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		maxShards    = 1
 		totalTasks   = nonEmptyCount
 	)
-	if numSib == 0 && workers > 1 && !useUnorderedLimit && !tinyBudget && !dictDistinctPhase2SkewForceDisable.Load() {
+	if spillStore == nil && numSib == 0 && workers > 1 && !useUnorderedLimit && !tinyBudget && !dictDistinctPhase2SkewForceDisable.Load() {
 		minSkewBytes := int64(dictDistinctSkewMinPartBytes)
 		hasOverride := false
 		if ov := dictDistinctPhase2SkewMinBytesOverride.Load(); ov > 0 {
@@ -5162,6 +5402,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	}
 
 	phase2Workers := workers
+	if spillStore != nil && maxMem > 0 && (tinyBudget || curMem.Load() > maxMem/2) {
+		phase2Workers = 1
+	}
 	if totalTasks < phase2Workers {
 		phase2Workers = totalTasks
 	}
@@ -5733,70 +5976,195 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				}
 			}
 
-			// Stream every worker's chunked slabs for partition pi zero-copy into tbl.
-			for w := 0; w < phase1Workers; w++ {
-				wp := workerParts[w]
-				if wp == nil {
-					continue
-				}
-				pb := &wp.parts[pi]
-				if pb.recCount == 0 {
-					continue
-				}
-				for ci := range pb.chunks {
-					ch := &pb.chunks[ci]
-					if ch.recs == 0 {
+			// Stream every worker's chunks for partition pi into tbl.
+			// Unspilled partitions use zero-copy references into pooled Phase-1 slabs.
+			// Spilled partitions copy keys into tbl.keyArena via consumeFlatBuf so
+			// in-memory slabs can be released immediately before reading spill files.
+			partSpilled := spillStore != nil && spillStore.HasSpilled(pi)
+			if partSpilled {
+				for w := 0; w < phase1Workers; w++ {
+					wp := workerParts[w]
+					if wp == nil {
 						continue
 					}
-					cIdx := uint32(len(tbl.zeroCopyChunks))
-					tbl.zeroCopyChunks = append(tbl.zeroCopyChunks, ch.data)
-					safe, cerr := tbl.consumeChunkZeroCopy(
-						cIdx, ch.data, ch.recs, p.siblingAggs, lockedSibKinds, sem,
-						set, &setReady, setInitCap, &setHeld,
-						maxMem, &curMem, &peakMem,
-					)
-					if cerr != nil {
-						if deferOOM && errors.Is(cerr, ErrMemoryLimitExceeded) {
-							clear(tbl.zeroCopyChunks)
-							tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
-							tbl.reset()
-							releaseWorkerSet()
-							queueRetryPart(pi)
-							return true
+					pb := &wp.parts[pi]
+					if pb.recCount == 0 {
+						continue
+					}
+					for ci := range pb.chunks {
+						ch := &pb.chunks[ci]
+						if ch.recs == 0 {
+							continue
 						}
-						setPhase2Err(cerr)
-						return false
+						if err := ctx.Err(); err != nil {
+							setPhase2Err(err)
+							return false
+						}
+						if cancelPhase2.Load() {
+							return false
+						}
+						safe, cerr := tbl.consumeFlatBuf(
+							ch.data, ch.recs, p.siblingAggs, lockedSibKinds, sem,
+							set, &setReady, setInitCap, &setHeld,
+							maxMem, &curMem, &peakMem,
+						)
+						if cerr != nil {
+							setPhase2Err(cerr)
+							return false
+						}
+						if !safe {
+							phase2Fallback.Store(true)
+							cancelPhase2.Store(true)
+							return false
+						}
 					}
-					if !safe {
-						phase2Fallback.Store(true)
-						cancelPhase2.Store(true)
-						return false
+					if pb.curRecs > 0 {
+						if err := ctx.Err(); err != nil {
+							setPhase2Err(err)
+							return false
+						}
+						if cancelPhase2.Load() {
+							return false
+						}
+						safe, cerr := tbl.consumeFlatBuf(
+							pb.buf, pb.curRecs, p.siblingAggs, lockedSibKinds, sem,
+							set, &setReady, setInitCap, &setHeld,
+							maxMem, &curMem, &peakMem,
+						)
+						if cerr != nil {
+							setPhase2Err(cerr)
+							return false
+						}
+						if !safe {
+							phase2Fallback.Store(true)
+							cancelPhase2.Store(true)
+							return false
+						}
 					}
+					pb.releaseAll(&curMem)
 				}
-				if pb.curRecs > 0 {
-					cIdx := uint32(len(tbl.zeroCopyChunks))
-					tbl.zeroCopyChunks = append(tbl.zeroCopyChunks, pb.buf)
-					safe, cerr := tbl.consumeChunkZeroCopy(
-						cIdx, pb.buf, pb.curRecs, p.siblingAggs, lockedSibKinds, sem,
-						set, &setReady, setInitCap, &setHeld,
-						maxMem, &curMem, &peakMem,
-					)
-					if cerr != nil {
-						if deferOOM && errors.Is(cerr, ErrMemoryLimitExceeded) {
-							clear(tbl.zeroCopyChunks)
-							tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
-							tbl.reset()
-							releaseWorkerSet()
-							queueRetryPart(pi)
-							return true
+
+				var spillScratch []byte
+				enteredFn := false
+				readSpill := func() error {
+					return spillStore.ForEachChunk(ctx, pi, &spillScratch, func(chunk []byte, recs int) error {
+						enteredFn = true
+						if cancelPhase2.Load() {
+							return errUnnestEarlyStop
 						}
-						setPhase2Err(cerr)
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						safe, cerr := tbl.consumeFlatBuf(
+							chunk, recs, p.siblingAggs, lockedSibKinds, sem,
+							set, &setReady, setInitCap, &setHeld,
+							maxMem, &curMem, &peakMem,
+						)
+						if cerr != nil {
+							return cerr
+						}
+						if !safe {
+							phase2Fallback.Store(true)
+							cancelPhase2.Store(true)
+							return errUnnestEarlyStop
+						}
+						return nil
+					})
+				}
+				rerr := readSpill()
+				if !enteredFn && !setReady && errors.Is(rerr, ErrMemoryLimitExceeded) && setHeld > 0 {
+					releaseWorkerSet()
+					rerr = readSpill()
+				}
+				if rerr == nil && deferOOM && dictDistinctPhase2SpillInjectRetryOOM.Swap(false) {
+					rerr = ErrMemoryLimitExceeded
+				}
+				if rerr != nil {
+					if errors.Is(rerr, errUnnestEarlyStop) {
 						return false
 					}
-					if !safe {
-						phase2Fallback.Store(true)
-						cancelPhase2.Store(true)
-						return false
+					if deferOOM && errors.Is(rerr, ErrMemoryLimitExceeded) {
+						dictDistinctPhase2SpillOOMRetries.Add(1)
+						clear(tbl.zeroCopyChunks)
+						tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
+						if tbl.accounted > 0 {
+							curMem.Add(-tbl.accounted)
+							tbl.accounted = 0
+						}
+						releaseDictDistinctPhase2Table(tbl)
+						tbl = nil
+						releaseWorkerSet()
+						queueRetryPart(pi)
+						return true
+					}
+					setPhase2Err(rerr)
+					return false
+				}
+			} else {
+				for w := 0; w < phase1Workers; w++ {
+					wp := workerParts[w]
+					if wp == nil {
+						continue
+					}
+					pb := &wp.parts[pi]
+					if pb.recCount == 0 {
+						continue
+					}
+					for ci := range pb.chunks {
+						ch := &pb.chunks[ci]
+						if ch.recs == 0 {
+							continue
+						}
+						cIdx := uint32(len(tbl.zeroCopyChunks))
+						tbl.zeroCopyChunks = append(tbl.zeroCopyChunks, ch.data)
+						safe, cerr := tbl.consumeChunkZeroCopy(
+							cIdx, ch.data, ch.recs, p.siblingAggs, lockedSibKinds, sem,
+							set, &setReady, setInitCap, &setHeld,
+							maxMem, &curMem, &peakMem,
+						)
+						if cerr != nil {
+							if deferOOM && errors.Is(cerr, ErrMemoryLimitExceeded) {
+								clear(tbl.zeroCopyChunks)
+								tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
+								tbl.reset()
+								releaseWorkerSet()
+								queueRetryPart(pi)
+								return true
+							}
+							setPhase2Err(cerr)
+							return false
+						}
+						if !safe {
+							phase2Fallback.Store(true)
+							cancelPhase2.Store(true)
+							return false
+						}
+					}
+					if pb.curRecs > 0 {
+						cIdx := uint32(len(tbl.zeroCopyChunks))
+						tbl.zeroCopyChunks = append(tbl.zeroCopyChunks, pb.buf)
+						safe, cerr := tbl.consumeChunkZeroCopy(
+							cIdx, pb.buf, pb.curRecs, p.siblingAggs, lockedSibKinds, sem,
+							set, &setReady, setInitCap, &setHeld,
+							maxMem, &curMem, &peakMem,
+						)
+						if cerr != nil {
+							if deferOOM && errors.Is(cerr, ErrMemoryLimitExceeded) {
+								clear(tbl.zeroCopyChunks)
+								tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
+								tbl.reset()
+								releaseWorkerSet()
+								queueRetryPart(pi)
+								return true
+							}
+							setPhase2Err(cerr)
+							return false
+						}
+						if !safe {
+							phase2Fallback.Store(true)
+							cancelPhase2.Store(true)
+							return false
+						}
 					}
 				}
 			}
@@ -5805,7 +6173,16 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			if oomDeferred {
 				clear(tbl.zeroCopyChunks)
 				tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
-				tbl.reset()
+				if partSpilled {
+					if tbl.accounted > 0 {
+						curMem.Add(-tbl.accounted)
+						tbl.accounted = 0
+					}
+					releaseDictDistinctPhase2Table(tbl)
+					tbl = nil
+				} else {
+					tbl.reset()
+				}
 				releaseWorkerSet()
 				queueRetryPart(pi)
 				return true
@@ -5815,6 +6192,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			}
 			clear(tbl.zeroCopyChunks)
 			tbl.zeroCopyChunks = tbl.zeroCopyChunks[:0]
+			if partSpilled {
+				spillStore.ReleasePartition(pi)
+			}
 			releasePartitionSlabs(pi, skippedUnordered)
 			return true
 		}
@@ -6085,6 +6465,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			}
 		} else {
 			deferOOM := hasShardedTasks && maxMem > 0
+			deferSpillOOM := spillStore != nil && maxMem > 0 && phase2Workers > 1
 			for {
 				if cancelPhase2.Load() {
 					return
@@ -6098,7 +6479,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						setPhase2Err(err)
 						return
 					}
-					if !runSinglePartition(nonEmptyParts[idx], false) {
+					if !runSinglePartition(nonEmptyParts[idx], deferSpillOOM) {
 						return
 					}
 					continue
@@ -6336,9 +6717,10 @@ const (
 )
 
 var (
-	dictDistinctStrPartExecHits atomic.Int64
-	strDistinct128SetPool       sync.Pool // *strDistinct128Set
-	strDistinctScratchPool      sync.Pool // *strDistinctBatchScratch
+	dictDistinctStrPartExecHits    atomic.Int64
+	dictDistinctStrPartSpillEvents atomic.Int64
+	strDistinct128SetPool          sync.Pool // *strDistinct128Set
+	strDistinctScratchPool         sync.Pool // *strDistinctBatchScratch
 )
 
 type strDistinctRec struct {
@@ -6470,6 +6852,11 @@ func (s *strDistinct128Set) growCharged(maxMem int64, curMem, peakMem *atomic.In
 }
 
 func (s *strDistinct128Set) insertCharged(gid uint32, hLo, hHi uint64, maxMem int64, curMem, peakMem *atomic.Int64, heldBytes *int64) (bool, error) {
+	if len(s.tags) == 0 {
+		if err := s.growCharged(maxMem, curMem, peakMem, heldBytes); err != nil {
+			return false, err
+		}
+	}
 	tag := uint8(hHi >> 56)
 	if tag == 0 {
 		tag = 1
@@ -6777,6 +7164,71 @@ func (pb *strDistinctPartBuf) compactInPlace(
 	return nil
 }
 
+func ensureStrSpillTmpBuf(
+	wantRecs int,
+	tmp *[]byte,
+	tmpHeld *int64,
+	stackRec []byte,
+	dropWriters func() error,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) ([]byte, int, error) {
+	if wantRecs < 1 {
+		wantRecs = 1
+	}
+	if maxMem <= 0 {
+		need := wantRecs * strDistinctRecBytes
+		if cap(*tmp) < need {
+			*tmp = make([]byte, need)
+		} else {
+			*tmp = (*tmp)[:need]
+		}
+		return *tmp, wantRecs, nil
+	}
+	if int64(wantRecs)*strDistinctRecBytes <= *tmpHeld {
+		*tmp = (*tmp)[:wantRecs*strDistinctRecBytes]
+		return *tmp, wantRecs, nil
+	}
+	// Release old scratch charge before reserving a smaller or larger frame.
+	if *tmpHeld > 0 {
+		curMem.Add(-*tmpHeld)
+		*tmpHeld = 0
+		*tmp = nil
+	}
+	for _, recs := range []int{wantRecs, wantRecs / 2, 16, 4, 1} {
+		if recs < 1 || recs > wantRecs {
+			continue
+		}
+		need := int64(recs) * strDistinctRecBytes
+		if tryReserveAtomicMem(curMem, peakMem, need, maxMem) {
+			*tmpHeld = need
+			*tmp = make([]byte, need)
+			return *tmp, recs, nil
+		}
+	}
+	if dropWriters != nil {
+		if err := dropWriters(); err != nil {
+			return nil, 0, err
+		}
+	}
+	avail := maxMem - curMem.Load()
+	recs := int(avail / strDistinctRecBytes)
+	if recs > wantRecs {
+		recs = wantRecs
+	}
+	if recs >= 1 {
+		need := int64(recs) * strDistinctRecBytes
+		if tryReserveAtomicMem(curMem, peakMem, need, maxMem) {
+			*tmpHeld = need
+			*tmp = make([]byte, need)
+			return *tmp, recs, nil
+		}
+	}
+	// Fall back to a zero-alloc 24-byte stack frame so spilling can always
+	// make forward progress and free memory even at 100% budget.
+	return stackRec[:strDistinctRecBytes], 1, nil
+}
+
 func dictColBytesAt(col *collections.ProjectedColumnSlice, code int64) ([]byte, bool) {
 	if col.DictBytes != nil {
 		if code < 0 || int(code) >= len(col.DictBytes) {
@@ -6818,7 +7270,15 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 	phase1Workers := phase1ScatterWorkers(workers)
 	numParts, partShift := chooseDictDistinctParts(workers, maxMem)
 	pressureWatermark := (maxMem * 3) / 4
+	spillWatermark := (maxMem * 7) / 8
 	tinyBudget := maxMem > 0 && maxMem < 1<<20
+	allowSpill := maxMem >= dictDistinctMinSpillBudget
+	spillChunkMaxRecs := strDistinctMaxChunkRecs
+	if maxMem > 0 {
+		if capByMem := int((maxMem / 32) / strDistinctRecBytes); capByMem < spillChunkMaxRecs {
+			spillChunkMaxRecs = max(capByMem, 1)
+		}
+	}
 
 	minRecs := strDistinctMinChunkRecs
 	maxRecs := strDistinctMaxChunkRecs
@@ -6908,7 +7368,144 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 		workerParts          = make([][]strDistinctPartBuf, phase1Workers)
 		workerCompSets       = make([]*strDistinct128Set, phase1Workers)
 		workerCompSetHeld    = make([]int64, phase1Workers)
+
+		spillStoreMu    sync.Mutex
+		spillStorePtr   atomic.Pointer[dictEvalSpillStore]
+		spilledPartRecs []atomic.Int64
+		spillRequested  atomic.Bool
+		workerMu        = make([]sync.Mutex, phase1Workers)
 	)
+	getOrCreateSpillStore := func() *dictEvalSpillStore {
+		if s := spillStorePtr.Load(); s != nil {
+			return s
+		}
+		spillStoreMu.Lock()
+		defer spillStoreMu.Unlock()
+		if s := spillStorePtr.Load(); s != nil {
+			return s
+		}
+		spilledPartRecs = make([]atomic.Int64, numParts)
+		s := newDictEvalSpillStore(numParts, maxMem, &curMem, &peakMem, "")
+		spillStorePtr.Store(s)
+		return s
+	}
+	spillStrPart := func(w int, pb *strDistinctPartBuf, pi int) error {
+		if pb.recCount == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s := getOrCreateSpillStore()
+		var tmp []byte
+		var tmpHeld int64
+		var stackRec [strDistinctRecBytes]byte
+		defer func() {
+			if tmpHeld > 0 {
+				curMem.Add(-tmpHeld)
+				tmpHeld = 0
+			}
+			tmp = nil
+		}()
+		ensureTmp := func(wantRecs int) ([]byte, int, error) {
+			return ensureStrSpillTmpBuf(wantRecs, &tmp, &tmpHeld, stackRec[:], s.DropWriterBuffers, maxMem, &curMem, &peakMem)
+		}
+		flushRecs := func(recs []strDistinctRec) error {
+			for off := 0; off < len(recs); {
+				rem := len(recs) - off
+				if rem > spillChunkMaxRecs {
+					rem = spillChunkMaxRecs
+				}
+				dst, gotRecs, terr := ensureTmp(rem)
+				if terr != nil {
+					return terr
+				}
+				if gotRecs > rem {
+					gotRecs = rem
+				}
+				batch := recs[off : off+gotRecs]
+				for i, rec := range batch {
+					base := i * strDistinctRecBytes
+					binary.LittleEndian.PutUint32(dst[base:base+4], uint32(w))
+					binary.LittleEndian.PutUint32(dst[base+4:base+8], rec.groupID)
+					binary.LittleEndian.PutUint64(dst[base+8:base+16], rec.hLo)
+					binary.LittleEndian.PutUint64(dst[base+16:base+24], rec.hHi)
+				}
+				if err := s.AppendChunk(pi, dst[:len(batch)*strDistinctRecBytes], len(batch)); err != nil {
+					return err
+				}
+				spilledPartRecs[pi].Add(int64(len(batch)))
+				off += gotRecs
+			}
+			return nil
+		}
+		for _, ch := range pb.chunks {
+			if len(ch) > 0 {
+				if err := flushRecs(ch); err != nil {
+					return err
+				}
+			}
+		}
+		if len(pb.buf) > 0 {
+			if err := flushRecs(pb.buf); err != nil {
+				return err
+			}
+		}
+		dictDistinctStrPartSpillEvents.Add(1)
+		pb.releaseAll(&curMem)
+		return nil
+	}
+	spillAllStrWorkerParts := func(w int, wp []strDistinctPartBuf) error {
+		if wp == nil {
+			return nil
+		}
+		spilledAny := false
+		for pi := 0; pi < numParts; pi++ {
+			if wp[pi].recCount == 0 {
+				continue
+			}
+			if err := spillStrPart(w, &wp[pi], pi); err != nil {
+				return err
+			}
+			spilledAny = true
+		}
+		if s := spillStorePtr.Load(); s != nil && maxMem > 0 && curMem.Load() >= spillWatermark {
+			if err := s.DropWriterBuffers(); err != nil {
+				return err
+			}
+		}
+		_ = spilledAny
+		return nil
+	}
+	var releaseWorkerScratch func(w int)
+	spillIdleStrPeersAndDrop := func(selfID int) error {
+		if !allowSpill {
+			return nil
+		}
+		spillRequested.Store(true)
+		for other := 0; other < phase1Workers; other++ {
+			if other == selfID {
+				continue
+			}
+			if !workerMu[other].TryLock() {
+				continue
+			}
+			serr := spillAllStrWorkerParts(other, workerParts[other])
+			if releaseWorkerScratch != nil {
+				releaseWorkerScratch(other)
+			}
+			workerMu[other].Unlock()
+			if serr != nil {
+				return serr
+			}
+		}
+		if s := spillStorePtr.Load(); s != nil {
+			if derr := s.DropWriterBuffers(); derr != nil {
+				return derr
+			}
+		}
+		return nil
+	}
 	if preFilter != nil {
 		preFilter.setMemoryBudget(&curMem, maxMem)
 		defer preFilter.release()
@@ -6941,7 +7538,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 	singleCountStar := numSib == 1 && p.siblingAggs[0].op == AggCountStar
 	sem := cp.opts.NullSemantics
 
-	releaseWorkerScratch := func(w int) {
+	releaseWorkerScratch = func(w int) {
 		if sc := workerScratches[w]; sc != nil {
 			if sc.accounted > 0 {
 				curMem.Add(-sc.accounted)
@@ -6978,6 +7575,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 		}
 	}
 	defer func() {
+		if s := spillStorePtr.Load(); s != nil {
+			s.Close()
+		}
 		for w := 0; w < phase1Workers; w++ {
 			releaseWorkerScratch(w)
 			releaseWorkerGroup(w)
@@ -7061,10 +7661,29 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 		if cap(pb.buf) > 0 {
 			wantCap = min(cap(pb.buf)*2, maxRecs)
 		}
+		if allowSpill && maxMem > 0 && curMem.Load() >= spillWatermark {
+			if serr := spillAllStrWorkerParts(w, wp); serr != nil {
+				return serr
+			}
+			if pb.recCount == 0 && cap(pb.buf) == 0 {
+				wantCap = minRecs
+			}
+		}
 		addBytes := int64(wantCap) * strDistinctRecBytes
 		if !tryReserveAtomicMem(&curMem, &peakMem, addBytes, maxMem) {
 			if err := compactWorkerParts(w, partIdx); err != nil {
-				return err
+				if allowSpill && errors.Is(err, ErrMemoryLimitExceeded) {
+					if serr := spillAllStrWorkerParts(w, wp); serr != nil {
+						return serr
+					}
+					if s := spillStorePtr.Load(); s != nil {
+						if derr := s.DropWriterBuffers(); derr != nil {
+							return derr
+						}
+					}
+				} else {
+					return err
+				}
 			}
 			if len(pb.buf) < cap(pb.buf) {
 				pb.buf = append(pb.buf, rec)
@@ -7074,7 +7693,23 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 			wantCap = minRecs
 			addBytes = int64(wantCap) * strDistinctRecBytes
 			if !tryReserveAtomicMem(&curMem, &peakMem, addBytes, maxMem) {
-				return ErrMemoryLimitExceeded
+				if allowSpill {
+					if serr := spillAllStrWorkerParts(w, wp); serr != nil {
+						return serr
+					}
+					if serr := spillIdleStrPeersAndDrop(w); serr != nil {
+						return serr
+					}
+					if !tryReserveAtomicMem(&curMem, &peakMem, addBytes, maxMem) {
+						wantCap = 1
+						addBytes = strDistinctRecBytes
+						if !tryReserveAtomicMem(&curMem, &peakMem, addBytes, maxMem) {
+							return ErrMemoryLimitExceeded
+						}
+					}
+				} else {
+					return ErrMemoryLimitExceeded
+				}
 			}
 		}
 		if len(pb.buf) > 0 {
@@ -7161,6 +7796,24 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 		}
 		if batch.Rows == 0 {
 			return nil
+		}
+		if allowSpill {
+			workerMu[workerID].Lock()
+			defer func() {
+				if spillRequested.Load() && releaseWorkerScratch != nil {
+					releaseWorkerScratch(workerID)
+				}
+				workerMu[workerID].Unlock()
+			}()
+			if spillRequested.Load() {
+				if curMem.Load() < maxMem/2 {
+					spillRequested.Store(false)
+				} else if wp := workerParts[workerID]; wp != nil {
+					if serr := spillAllStrWorkerParts(workerID, wp); serr != nil {
+						return serr
+					}
+				}
+			}
 		}
 
 		if !schemaReady.Load() {
@@ -7363,7 +8016,27 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 				initB = lg.approxBytes()
 				initAggStr = int64(cap(lg.aggStrArena))
 				if !tryReserveAtomicMem(&curMem, &peakMem, initB+initAggStr, maxMem) {
-					return ErrMemoryLimitExceeded
+					okReserved := false
+					if allowSpill {
+						for attempt := 0; attempt < 4 && !okReserved; attempt++ {
+							if wp := workerParts[workerID]; wp != nil {
+								if serr := spillAllStrWorkerParts(workerID, wp); serr != nil {
+									return serr
+								}
+							}
+							if serr := spillIdleStrPeersAndDrop(workerID); serr != nil {
+								return serr
+							}
+							if tryReserveAtomicMem(&curMem, &peakMem, initB+initAggStr, maxMem) {
+								okReserved = true
+								break
+							}
+							runtime.Gosched()
+						}
+					}
+					if !okReserved {
+						return ErrMemoryLimitExceeded
+					}
 				}
 			}
 			workerGroups[workerID] = lg
@@ -7447,10 +8120,34 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 				delta := curB - workerGroupBytes[workerID]
 				if !tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
 					if err := compactWorkerParts(workerID, -1); err != nil {
-						return err
+						if allowSpill && errors.Is(err, ErrMemoryLimitExceeded) {
+							if serr := spillAllStrWorkerParts(workerID, workerParts[workerID]); serr != nil {
+								return serr
+							}
+						} else {
+							return err
+						}
 					}
 					if !tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
-						return ErrMemoryLimitExceeded
+						okReserved := false
+						if allowSpill {
+							for attempt := 0; attempt < 4 && !okReserved; attempt++ {
+								if serr := spillAllStrWorkerParts(workerID, workerParts[workerID]); serr != nil {
+									return serr
+								}
+								if serr := spillIdleStrPeersAndDrop(workerID); serr != nil {
+									return serr
+								}
+								if tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
+									okReserved = true
+									break
+								}
+								runtime.Gosched()
+							}
+						}
+						if !okReserved {
+							return ErrMemoryLimitExceeded
+						}
 					}
 				}
 				workerGroupBytes[workerID] = curB
@@ -7794,6 +8491,27 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 
 	totalScanned := scanCount.Load()
 
+	spillStore := spillStorePtr.Load()
+	if spillStore != nil {
+		flushAll := maxMem > 0 && curMem.Load() > maxMem/2
+		for w := 0; w < phase1Workers; w++ {
+			wp := workerParts[w]
+			if wp == nil {
+				continue
+			}
+			for pi := 0; pi < numParts; pi++ {
+				if wp[pi].recCount > 0 && (flushAll || spillStore.HasSpilled(pi)) {
+					if err := spillStrPart(w, &wp[pi], pi); err != nil {
+						return nil, true, err
+					}
+				}
+			}
+		}
+		if err := spillStore.SealForRead(); err != nil {
+			return nil, true, err
+		}
+	}
+
 	// =========================================================================
 	// Phase 1.5: Merge Per-Worker localGroups -> globalGroups + Remap Tables
 	// =========================================================================
@@ -7916,6 +8634,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 				recs += wp[pi].recCount
 			}
 		}
+		if spillStore != nil {
+			recs += int(spilledPartRecs[pi].Load())
+		}
 		if recs > 0 {
 			nonEmptyParts = append(nonEmptyParts, pi)
 			partRecCounts[pi] = recs
@@ -7936,6 +8657,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 
 	if len(nonEmptyParts) > 0 {
 		phase2Workers := workers
+		if spillStore != nil && maxMem > 0 && (tinyBudget || curMem.Load() > maxMem/2) {
+			phase2Workers = 1
+		}
 		if len(nonEmptyParts) < phase2Workers {
 			phase2Workers = len(nonEmptyParts)
 		}
@@ -7976,7 +8700,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 				setPhase2Err(serr)
 				return
 			}
-			defer releaseStrDistinct128Set(set, &curMem, &setHeld)
+			defer func() {
+				releaseStrDistinct128Set(set, &curMem, &setHeld)
+			}()
 
 			var (
 				localCounts      []int64
@@ -8060,6 +8786,45 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 						}
 					}
 					pb.releaseAll(&curMem)
+				}
+				if spillStore != nil && spillStore.HasSpilled(pi) {
+					var spillScratch []byte
+					enteredFn := false
+					readSpill := func() error {
+						return spillStore.ForEachChunk(ctx, pi, &spillScratch, func(chunk []byte, recs int) error {
+							enteredFn = true
+							for off := 0; off+strDistinctRecBytes <= len(chunk); off += strDistinctRecBytes {
+								wID := binary.LittleEndian.Uint32(chunk[off : off+4])
+								localGID := binary.LittleEndian.Uint32(chunk[off+4 : off+8])
+								hLo := binary.LittleEndian.Uint64(chunk[off+8 : off+16])
+								hHi := binary.LittleEndian.Uint64(chunk[off+16 : off+24])
+								gid := remap[wID][localGID]
+								inserted, ierr := set.insertCharged(gid, hLo, hHi, maxMem, &curMem, &peakMem, &setHeld)
+								if ierr != nil {
+									return ierr
+								}
+								if inserted {
+									if workerLocal {
+										localCounts[gid]++
+									} else {
+										globalDistinctCounts[gid].Add(1)
+									}
+								}
+							}
+							return nil
+						})
+					}
+					rerr := readSpill()
+					if !enteredFn && set.count == 0 && errors.Is(rerr, ErrMemoryLimitExceeded) && setHeld > 0 {
+						releaseStrDistinct128Set(set, &curMem, &setHeld)
+						set = &strDistinct128Set{}
+						rerr = readSpill()
+					}
+					if rerr != nil {
+						setPhase2Err(rerr)
+						return
+					}
+					spillStore.ReleasePartition(pi)
 				}
 			}
 		}

@@ -530,6 +530,95 @@ func TestRowNumberTopK_Round2ShadowingAndErrorParity(t *testing.T) {
 	}
 }
 
+func TestRowNumberTopK_LateralJoinBarrier(t *testing.T) {
+	db, cleanup := openRNTopKTestDB(t)
+	defer cleanup()
+
+	execRNMust(t, db, `CREATE TABLE rn_lat (id INT, grp TEXT)`)
+	execRNMust(t, db, `INSERT INTO rn_lat VALUES (1, 'a'), (2, 'a')`)
+
+	cases := []struct {
+		name string
+		q    string
+	}{
+		{
+			name: "cross_join_lateral_where_bound",
+			q: `WITH ranked AS (
+				SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn
+				FROM rn_lat
+			)
+			SELECT r.id
+			FROM ranked r
+			CROSS JOIN LATERAL (SELECT mod(1, CASE WHEN r.id = 2 THEN 0 ELSE 1 END) AS v) l
+			WHERE r.rn <= 1`,
+		},
+		{
+			name: "inner_join_lateral_on_bound",
+			q: `WITH ranked AS (
+				SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn
+				FROM rn_lat
+			)
+			SELECT r.id
+			FROM ranked r
+			INNER JOIN LATERAL (SELECT mod(1, CASE WHEN r.id = 2 THEN 0 ELSE 1 END) AS v) l ON r.rn <= 1`,
+		},
+		{
+			name: "joined_cte_then_inner_join_lateral_on_bound",
+			q: `WITH ranked AS (
+				SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn
+				FROM rn_lat
+			)
+			SELECT r.id
+			FROM rn_lat base
+			INNER JOIN ranked r ON base.id = r.id
+			INNER JOIN LATERAL (SELECT mod(1, CASE WHEN r.id = 2 THEN 0 ELSE 1 END) AS v) l ON r.rn <= 1`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := Parse(tc.q)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			s := p.(*SelectStmt)
+			if _, matched := matchSingleRowNumberCTE(s, len(s.With)-1, nil); matched {
+				t.Fatalf("matchSingleRowNumberCTE unexpectedly matched correlated LATERAL query %s", tc.name)
+			}
+			rows, err := db.Query(tc.q)
+			if err == nil {
+				for rows.Next() {
+				}
+				if rErr := rows.Err(); rErr != nil {
+					err = rErr
+				}
+				_ = rows.Close()
+			}
+			if err == nil {
+				t.Fatalf("expected error from discarded row evaluated by LATERAL join, got nil")
+			}
+		})
+	}
+
+	// 3-part path public.r.rn in a JOIN must not be matched as the CTE rank slot.
+	threePartQ := `WITH ranked AS (
+		SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn
+		FROM rn_lat
+	)
+	SELECT r.id
+	FROM ranked r
+	INNER JOIN rn_lat public ON public.id = r.id
+	WHERE public.r.rn <= 1`
+	tpParsed, err := Parse(threePartQ)
+	if err != nil {
+		t.Fatalf("Parse three-part query: %v", err)
+	}
+	tpStmt := tpParsed.(*SelectStmt)
+	if _, matched := matchSingleRowNumberCTE(tpStmt, len(tpStmt.With)-1, nil); matched {
+		t.Fatalf("matchSingleRowNumberCTE unexpectedly matched 3-part public.r.rn in JOIN")
+	}
+}
+
 func TestRowNumberTopK_BoundedMemoryParityAndTieBreak(t *testing.T) {
 	const numParts = 4
 	const rowsPerPart = 2500

@@ -38,25 +38,25 @@ const (
 
 	// CB1B-10 budgeted outer-domain ExprInList caps (replaces the fixed 8192 cliff
 	// with memory-budgeted colPredIntIn / colPredDictIn pushdown).
-	cb1b10MaxOuterDomainInValsCap = 1 << 20   // 1,048,576 distinct scalar keys max
+	cb1b10MaxOuterDomainInValsCap = 1 << 20    // 1,048,576 distinct scalar keys max
 	cb1b10OuterDomainEntryBytes   = int64(128) // conservative AST + colPredIntIn map slot cost
 	cb1b10MaxOuterDomainBudget    = int64(128 << 20)
 )
 
 // Atomic telemetry counters for whitebox verification in tests (zero-alloc).
 var (
-	cb1b5SetOpSpillOps               atomic.Int64
-	cb1b5SetOpSpillBytes             atomic.Int64
-	cb1b5ExistsSpillOps              atomic.Int64
-	cb1b5ExistsSpillBytes            atomic.Int64
-	cb1b5OuterDomainPushdownOps      atomic.Int64
-	cb1b5CTEScalarAggDirectOps       atomic.Int64
-	cb1b5SelectDistinctLowerOps      atomic.Int64
-	cb1b10OuterDomainInListOps       atomic.Int64
-	cb1b10OuterDomainInListOver8192  atomic.Int64
-	cb1b10CompositeExistsPrefilters  atomic.Int64
-	cb1b10InnerCorrKeysSpillOps      atomic.Int64
-	cb1b10SelfCTEScalarAggStreamOps  atomic.Int64
+	cb1b5SetOpSpillOps              atomic.Int64
+	cb1b5SetOpSpillBytes            atomic.Int64
+	cb1b5ExistsSpillOps             atomic.Int64
+	cb1b5ExistsSpillBytes           atomic.Int64
+	cb1b5OuterDomainPushdownOps     atomic.Int64
+	cb1b5CTEScalarAggDirectOps      atomic.Int64
+	cb1b5SelectDistinctLowerOps     atomic.Int64
+	cb1b10OuterDomainInListOps      atomic.Int64
+	cb1b10OuterDomainInListOver8192 atomic.Int64
+	cb1b10CompositeExistsPrefilters atomic.Int64
+	cb1b10InnerCorrKeysSpillOps     atomic.Int64
+	cb1b10SelfCTEScalarAggStreamOps atomic.Int64
 )
 
 func init() {
@@ -2359,7 +2359,7 @@ func (ec *extendedExecCtx) cb1b10TryEvalSelfCTEScalarAgg(
 		cteQ.Unnest != nil || cteQ.Locking != nil || selectHasVolatileDecorrelate(cteQ) {
 		return nil, false, nil
 	}
-	if _, outerCTE := ec.ctes[cteQ.From.Name]; outerCTE {
+	if ec.hasCTE(cteQ.From.Name) {
 		return nil, false, nil
 	}
 	for _, item := range cteQ.Select {
@@ -2462,7 +2462,7 @@ func (ec *extendedExecCtx) cb1b10TryEvalSelfCTEScalarAgg(
 		sub.From.Lateral || len(sub.From.ColumnAliases) > 0 ||
 		sub.Join != nil || len(sub.ExtraJoins) > 0 || sub.Unnest != nil ||
 		len(sub.With) > 0 || len(sub.GroupBy) > 0 || sub.Having != nil ||
-		sub.Limit != nil || sub.Offset != nil || sub.setOp != nil || sub.recursive != nil ||
+		len(sub.OrderBy) > 0 || sub.Limit != nil || sub.Offset != nil || sub.setOp != nil || sub.recursive != nil ||
 		sub.Values != nil || sub.Where == nil || len(sub.Select) != 1 || sub.Select[0].Star ||
 		selectHasVolatileDecorrelate(sub) {
 		return nil, false, nil
@@ -2920,11 +2920,11 @@ func (ec *extendedExecCtx) cb1b10TryEvalSelfCTEScalarAgg(
 	}
 
 	var (
-		topKHeap     []topKEntry
-		topKSeq      int64
-		outRows      [][]query.Value
-		retainedMem  int64
-		readScratch  []byte
+		topKHeap    []topKEntry
+		topKSeq     int64
+		outRows     [][]query.Value
+		retainedMem int64
+		readScratch []byte
 	)
 	releaseRetained := func() {
 		if retainedMem > 0 {
@@ -2999,21 +2999,28 @@ func (ec *extendedExecCtx) cb1b10TryEvalSelfCTEScalarAgg(
 				clear(intAccs)
 				useIntMap = false
 			}
+			chargePartAcc := func(delta int64) error {
+				if delta <= 0 {
+					return nil
+				}
+				if err := ec.budget.addBytes(delta); err != nil {
+					ec.budget.releaseBytes(delta)
+					return err
+				}
+				partAccBytes += delta
+				return nil
+			}
 			if useIntMap {
 				ik := innerKeyBuf[0].I64
 				acc, exists := intAccs[ik]
 				if !exists {
-					delta := int64(120)
-					if err := ec.budget.addBytes(delta); err != nil {
-						ec.budget.releaseBytes(delta)
+					if err := chargePartAcc(120); err != nil {
 						return err
 					}
-					partAccBytes += delta
 					acc = &windowAggAcc{op: aggFn.Name, star: aggFn.Star}
 					intAccs[ik] = acc
 				}
-				acc.add(av)
-				return nil
+				return addWindowAggOwned(acc, av, chargePartAcc)
 			}
 			h := query.HashValueTuple(innerKeyBuf)
 			var acc *windowAggAcc
@@ -3028,20 +3035,16 @@ func (ec *extendedExecCtx) cb1b10TryEvalSelfCTEScalarAgg(
 				for j := range keyCopy {
 					keyCopy[j] = cb1b5CloneValueOwned(innerKeyBuf[j])
 				}
-				delta := estimateRowBytes(keyCopy) + 128
-				if err := ec.budget.addBytes(delta); err != nil {
-					ec.budget.releaseBytes(delta)
+				if err := chargePartAcc(estimateRowBytes(keyCopy) + 128); err != nil {
 					return err
 				}
-				partAccBytes += delta
 				acc = &windowAggAcc{op: aggFn.Name, star: aggFn.Star}
 				valAccs[h] = append(valAccs[h], struct {
 					key []query.Value
 					acc *windowAggAcc
 				}{key: keyCopy, acc: acc})
 			}
-			acc.add(av)
-			return nil
+			return addWindowAggOwned(acc, av, chargePartAcc)
 		}); err != nil {
 			releasePartAcc()
 			releaseRetained()

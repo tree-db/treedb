@@ -2370,6 +2370,11 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 	}
 
 	savedBudgetAfterHaving := ec.budget.used
+	isTopLevelIntLit := func(e Expr) bool {
+		lit, ok := e.(*LiteralExpr)
+		return ok && lit.Val.Kind == query.KindInt64
+	}
+
 	resolvedGroupBy := stmt.GroupBy
 	if hasGroupBySubquery {
 		resolvedGroupBy = make([]Expr, len(stmt.GroupBy))
@@ -2381,6 +2386,12 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 				}
 				// Roll back all SELECT/HAVING/GROUP BY charges so zero-row validation
 				// in evalSelectWithModeHint stays consistent across SELECT and GROUP BY.
+				ec.budget.used = savedBudgetUsed
+				return nil, fallbackWhere, nil, nil, false, nil
+			}
+			// Folding a scalar subquery into a top-level Int64 literal would be
+			// misinterpreted as a SELECT-list ordinal by the native compiler.
+			if !isTopLevelIntLit(ge) && isTopLevelIntLit(re) {
 				ec.budget.used = savedBudgetUsed
 				return nil, fallbackWhere, nil, nil, false, nil
 			}
@@ -2398,6 +2409,16 @@ func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, oute
 				if isFatalNativeScalarSubqueryErr(err) {
 					return nil, nil, nil, nil, false, err
 				}
+				if hasGroupBySubquery {
+					ec.budget.used = savedBudgetUsed
+					return nil, fallbackWhere, nil, nil, false, nil
+				}
+				ec.budget.used = savedBudgetAfterHaving
+				return nil, fallbackWhere, fallbackSelect, fallbackHaving, false, nil
+			}
+			// Folding a scalar subquery into a top-level Int64 literal would be
+			// misinterpreted as a SELECT-list ordinal by the native compiler.
+			if !isTopLevelIntLit(ob.Expr) && isTopLevelIntLit(re) {
 				if hasGroupBySubquery {
 					ec.budget.used = savedBudgetUsed
 					return nil, fallbackWhere, nil, nil, false, nil

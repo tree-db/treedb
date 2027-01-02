@@ -312,7 +312,7 @@ func TestJoinSmallSideColumnarPushdown_Q041_Q073_Q100_ZeroFullTableLoad(t *testi
 	prevHooks := testJoinCTESpillHooks.Swap(hooks)
 	defer testJoinCTESpillHooks.Store(prevHooks)
 
-	rawLoads := cb1b6TrackRawLoadsFor(t, "cb1b10_hits")
+	rawLoads := cb1b6TrackRawLoads(t)
 
 	// 1. q041: hits x INNER JOIN small CTE b (LIMIT 5) + WHERE x.WindowClientHeight > 0 + GROUP BY + RANK() <= 3
 	q041 := `WITH b AS (

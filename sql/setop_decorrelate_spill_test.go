@@ -1403,6 +1403,46 @@ func TestCB1B10_BudgetedOuterInList_SelfCTEScalarAgg_AndScalarSubqueryPreFold(t 
 					ORDER BY advengineid`,
 				wantNative: false,
 			},
+			{
+				name: "groupby_int_scalar_subquery_not_ordinal",
+				sql: `SELECT regionid, COUNT(*) AS c
+					FROM cb1b10_hits
+					GROUP BY regionid, (SELECT 99)
+					ORDER BY regionid`,
+				wantNative: false,
+			},
+			{
+				name: "orderby_int_scalar_subquery_not_ordinal",
+				sql: `SELECT regionid, COUNT(*) AS c
+					FROM cb1b10_hits
+					GROUP BY regionid
+					ORDER BY (SELECT 99), regionid`,
+				wantNative: false,
+			},
+		}
+		evalStandard := func(t *testing.T, q string) [][]query.Value {
+			t.Helper()
+			st := cb1b5ParseSelect(t, q)
+			opts := query.QueryOptions{NullSemantics: query.NullSemanticsSQL, MaxMemoryBytes: 64 << 20}
+			var stdEC *extendedExecCtx
+			stdEC = &extendedExecCtx{
+				ctx:    context.Background(),
+				mgr:    mgr,
+				opts:   opts,
+				budget: newMemBudget(opts),
+				ctes:   make(map[string]*memTable),
+				loadTable: func(_ context.Context, col *collections.Collection, name, alias string, _ *memBudget) (*memTable, error) {
+					if col == nil {
+						return nil, collections.ErrCollectionNotFound
+					}
+					return stdEC.loadCollectionToMemTable(col, name, alias)
+				},
+			}
+			tbl, err := stdEC.evalSelect(st, nil)
+			if err != nil {
+				t.Fatalf("standard evalSelect(%s): %v", q, err)
+			}
+			return tbl.rows
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1415,14 +1455,116 @@ func TestCB1B10_BudgetedOuterInList_SelfCTEScalarAgg_AndScalarSubqueryPreFold(t 
 				if handled != tc.wantNative {
 					t.Fatalf("%s: handled=%v, want %v", tc.name, handled, tc.wantNative)
 				}
+				wantRows := evalStandard(t, tc.sql)
 				if handled {
-					// Compare against extended evaluator parity (with native decorrelate bypassed via outer!=nil? compare via db.Query).
+					if len(tbl.rows) != len(wantRows) || len(wantRows) == 0 {
+						t.Fatalf("%s: row count mismatch native=%d std=%d", tc.name, len(tbl.rows), len(wantRows))
+					}
+					for i := range wantRows {
+						if !valueTuplesEqual(tbl.rows[i], wantRows[i]) {
+							t.Fatalf("%s row %d mismatch: native=%v std=%v", tc.name, i, tbl.rows[i], wantRows[i])
+						}
+					}
+				} else {
+					// Verify end-to-end db.Query still succeeds and matches standard evaluator
+					// (e.g. non-ordinal GROUP BY (SELECT 99) / ORDER BY (SELECT 99) do not error).
 					got := cb1b5ReadAllRows(t, db, tc.sql)
-					if len(got) != len(tbl.rows) || len(got) == 0 {
-						t.Fatalf("%s: row count mismatch db=%d native=%d", tc.name, len(got), len(tbl.rows))
+					if len(got) != len(wantRows) {
+						t.Fatalf("%s fallback row count mismatch: db=%d std=%d", tc.name, len(got), len(wantRows))
 					}
 				}
 			})
+		}
+	})
+
+	t.Run("t3_self_cte_spilled_outer_shadow_orderby_and_wide_minmax_budget", func(t *testing.T) {
+		// 1. Spilled outer CTE shadowing physical table cb1b10_hits must NOT scan
+		// physical cb1b10_hits inside the inner self-CTE hook.
+		tightDB := OpenDB(mgr, WithMaxMemoryBytes(512<<10))
+		defer func() { _ = tightDB.Close() }()
+		shadowQ := `WITH cb1b10_hits AS (
+				SELECT userid, regionid, COUNT(*) AS cnt
+				FROM cb1b10_hits
+				WHERE regionid = 1
+				GROUP BY userid, regionid
+			)
+			SELECT regionid, userid, cnt
+			FROM (
+				WITH s AS (
+					SELECT regionid, userid, SUM(cnt) AS cnt
+					FROM cb1b10_hits
+					GROUP BY regionid, userid
+				)
+				SELECT regionid, userid, cnt
+				FROM s s1
+				WHERE s1.cnt >= (SELECT AVG(cnt) FROM s s2 WHERE s2.regionid = s1.regionid)
+			) sub
+			ORDER BY regionid, userid
+			LIMIT 20`
+		wantShadow := cb1b5ReadAllRows(t, db, shadowQ)
+		gotShadow := cb1b5ReadAllRows(t, tightDB, shadowQ)
+		if !reflect.DeepEqual(gotShadow, wantShadow) {
+			t.Fatalf("spilled outer shadow parity mismatch:\ngot:  %v\nwant: %v", gotShadow, wantShadow)
+		}
+		for _, r := range gotShadow {
+			if r[0] != "1" {
+				t.Fatalf("expected only shadowed regionid=1 rows, got %v", r)
+			}
+		}
+
+		// 2. Scalar aggregate subquery with invalid ORDER BY ordinal must be declined
+		// by the self-CTE fast path and rejected by standard validation.
+		badOrderQ := `WITH s AS (
+				SELECT regionid, userid, COUNT(*) AS c
+				FROM cb1b10_hits
+				GROUP BY regionid, userid
+			)
+			SELECT s1.regionid, s1.userid, s1.c
+			FROM s s1
+			WHERE s1.c > (SELECT AVG(c) FROM s s2 WHERE s2.regionid = s1.regionid ORDER BY 2)`
+		if _, err := tightDB.Query(badOrderQ); err == nil {
+			t.Fatalf("expected invalid ORDER BY 2 in scalar aggregate subquery to fail, got nil error")
+		}
+
+		// 3. Tight-budget MIN/MAX over wide strings across many correlation keys must
+		// charge retained payloads to ec.budget (exceeding budget rather than leaking).
+		cb1b6ExecMust(t, db, `CREATE TABLE cb1b10_wide_mm (k BIGINT NOT NULL, grp BIGINT NOT NULL, payload TEXT NOT NULL) ENGINE = column`)
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO cb1b10_wide_mm (_id, k, grp, payload) VALUES `)
+		wideStr := strings.Repeat("W", 2048)
+		for i := 1; i <= 400; i++ {
+			if i > 1 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, "('%d',%d,%d,'%04d_%s')", i, i, i, i, wideStr)
+		}
+		cb1b6ExecMust(t, db, sb.String())
+		wCol, err := mgr.OpenCollection("cb1b10_wide_mm")
+		if err != nil {
+			t.Fatalf("open cb1b10_wide_mm: %v", err)
+		}
+		if _, err := wCol.FlushColumnarBuffer(); err != nil {
+			t.Fatalf("FlushColumnarBuffer(cb1b10_wide_mm): %v", err)
+		}
+		// 400 keys * 2 KiB = ~800 KiB across 8 partitions (~100 KiB/part). Under
+		// a 260 KiB budget, retained MAX payload accounting triggers ErrMemoryLimitExceeded
+		// when wide payloads exceed remaining partition budget, while succeeding at 2 MiB.
+		mmQ := `WITH s AS (
+				SELECT k, grp, MAX(payload) AS p
+				FROM cb1b10_wide_mm
+				GROUP BY k, grp
+			)
+			SELECT s1.k, s1.grp
+			FROM s s1
+			WHERE s1.p >= (SELECT MAX(p) FROM s s2 WHERE s2.k = s1.k)
+			ORDER BY s1.k
+			LIMIT 10`
+		okDB := OpenDB(mgr, WithMaxMemoryBytes(2<<20))
+		defer func() { _ = okDB.Close() }()
+		gotMM := cb1b5ReadAllRows(t, okDB, mmQ)
+		wantMM := cb1b5ReadAllRows(t, db, mmQ)
+		if !reflect.DeepEqual(gotMM, wantMM) {
+			t.Fatalf("wide MIN/MAX parity mismatch:\ngot:  %v\nwant: %v", gotMM, wantMM)
 		}
 	})
 

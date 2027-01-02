@@ -233,6 +233,7 @@ func applyPGWireGoMemLimitWithDetector(flagBytes int64, detectRAM func() int64) 
 		return flagBytes, true
 	}
 	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) != "" || debug.SetMemoryLimit(-1) < math.MaxInt64 {
+		collections.RefreshMemoryLimitDefaults()
 		return 0, false
 	}
 	if detectRAM == nil {

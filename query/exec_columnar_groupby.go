@@ -3924,6 +3924,12 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			ctx, p, fastFilter, hasFastFilter, sameColDictFilter, zonePreds, workers, maxMem, maxScan, stats,
 		)
 	}
+	if isValStr {
+		return cp.execColumnarPairDistinctSpill(
+			ctx, p, fastFilter, hasFastFilter, sameColDictFilter, zonePreds, dictReqs, workers, maxMem, maxScan, stats,
+		)
+	}
+	canSpill := maxMem >= pairDistinctMinSpillBudgetBytes
 
 	phase1Workers := phase1ScatterWorkers(workers)
 	numParts, stageCap, chunkCap := choosePairL2Layout(workers, maxMem)
@@ -3932,25 +3938,27 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 
 	type workerDistinctState struct {
 		// Lock-free Phase-1 partitioned scatter buffers & chunks.
-		meta             *pairL2WorkerMeta
-		stage            []pairHashKV
-		stagePoolPtr     *[]pairHashKV
-		stageBytes       int64
-		stageLen         []uint16
-		heads            []*pairHashChunk
-		cur              []*pairHashChunk
-		partCounts       []int
-		uncompactedBytes int64
-		compactor        pairFlatSet
-		compactorMem     int64
-		seenCache        *pairSeenCache
-		dictPairCache    *dictPairCache
-		partDedup        *partPairDedupTable
-		partDedupBytes   int64
-		hasLastPart      bool
-		lastPartGen      uint64
-		lastPartID       uint64
-		lastPartIdx      int
+		meta               *pairL2WorkerMeta
+		stage              []pairHashKV
+		stagePoolPtr       *[]pairHashKV
+		stageBytes         int64
+		stageLen           []uint16
+		heads              []*pairHashChunk
+		cur                []*pairHashChunk
+		partCounts         []int
+		uncompactedBytes   int64
+		compactor          pairFlatSet
+		compactorMem       int64
+		seenCache          *pairSeenCache
+		seenCacheBytes     int64
+		dictPairCache      *dictPairCache
+		dictPairCacheBytes int64
+		partDedup          *partPairDedupTable
+		partDedupBytes     int64
+		hasLastPart        bool
+		lastPartGen        uint64
+		lastPartID         uint64
+		lastPartIdx        int
 
 		// Mode A (single int64 key):
 		intTable        *int64TypedGroupTable
@@ -4037,9 +4045,17 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			releasePairSeenCache(ws.seenCache)
 			ws.seenCache = nil
 		}
+		if ws.seenCacheBytes > 0 {
+			usedMem.Add(-ws.seenCacheBytes)
+			ws.seenCacheBytes = 0
+		}
 		if ws.dictPairCache != nil {
 			releaseDictPairCache(ws.dictPairCache)
 			ws.dictPairCache = nil
+		}
+		if ws.dictPairCacheBytes > 0 {
+			usedMem.Add(-ws.dictPairCacheBytes)
+			ws.dictPairCacheBytes = 0
 		}
 		if ws.partDedup != nil {
 			releasePartPairDedupTable(ws.partDedup)
@@ -4076,7 +4092,26 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			releaseInt64TypedGroupTable(ws.intTable)
 			ws.intTable = nil
 		}
+		if ws.seenNullBytes > 0 {
+			usedMem.Add(-ws.seenNullBytes)
+			ws.seenNullBytes = 0
+		}
+		if ws.nullDistBytes > 0 {
+			usedMem.Add(-ws.nullDistBytes)
+			ws.nullDistBytes = 0
+		}
+		if strCap := int64(cap(ws.nullKeyStrArena)); strCap > 0 {
+			usedMem.Add(-strCap)
+			ws.nullKeyStrArena = nil
+		}
 		if ws.keys != nil {
+			if ws.keysBytes > 0 {
+				usedMem.Add(-ws.keysBytes)
+				ws.keysBytes = 0
+			}
+			if strCap := int64(cap(ws.keys.aggStrArena)); strCap > 0 {
+				usedMem.Add(-strCap)
+			}
 			releaseBytesKeyTypedGroupTable(ws.keys)
 			ws.keys = nil
 		}
@@ -4547,9 +4582,17 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			ws.stageBytes = stageBytes
 
 			if maxMem <= 0 || maxMem >= 4<<20 {
-				ws.seenCache = acquirePairSeenCache()
+				const seenCacheCost = int64(pairSeenCacheSize * 17)
+				if pairHashChargeMem(&usedMem, &peakMem, maxMem, seenCacheCost) {
+					ws.seenCache = acquirePairSeenCache()
+					ws.seenCacheBytes = seenCacheCost
+				}
 				if !int64SingleMode && len(p.keySlots) == 1 && lockedKeyKinds[0] == collections.ProjectedColumnString {
-					ws.dictPairCache = acquireDictPairCache()
+					const dictPairCacheCost = int64(8 + dictPairCacheSize*16)
+					if pairHashChargeMem(&usedMem, &peakMem, maxMem, dictPairCacheCost) {
+						ws.dictPairCache = acquireDictPairCache()
+						ws.dictPairCacheBytes = dictPairCacheCost
+					}
 				}
 			}
 			if !partPairDedupForceDisable.Load() && (maxMem <= 0 || int64(phase1Workers)*partPairDedupBytes <= maxMem/4) {
@@ -6329,9 +6372,34 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		return nil
 	})
 	if err != nil && !errors.Is(err, errUnnestEarlyStop) {
+		if errors.Is(err, ErrMemoryLimitExceeded) && canSpill {
+			for i, ws := range workerStates {
+				releaseWorkerAll(ws)
+				workerStates[i] = nil
+			}
+			for i := range workerPartLUTs {
+				workerPartLUTs[i].release()
+			}
+			for i := range workerSelRows {
+				if workerSelRows[i] != nil {
+					releaseSelRowsSlab(workerSelRows[i])
+					workerSelRows[i] = nil
+				}
+			}
+			for i := range sameColCaches {
+				sameColCaches[i].release()
+			}
+			preFilter.release()
+			return cp.execColumnarPairDistinctSpillWithPriorScan(
+				ctx, p, fastFilter, hasFastFilter, sameColDictFilter, zonePreds, dictReqs, workers, maxMem, maxScan, scanCount.Load(), stats,
+			)
+		}
 		return nil, true, err
 	}
 	if fallbackHit.Load() {
+		if stats != nil {
+			stats.RowsExamined = scanCount.Load()
+		}
 		return nil, false, nil
 	}
 	for _, ws := range workerStates {
@@ -6451,6 +6519,16 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		for _, ws := range activeP1 {
 			releaseWorkerStage(ws)
 		}
+	}
+
+	releaseAllForSpill := func() ([]Row, bool, error) {
+		for i, ws := range workerStates {
+			releaseWorkerAll(ws)
+			workerStates[i] = nil
+		}
+		return cp.execColumnarPairDistinctSpillWithPriorScan(
+			ctx, p, fastFilter, hasFastFilter, sameColDictFilter, zonePreds, dictReqs, workers, maxMem, maxScan, scanCount.Load(), stats,
+		)
 	}
 
 	numKeys := len(cp.groupKeys)
@@ -6671,6 +6749,9 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						workerCountMem[i] = 0
 					}
 				}
+				if errors.Is(*me, ErrMemoryLimitExceeded) && canSpill {
+					return releaseAllForSpill()
+				}
 				return nil, true, *me
 			}
 		}
@@ -6725,21 +6806,33 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			globalTableBytes = globalTable.approxBytes()
 			if err := addMem(globalTableBytes); err != nil {
 				releaseInt64TypedGroupTable(globalTable)
+				globalTable = nil
+				globalTableBytes = 0
 				if globalBudget > 0 {
 					globalTable = newInt64TypedGroupTable(estGlobalKeys, numSib)
 					globalTableBytes = globalTable.approxBytes()
 					if err2 := addMem(globalTableBytes); err2 != nil {
+						releaseInt64TypedGroupTable(globalTable)
+						globalTable = nil
+						globalTableBytes = 0
+						if errors.Is(err2, ErrMemoryLimitExceeded) && canSpill {
+							return releaseAllForSpill()
+						}
 						return nil, true, err2
 					}
 				} else {
+					if errors.Is(err, ErrMemoryLimitExceeded) && canSpill {
+						return releaseAllForSpill()
+					}
 					return nil, true, err
 				}
 			}
 		}
-		defer func() {
+		releaseGlobalA := func() {
 			if globalTable != nil {
 				if globalTableBytes > 0 {
 					usedMem.Add(-globalTableBytes)
+					globalTableBytes = 0
 				}
 				if strCap := int64(cap(globalTable.strArena)); strCap > 0 {
 					usedMem.Add(-strCap)
@@ -6747,7 +6840,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				releaseInt64TypedGroupTable(globalTable)
 				globalTable = nil
 			}
-		}()
+		}
+		defer releaseGlobalA()
 		if numSib > 0 {
 			for _, ws := range workerStates {
 				if ws == nil || ws.intTable == nil || len(ws.intTable.keys) == 0 {
@@ -6772,6 +6866,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 							&peakMem,
 						)
 						if err != nil {
+							if errors.Is(err, ErrMemoryLimitExceeded) && canSpill {
+								releaseGlobalA()
+								return releaseAllForSpill()
+							}
 							return nil, true, err
 						}
 						if !safe {
@@ -6786,6 +6884,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				releaseInt64TypedGroupTable(src)
 				if nb := globalTable.approxBytes(); nb > globalTableBytes {
 					if err := addMem(nb - globalTableBytes); err != nil {
+						if errors.Is(err, ErrMemoryLimitExceeded) && canSpill {
+							releaseGlobalA()
+							return releaseAllForSpill()
+						}
 						return nil, true, err
 					}
 					globalTableBytes = nb
@@ -6815,6 +6917,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					if len(globalTable.keys)&255 == 0 {
 						if nb := globalTable.approxBytes(); nb > globalTableBytes {
 							if err := addMem(nb - globalTableBytes); err != nil {
+								if errors.Is(err, ErrMemoryLimitExceeded) && canSpill {
+									releaseGlobalA()
+									return releaseAllForSpill()
+								}
 								return nil, true, err
 							}
 							globalTableBytes = nb
@@ -6841,6 +6947,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		}
 		if nb := globalTable.approxBytes(); nb > globalTableBytes {
 			if err := addMem(nb - globalTableBytes); err != nil {
+				if errors.Is(err, ErrMemoryLimitExceeded) && canSpill {
+					releaseGlobalA()
+					return releaseAllForSpill()
+				}
 				return nil, true, err
 			}
 			globalTableBytes = nb
@@ -6854,6 +6964,12 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			nullDistinctSet *int64OpenSet
 			nullDistinctCnt int64
 		)
+		defer func() {
+			if strCap := int64(cap(nullStrArena)); strCap > 0 {
+				usedMem.Add(-strCap)
+				nullStrArena = nil
+			}
+		}()
 		for _, ws := range workerStates {
 			if ws == nil || !ws.hasNullKey {
 				continue
@@ -6878,6 +6994,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					&peakMem,
 				)
 				if err != nil {
+					if errors.Is(err, ErrMemoryLimitExceeded) && canSpill {
+						releaseGlobalA()
+						return releaseAllForSpill()
+					}
 					return nil, true, err
 				}
 				if !safe {
@@ -6968,6 +7088,19 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			maxMem,
 			stats,
 		)
+		if errors.Is(err, ErrMemoryLimitExceeded) && canSpill {
+			if globalTable != nil {
+				if globalTableBytes > 0 {
+					usedMem.Add(-globalTableBytes)
+				}
+				if strCap := int64(cap(globalTable.strArena)); strCap > 0 {
+					usedMem.Add(-strCap)
+				}
+				releaseInt64TypedGroupTable(globalTable)
+				globalTable = nil
+			}
+			return releaseAllForSpill()
+		}
 		return rows, true, err
 	}
 
@@ -7037,6 +7170,9 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			n := len(workerStates[wi].keys.keyHashes)
 			totalWorkerKeys += n
 			if err := addMem(int64(n) * 4); err != nil {
+				if errors.Is(err, ErrMemoryLimitExceeded) && canSpill {
+					return releaseAllForSpill()
+				}
 				return nil, true, err
 			}
 			remap[wi] = make([]int32, n)
@@ -7264,6 +7400,15 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			csrIdx = nil
 		}
 		if me := mergeErr.Load(); me != nil {
+			for i, st := range shardTbls {
+				if st != nil {
+					releaseBytesKeyTypedGroupTable(st)
+					shardTbls[i] = nil
+				}
+			}
+			if errors.Is(*me, ErrMemoryLimitExceeded) && canSpill {
+				return releaseAllForSpill()
+			}
 			return nil, true, *me
 		}
 		if mergeFallback.Load() {
@@ -7310,6 +7455,15 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	// Phase 2b: Lock-free parallel L2-resident distinct merge over canonical
 	// pair-hash partitions claimed via atomic.Int64.
 	if err := addMem(int64(totalGroups) * 8); err != nil {
+		for i, st := range shardTbls {
+			if st != nil {
+				releaseBytesKeyTypedGroupTable(st)
+				shardTbls[i] = nil
+			}
+		}
+		if errors.Is(err, ErrMemoryLimitExceeded) && canSpill {
+			return releaseAllForSpill()
+		}
 		return nil, true, err
 	}
 	globalDistinctCounts := make([]atomic.Int64, totalGroups)
@@ -7585,6 +7739,15 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			releaseWorkerStage(ws)
 		}
 		if me := mergeErr.Load(); me != nil {
+			for i, st := range shardTbls {
+				if st != nil {
+					releaseBytesKeyTypedGroupTable(st)
+					shardTbls[i] = nil
+				}
+			}
+			if errors.Is(*me, ErrMemoryLimitExceeded) && canSpill {
+				return releaseAllForSpill()
+			}
 			return nil, true, *me
 		}
 		if remap != nil {
@@ -7664,6 +7827,15 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		maxMem,
 		stats,
 	)
+	if errors.Is(err, ErrMemoryLimitExceeded) && canSpill {
+		for i, st := range shardTbls {
+			if st != nil {
+				releaseBytesKeyTypedGroupTable(st)
+				shardTbls[i] = nil
+			}
+		}
+		return releaseAllForSpill()
+	}
 	return rows, true, err
 }
 

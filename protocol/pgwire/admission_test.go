@@ -1948,3 +1948,213 @@ func TestPGWire_AdmissionControl_SimpleOOMReclaimsBeforeQueuedWaiter(t *testing.
 		t.Fatalf("expected exactly 1 forced reclaim for q1 OOM, got %d", got)
 	}
 }
+
+func TestPGWire_AdmissionControl_LiveHeapBackpressureAndReclaim(t *testing.T) {
+	const GiB = int64(1 << 30)
+	limit := (int64(192) << 30) / 10 // 19.2 GiB (32 GiB host auto-GOMEMLIMIT)
+
+	g := newQueryAdmissionGate(4)
+	var liveHeap atomic.Int64
+	var idleBytes atomic.Int64
+	var usedBytes atomic.Int64
+	var reclaimCalls atomic.Int32
+	var freeOSOnlyCalls atomic.Int32
+
+	g.pressureReclaimer.memLimitFn = func() int64 { return limit }
+	g.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return usedBytes.Load(), true }
+	g.pressureReclaimer.heapIdleFn = func() (int64, bool) { return idleBytes.Load(), true }
+	g.pressureReclaimer.liveHeapFn = func() (int64, bool) { return liveHeap.Load(), true }
+	g.pressureReclaimer.minInterval = 0
+	g.pressureReclaimer.reclaimFn = func() { reclaimCalls.Add(1) }
+	g.pressureReclaimer.freeOSOnlyFn = func() { freeOSOnlyCalls.Add(1) }
+
+	// 1. First query acquires unconditionally even if live heap is already high (no deadlock).
+	high := (limit / 100) * 85
+	liveHeap.Store(high)
+	usedBytes.Store(high) // real runtime invariant: total - released >= HeapInuse + StackInuse
+	rel1, err, ok := g.tryAcquire(context.Background())
+	if err != nil || !ok || rel1 == nil {
+		t.Fatalf("first query must acquire even under high live heap: err=%v ok=%v", err, ok)
+	}
+
+	// 2. Second query pauses on tryAcquire while live heap >= 80% of 19.2 GiB.
+	if rel2, err2, ok2 := g.tryAcquire(context.Background()); err2 != nil || ok2 || rel2 != nil {
+		t.Fatalf("second query must backpressure on live heap >= 80%%: relNil=%v err=%v ok=%v", rel2 == nil, err2, ok2)
+	}
+
+	// 3. Blocking acquire unblocks cleanly once live heap drops below 80%.
+	acqDone := make(chan func(), 1)
+	go func() {
+		r, aErr := g.acquireBlocking(context.Background())
+		if aErr != nil {
+			t.Errorf("acquireBlocking unexpected error: %v", aErr)
+			return
+		}
+		acqDone <- r
+	}()
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-acqDone:
+		t.Fatal("second query admitted while live heap remained >= 80%")
+	default:
+	}
+	if reclaimCalls.Load() == 0 && freeOSOnlyCalls.Load() == 0 {
+		t.Fatal("expected backpressure wait to attempt pressure reclaim")
+	}
+
+	// Drop live heap below 80% and notify.
+	low := (limit / 100) * 50
+	liveHeap.Store(low)
+	usedBytes.Store(low)
+	g.notifyPressureChange()
+	var rel2 func()
+	select {
+	case rel2 = <-acqDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second query to unblock after live heap dropped")
+	}
+
+	// 4. Context cancel while parked on live-heap backpressure returns promptly.
+	liveHeap.Store((limit / 100) * 85)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if r3, aErr := g.acquireBlocking(ctx); !errors.Is(aErr, context.DeadlineExceeded) || r3 != nil {
+		t.Fatalf("expected context.DeadlineExceeded during backpressure wait, got relNil=%v err=%v", r3 == nil, aErr)
+	}
+
+	rel2()
+	rel1()
+
+	// 5. Large-host (>5 GiB) post-query unscavenged HeapIdle-HeapReleased >= 25% triggers FreeOSMemory-only reclaim.
+	beforeFree := freeOSOnlyCalls.Load()
+	usedBytes.Store(10 * GiB) // ~52% (< 75% high-water)
+	idleBytes.Store((limit / 100) * 26)
+	if !g.reclaimPressure(false) {
+		t.Fatal("expected idle-only FreeOSMemory reclaim when HeapIdle-HeapReleased >= 25% of GOMEMLIMIT")
+	}
+	if got := freeOSOnlyCalls.Load(); got != beforeFree+1 {
+		t.Fatalf("freeOSOnlyCalls=%d, want %d", got, beforeFree+1)
+	}
+
+	// Below 25% idle and below 75% used stays silent.
+	idleBytes.Store((limit / 100) * 20)
+	if g.reclaimPressure(false) {
+		t.Fatal("expected no reclaim when both used < 75% and idle < 25%")
+	}
+
+	// 6. Real runtime/metrics reader returns valid non-negative live heap value.
+	realReclaimer := newSmallHostPressureReclaimer()
+	if got, ok := realReclaimer.readLiveHeapInuse(); !ok || got <= 0 {
+		t.Fatalf("real readLiveHeapInuse failed: got=%d ok=%v", got, ok)
+	}
+
+	// 7. Request that queued on a full semaphore while heap was LOW must recheck
+	// live-heap pressure after waking on a freed permit (when another query stays active).
+	g2 := newQueryAdmissionGate(2)
+	var lh2 atomic.Int64
+	var used2 atomic.Int64
+	var rec2 atomic.Int32
+	g2.pressureReclaimer.memLimitFn = func() int64 { return limit }
+	g2.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return used2.Load(), true }
+	g2.pressureReclaimer.heapIdleFn = func() (int64, bool) { return 0, true }
+	g2.pressureReclaimer.liveHeapFn = func() (int64, bool) { return lh2.Load(), true }
+	g2.pressureReclaimer.minInterval = 0
+	g2.pressureReclaimer.reclaimFn = func() { rec2.Add(1) }
+
+	lh2.Store((limit / 100) * 40)
+	used2.Store((limit / 100) * 40)
+	s1, err1, ok1 := g2.tryAcquire(context.Background())
+	s2, err2, ok2 := g2.tryAcquire(context.Background())
+	if err1 != nil || !ok1 || err2 != nil || !ok2 {
+		t.Fatalf("expected both permits acquired under low heap: ok1=%v ok2=%v err1=%v err2=%v", ok1, ok2, err1, err2)
+	}
+	w3Done := make(chan func(), 1)
+	go func() {
+		r, wErr := g2.acquireBlocking(context.Background())
+		if wErr != nil {
+			t.Errorf("waiter acquireBlocking unexpected error: %v", wErr)
+			return
+		}
+		w3Done <- r
+	}()
+	// Give waiter a moment to enter the full-semaphore wait while heap is still low.
+	time.Sleep(15 * time.Millisecond)
+	// Raise heap above 80%, then release s1 while s2 remains active.
+	lh2.Store((limit / 100) * 85)
+	used2.Store((limit / 100) * 85)
+	s1()
+	time.Sleep(25 * time.Millisecond)
+	select {
+	case <-w3Done:
+		t.Fatal("waiter bypassed live-heap pressure recheck after permit release while s2 stayed active")
+	default:
+	}
+	if rec2.Load() == 0 {
+		t.Fatal("expected waiter to trigger pressure reclaim after rechecking live heap")
+	}
+	// Release s2 (or drop heap) -> waiter must unblock cleanly.
+	lh2.Store((limit / 100) * 40)
+	used2.Store((limit / 100) * 40)
+	g2.notifyPressureChange()
+	select {
+	case s3 := <-w3Done:
+		s3()
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for waiter to proceed after heap dropped")
+	}
+	s2()
+
+	// 8. Shared 1s reclaim backoff across staggered admission waiters, and
+	// tryAcquire does not block while r.mu is held during synchronous reclaim.
+	g3 := newQueryAdmissionGate(2)
+	now3 := time.Unix(1700005000, 0)
+	var now3Mu sync.Mutex
+	var rec3 atomic.Int32
+	g3.pressureReclaimer.memLimitFn = func() int64 { return limit }
+	g3.pressureReclaimer.runtimeUsedFn = func() (int64, bool) { return (limit / 100) * 85, true }
+	g3.pressureReclaimer.heapIdleFn = func() (int64, bool) { return 0, true }
+	g3.pressureReclaimer.liveHeapFn = nil // exercise real liveSamplesMu separation
+	g3.pressureReclaimer.nowFn = func() time.Time {
+		now3Mu.Lock()
+		defer now3Mu.Unlock()
+		return now3
+	}
+	g3.pressureReclaimer.reclaimFn = func() { rec3.Add(1) }
+
+	// First waiter triggers reclaim; staggered second waiter 200ms later shares cooldown.
+	if !g3.maybeReclaimForAdmissionWait() || rec3.Load() != 1 {
+		t.Fatalf("expected first admission-wait reclaim to run (rec=%d)", rec3.Load())
+	}
+	now3Mu.Lock()
+	now3 = now3.Add(200 * time.Millisecond)
+	now3Mu.Unlock()
+	if g3.maybeReclaimForAdmissionWait() || rec3.Load() != 1 {
+		t.Fatalf("expected second staggered waiter within 1s to be throttled (rec=%d)", rec3.Load())
+	}
+	now3Mu.Lock()
+	now3 = now3.Add(liveHeapBackpressureReclaimBackoff)
+	now3Mu.Unlock()
+	if !g3.maybeReclaimForAdmissionWait() || rec3.Load() != 2 {
+		t.Fatalf("expected reclaim after 1s shared backoff elapsed (rec=%d)", rec3.Load())
+	}
+
+	// Hold r.mu simulating an in-progress GC/FreeOSMemory; tryAcquire must return immediately.
+	g3.pressureReclaimer.mu.Lock()
+	tryDone := make(chan struct{})
+	go func() {
+		defer close(tryDone)
+		rel, tErr, ok := g3.tryAcquire(context.Background())
+		if tErr != nil || !ok || rel == nil {
+			t.Errorf("tryAcquire blocked or failed while r.mu held: err=%v ok=%v", tErr, ok)
+			return
+		}
+		rel()
+	}()
+	select {
+	case <-tryDone:
+	case <-time.After(500 * time.Millisecond):
+		g3.pressureReclaimer.mu.Unlock()
+		t.Fatal("tryAcquire blocked behind synchronous reclaim mutex r.mu")
+	}
+	g3.pressureReclaimer.mu.Unlock()
+}

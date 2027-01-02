@@ -2616,7 +2616,7 @@ func (s *roaringWideU64Set) approxBytes() int64 {
 	if s == nil {
 		return 0
 	}
-	return int64(len(s.tags)) + int64(len(s.slots))*8 + 48
+	return int64(len(s.tags)) + int64(len(s.slots))*8 + int64(unsafe.Sizeof(roaringWideU64Set{}))
 }
 
 func newRoaringWideU64SetCharged(initCap int, usedMem, peakMem *atomic.Int64, maxMem int64) (*roaringWideU64Set, error) {
@@ -2624,7 +2624,7 @@ func newRoaringWideU64SetCharged(initCap int, usedMem, peakMem *atomic.Int64, ma
 	for c < initCap {
 		c <<= 1
 	}
-	need := int64(c)*9 + 48
+	need := int64(c)*9 + int64(unsafe.Sizeof(roaringWideU64Set{}))
 	if !pairHashChargeMem(usedMem, peakMem, maxMem, need) {
 		return nil, ErrMemoryLimitExceeded
 	}
@@ -2696,7 +2696,7 @@ func (s *roaringWideU64Set) insertCharged(u uint64, usedMem, peakMem *atomic.Int
 			usedMem.Add(-oldCapBytes)
 		}
 		s.limit = (newCap * 7) / 10
-		s.accounted = newCapBytes + 48
+		s.accounted = newCapBytes + int64(unsafe.Sizeof(roaringWideU64Set{}))
 		mask = newMask
 		pos = h & mask
 		for s.tags[pos] != 0 {

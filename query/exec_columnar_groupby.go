@@ -2001,6 +2001,9 @@ func finalizeTypedAggValue(
 			return Float64Value(acc.floatExt())
 		case sibKindString:
 			off, blen := acc.strRange()
+			if blen == 0 {
+				return Value{Kind: KindString}
+			}
 			b := arena[off : off+blen]
 			if borrowed {
 				return StringBytesValue(b)
@@ -2748,6 +2751,10 @@ func decodeMultiKeyValues(raw []byte, dst []Value, keyCount int, borrowed bool) 
 		case 0x02:
 			blen := int(binary.LittleEndian.Uint32(raw[pos : pos+4]))
 			pos += 4
+			if blen == 0 {
+				dst[ki] = Value{Kind: KindString}
+				continue
+			}
 			b := raw[pos : pos+blen]
 			pos += blen
 			if borrowed {

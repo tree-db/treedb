@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/zeebo/xxh3"
 	"treedb.dev/collections"
@@ -455,10 +456,37 @@ func (cp *CompiledPlan) compileCB1B14PartGroupByPlan(allowAllShapes bool) (cb1b1
 	if cp.opts.MaxScanDocs > 0 && hasFloatSumAvg {
 		return cb1b14PartPlan{}, false
 	}
-	if !allowAllShapes && len(plan.distinctCols) < 2 && !hasStringMinMax {
+	if !allowAllShapes && len(plan.distinctCols) < 2 && (!hasStringMinMax || cp.opts.MaxMemoryBytes <= 0) {
 		return cb1b14PartPlan{}, false
 	}
 	return plan, true
+}
+
+const (
+	cb1b14CompactStrSetStructBytes = int64(unsafe.Sizeof(cb1b14CompactStrSet{}))
+	cb1b14WideSetPtrBytes          = int64(unsafe.Sizeof((*roaringWideU64Set)(nil)))
+	cb1b14StrSetPtrBytes           = int64(unsafe.Sizeof((*cb1b14CompactStrSet)(nil)))
+)
+
+func newCB1B14SpillStore(numParts, maxOpenWriters int, maxMem int64, curMem, peakMem *atomic.Int64, parentDir string) *queryspill.Store {
+	return queryspill.NewWithMaxOpen(
+		numParts,
+		maxOpenWriters,
+		maxMem,
+		curMem,
+		peakMem,
+		parentDir,
+		queryspill.WithErrMemoryLimit(ErrMemoryLimitExceeded),
+		queryspill.WithTempDirPrefix("treedb-cb1b14-spill-*"),
+		queryspill.WithOnSpillDir(func(dir string) {
+			if hooks := pairDistinctSpillHooks.Load(); hooks != nil && hooks.onSpillDir != nil {
+				hooks.onSpillDir(dir)
+			}
+			if hooks := cb1b2SpillHooks.Load(); hooks != nil && hooks.onSpillDir != nil {
+				hooks.onSpillDir(dir)
+			}
+		}),
+	)
 }
 
 // cb1b14CompactStrSet is a budgeted open-addressed distinct byte-string set
@@ -477,7 +505,7 @@ func (s *cb1b14CompactStrSet) approxBytes() int64 {
 	if s == nil {
 		return 0
 	}
-	return int64(len(s.tags))*5 + int64(cap(s.hashes))*16 + int64(cap(s.arena)) + 64
+	return int64(len(s.tags))*5 + int64(cap(s.hashes))*16 + int64(cap(s.arena)) + cb1b14CompactStrSetStructBytes
 }
 
 func (s *cb1b14CompactStrSet) release(mem *pairDistMemTracker) {
@@ -500,7 +528,7 @@ func (s *cb1b14CompactStrSet) insertCharged(b []byte, h uint64, mem *pairDistMem
 	if len(s.tags) == 0 {
 		const initCap = 16
 		initArena := max(len(b)*2, 32)
-		need := int64(initCap)*5 + int64(8)*16 + int64(initArena) + 64
+		need := int64(initCap)*5 + int64(8)*16 + int64(initArena) + cb1b14CompactStrSetStructBytes
 		if !mem.reserve(need) {
 			return ErrMemoryLimitExceeded
 		}
@@ -546,7 +574,7 @@ func (s *cb1b14CompactStrSet) insertCharged(b []byte, h uint64, mem *pairDistMem
 	if len(s.arena)+len(b) > projArena {
 		projArena = max(projArena*2, len(s.arena)+len(b))
 	}
-	projBytes := int64(projTags)*5 + int64(projHashes)*16 + int64(projArena) + 64
+	projBytes := int64(projTags)*5 + int64(projHashes)*16 + int64(projArena) + cb1b14CompactStrSetStructBytes
 	if delta := projBytes - s.accounted; delta > 0 {
 		if !mem.reserve(delta) {
 			return ErrMemoryLimitExceeded
@@ -602,6 +630,7 @@ func (s *cb1b14CompactStrSet) insertCharged(b []byte, h uint64, mem *pairDistMem
 //   - states[gid] == 1: 1 inline value at v0[gid]
 //   - states[gid] == 2: 2 inline values at v0[gid], v1[gid]
 //   - states[gid] == 3: promoted overflow set at index int(v0[gid])
+//   - states[gid] == 4: finalized cardinality stored in v0[gid]
 //
 // For string columns, inline v0/v1 store (uint64(off) | (uint64(len) << 32)) into inlineArena.
 type cb1b14ColDistAccum struct {
@@ -614,7 +643,9 @@ type cb1b14ColDistAccum struct {
 	narrowOver    []roaringColAccum
 	narrowOverMem int64
 	wideOver      []*roaringWideU64Set
+	wideOverMem   int64
 	strOver       []*cb1b14CompactStrSet
+	strOverMem    int64
 }
 
 func (c *cb1b14ColDistAccum) release(mem *pairDistMemTracker) {
@@ -630,10 +661,18 @@ func (c *cb1b14ColDistAccum) release(mem *pairDistMemTracker) {
 		c.wideOver[i].release(mem.cur)
 	}
 	c.wideOver = nil
+	if c.wideOverMem > 0 {
+		mem.release(c.wideOverMem)
+		c.wideOverMem = 0
+	}
 	for i := range c.strOver {
 		c.strOver[i].release(mem)
 	}
 	c.strOver = nil
+	if c.strOverMem > 0 {
+		mem.release(c.strOverMem)
+		c.strOverMem = 0
+	}
 	if cap(c.inlineArena) > 0 {
 		mem.release(int64(cap(c.inlineArena)))
 	}
@@ -736,6 +775,17 @@ func (c *cb1b14ColDistAccum) addU64(gid int, u uint64, mem *pairDistMemTracker) 
 			c.states[gid] = 3
 			return nil
 		}
+		if len(c.wideOver) == cap(c.wideOver) {
+			newCap := max(cap(c.wideOver)*2, 16)
+			delta := int64(newCap)*cb1b14WideSetPtrBytes - c.wideOverMem
+			if delta > 0 && !mem.reserve(delta) {
+				return ErrMemoryLimitExceeded
+			}
+			grown := make([]*roaringWideU64Set, len(c.wideOver), newCap)
+			copy(grown, c.wideOver)
+			c.wideOver = grown
+			c.wideOverMem += delta
+		}
 		ws, err := newRoaringWideU64SetCharged(16, mem.cur, mem.peak, mem.maxMem)
 		if err != nil {
 			return err
@@ -806,6 +856,17 @@ func (c *cb1b14ColDistAccum) addBytes(gid int, b []byte, mem *pairDistMemTracker
 		if int(len1) == len(b) && bytes.Equal(c.inlineArena[off1:off1+len1], b) {
 			return nil
 		}
+		if len(c.strOver) == cap(c.strOver) {
+			newCap := max(cap(c.strOver)*2, 16)
+			delta := int64(newCap)*cb1b14StrSetPtrBytes - c.strOverMem
+			if delta > 0 && !mem.reserve(delta) {
+				return ErrMemoryLimitExceeded
+			}
+			grown := make([]*cb1b14CompactStrSet, len(c.strOver), newCap)
+			copy(grown, c.strOver)
+			c.strOver = grown
+			c.strOverMem += delta
+		}
 		ss := &cb1b14CompactStrSet{}
 		b0 := c.inlineArena[off0 : off0+len0]
 		b1 := c.inlineArena[off1 : off1+len1]
@@ -832,6 +893,28 @@ func (c *cb1b14ColDistAccum) addBytes(gid int, b []byte, mem *pairDistMemTracker
 	}
 }
 
+func (c *cb1b14ColDistAccum) finalizeGID(gid int, mem *pairDistMemTracker) error {
+	if gid >= len(c.states) || c.states[gid] == 4 {
+		return nil
+	}
+	cnt, err := c.cardinality(gid, mem)
+	if err != nil {
+		return err
+	}
+	if c.states[gid] == 3 {
+		ovIdx := int(c.v0[gid])
+		switch c.kind {
+		case cb1b14DistInt64:
+			c.wideOver[ovIdx].release(mem.cur)
+		case cb1b14DistString:
+			c.strOver[ovIdx].release(mem)
+		}
+	}
+	c.v0[gid] = uint64(cnt)
+	c.states[gid] = 4
+	return nil
+}
+
 func (c *cb1b14ColDistAccum) cardinality(gid int, mem *pairDistMemTracker) (int64, error) {
 	if gid >= len(c.states) {
 		return 0, nil
@@ -839,6 +922,9 @@ func (c *cb1b14ColDistAccum) cardinality(gid int, mem *pairDistMemTracker) (int6
 	st := c.states[gid]
 	if st <= 2 {
 		return int64(st), nil
+	}
+	if st == 4 {
+		return int64(c.v0[gid]), nil
 	}
 	ovIdx := int(c.v0[gid])
 	switch c.kind {
@@ -1310,7 +1396,7 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 	if !ok {
 		return nil, false, nil
 	}
-	if maxMem > 0 && maxMem < pairDistinctMinSpillBudgetBytes {
+	if maxMem > 0 && maxMem < cb1b2MinSpillBudgetBytes {
 		return nil, true, ErrMemoryLimitExceeded
 	}
 
@@ -1318,17 +1404,23 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 	partShift := 64 - bits.Len(uint(numParts-1))
 
 	var (
-		scanCount   atomic.Int64
-		usedMem     atomic.Int64
-		peakMem     atomic.Int64
-		fallbackHit atomic.Bool
-		schemaReady atomic.Bool
-		schemaMu    sync.Mutex
-		schema      cb1b14SpillSchema
+		scanCount          atomic.Int64
+		usedMem            atomic.Int64
+		peakMem            atomic.Int64
+		workerFlushes      atomic.Int64
+		fallbackHit        atomic.Bool
+		schemaReady        atomic.Bool
+		schemaMu           sync.Mutex
+		schema             cb1b14SpillSchema
+		spilledBytesTotal  int64
+		spilledChunksTotal int64
+		partsProcessed     int64
+		recKeySplits       int64
+		distElemSplits     int64
 	)
 	mem := pairDistMemTracker{cur: &usedMem, peak: &peakMem, maxMem: maxMem}
 
-	spillStore := newPairDistinctSpillStore(numParts, pairDistinctSpillMaxOpenWriters, maxMem, &usedMem, &peakMem, "")
+	spillStore := newCB1B14SpillStore(numParts, pairDistinctSpillMaxOpenWriters, maxMem, &usedMem, &peakMem, "")
 	defer spillStore.Close()
 
 	type p1Worker struct {
@@ -1396,6 +1488,7 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 		cnt := w.recs[pi]
 		w.bufs[pi] = data[:0]
 		w.recs[pi] = 0
+		workerFlushes.Add(1)
 		return spillStore.AppendChunk(pi, data, cnt)
 	}
 	flushWorkerLargest := func(w *p1Worker) error {
@@ -2089,6 +2182,9 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 	if scanErr != nil && !errors.Is(scanErr, errUnnestEarlyStop) {
 		return nil, true, scanErr
 	}
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, true, cerr
+	}
 
 	if !schemaReady.Load() {
 		cb1b14PartExecHits.Add(1)
@@ -2127,6 +2223,11 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 	if err := spillStore.SealForRead(); err != nil {
 		return nil, true, err
 	}
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, true, cerr
+	}
+	spilledBytesTotal += spillStore.SpilledBytes()
+	spilledChunksTotal += spillStore.SpilledChunks()
 
 	numKeys := len(p.keySlots)
 	tupleCols := numKeys + len(cp.groupAggs)
@@ -2208,11 +2309,32 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 			return nil
 		})
 		if chunkErr != nil && !errors.Is(chunkErr, errUnnestEarlyStop) {
-			tbl.release()
-			return chunkErr
+			if errors.Is(chunkErr, ErrMemoryLimitExceeded) && depth < pairDistinctSpillMaxDepth {
+				needSplit = true
+			} else {
+				tbl.release()
+				return chunkErr
+			}
+		}
+
+		if !needSplit && schema.numDist > 0 {
+			maxGID := tbl.numGroups
+			for di := 0; di < schema.numDist && !needSplit; di++ {
+				for gid := 0; gid < maxGID; gid++ {
+					if ferr := tbl.distCols[di].finalizeGID(gid, &mem); ferr != nil {
+						if errors.Is(ferr, ErrMemoryLimitExceeded) && depth < pairDistinctSpillMaxDepth {
+							needSplit = true
+							break
+						}
+						tbl.release()
+						return ferr
+					}
+				}
+			}
 		}
 
 		if !needSplit {
+			partsProcessed++
 			store.ReleasePartition(pi)
 			// Emit aggregated groups from tbl directly to emitter (GroupRowSink / TopK / tuples).
 			emitGID := func(gid int, keyNull bool, keyI64 int64, keyBytes []byte) error {
@@ -2236,6 +2358,8 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 					case schema.singleStrK:
 						if keyNull {
 							dst[0] = NullValue()
+						} else if len(keyBytes) == 0 {
+							dst[0] = Value{Kind: KindString}
 						} else if borrowed {
 							dst[0] = StringBytesValue(keyBytes)
 						} else {
@@ -2320,12 +2444,13 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 		// Partition exceeded RAM budget: release partial table and recursively split into subParts.
 		tbl.release()
 		cb1b14PartRecursiveSplits.Add(1)
+		recKeySplits++
 		subParts := pairDistinctSpillSubParts
 		if maxMem > 0 && maxMem < 512<<10 {
 			subParts = pairDistinctSpillSubTightParts
 		}
 		subShift := 64 - bits.Len(uint(subParts-1))
-		child := newPairDistinctSpillStore(subParts, subParts, maxMem, &usedMem, &peakMem, store.Dir())
+		child := newCB1B14SpillStore(subParts, subParts, maxMem, &usedMem, &peakMem, store.Dir())
 		defer child.Close()
 
 		var (
@@ -2423,6 +2548,8 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 		if err := child.SealForRead(); err != nil {
 			return err
 		}
+		spilledBytesTotal += child.SpilledBytes()
+		spilledChunksTotal += child.SpilledChunks()
 
 		if !multiKey && hasFirst {
 			// Single hot group key whose distinct sets or string arenas exceeded RAM:
@@ -2491,7 +2618,8 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 				}
 			}
 			for di := 0; di < schema.numDist; di++ {
-				valStore := newPairDistinctSpillStore(subParts, subParts, maxMem, &usedMem, &peakMem, child.Dir())
+				distElemSplits++
+				valStore := newCB1B14SpillStore(subParts, subParts, maxMem, &usedMem, &peakMem, child.Dir())
 				isStr := p.distinctCols[di].kind == cb1b14DistString
 				for si := 0; si < subParts; si++ {
 					if !child.HasSpilled(si) {
@@ -2571,6 +2699,8 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 					valStore.Close()
 					return err
 				}
+				spilledBytesTotal += valStore.SpilledBytes()
+				spilledChunksTotal += valStore.SpilledChunks()
 				var countValPart func(vs *queryspill.Store, vpi int, vdepth int) (int64, error)
 				countValPart = func(vs *queryspill.Store, vpi int, vdepth int) (int64, error) {
 					if !vs.HasSpilled(vpi) {
@@ -2654,7 +2784,7 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 					if sSet != nil {
 						sSet.release(&mem)
 					}
-					vChild := newPairDistinctSpillStore(subParts, subParts, maxMem, &usedMem, &peakMem, vs.Dir())
+					vChild := newCB1B14SpillStore(subParts, subParts, maxMem, &usedMem, &peakMem, vs.Dir())
 					defer vChild.Close()
 					serr := vs.ForEachChunk(ctx, vpi, &readScratch, func(chunk []byte, _ int) error {
 						pos := 0
@@ -2696,6 +2826,8 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 					if err := vChild.SealForRead(); err != nil {
 						return 0, err
 					}
+					spilledBytesTotal += vChild.SpilledBytes()
+					spilledChunksTotal += vChild.SpilledChunks()
 					var sum int64
 					for vsi := 0; vsi < subParts; vsi++ {
 						c, rerr := countValPart(vChild, vsi, vdepth+1)
@@ -2733,6 +2865,8 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 				case schema.singleStrK:
 					if firstNull {
 						dst[0] = NullValue()
+					} else if len(firstKey) == 0 {
+						dst[0] = Value{Kind: KindString}
 					} else if borrowed {
 						dst[0] = StringBytesValue(firstKey)
 					} else {
@@ -2762,6 +2896,16 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 			)
 		}
 
+		if firstKeyMem > 0 {
+			mem.release(firstKeyMem)
+			firstKeyMem = 0
+		}
+		firstKey = nil
+		if encBufMem > 0 {
+			mem.release(encBufMem)
+			encBufMem = 0
+		}
+		encBuf = nil
 		for si := 0; si < subParts; si++ {
 			if err := processPartition(child, si, depth+1); err != nil {
 				return err
@@ -2794,7 +2938,17 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 	}
 
 	cb1b14PartExecHits.Add(1)
-	cb1b14PartSpillBytes.Add(spillStore.SpilledBytes())
+	cb1b14PartSpillBytes.Add(spilledBytesTotal)
+	if hooks := cb1b2SpillHooks.Load(); hooks != nil && hooks.onComplete != nil {
+		hooks.onComplete(cb1b2SpillTelemetry{
+			spilledBytes:        spilledBytesTotal,
+			spilledChunks:       spilledChunksTotal,
+			workerFlushes:       workerFlushes.Load(),
+			recursiveKeySplits:  recKeySplits,
+			distinctElemSplits:  distElemSplits,
+			partitionsProcessed: partsProcessed,
+		})
+	}
 	if stats != nil {
 		stats.RowsExamined = scanCount.Load()
 		stats.PrimaryDocsRead = 0

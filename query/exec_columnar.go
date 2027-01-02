@@ -2657,6 +2657,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		return rows, err
 	}
 	var roaringScanCount atomic.Int64
+	cb1b14Attempted := false
 	{
 		var roaringSinkInvoked atomic.Bool
 		roaringCP := cp
@@ -2683,21 +2684,24 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 				return cp.execColumnarFallbackWithPriorScan(ctx, stats, roaringScanCount.Load())
 			}
-			if errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= pairDistinctMinSpillBudgetBytes && maxScan <= 0 {
+			if errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes && maxScan <= 0 {
 				// Spill multi-column / wide-int64 COUNT(DISTINCT) natively via queryspill.Store (q095)
 				// before falling back to generic tuple-level arenaGroupTable.
 				var spillStats ExecutionStats
 				if stats != nil {
 					spillStats = *stats
 				}
+				cb1b14Attempted = true
 				if sRows, sUsed, sErr := roaringCP.tryExecColumnarCB1B14PartitionedGroupBy(ctx, workers, maxMem, 0, true, &spillStats); sErr != nil || sUsed {
 					if !roaringSinkInvoked.Load() && errors.Is(sErr, collections.ErrColumnQueryPlanUnsupported) {
 						return cp.execColumnarFallback(ctx, stats)
 					}
-					if stats != nil && (sErr == nil || roaringSinkInvoked.Load()) {
-						*stats = spillStats
+					if !(errors.Is(sErr, ErrMemoryLimitExceeded) && !roaringSinkInvoked.Load()) {
+						if stats != nil && (sErr == nil || roaringSinkInvoked.Load()) {
+							*stats = spillStats
+						}
+						return sRows, sErr
 					}
-					return sRows, sErr
 				}
 			}
 			if !(errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes && maxScan <= 0) {
@@ -2789,6 +2793,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	}
 	if !skipFastPaths && (priorScanned == 0 || maxScan == 0 || remMaxScan > 0) {
 		skipMultiKey := false
+		postMKSpillNeeded := false
 		var fastStats ExecutionStats
 		if stats != nil {
 			fastStats = *stats
@@ -2805,6 +2810,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			}
 			if errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes && maxScan <= 0 {
 				skipMultiKey = true
+				postMKSpillNeeded = true
 			} else {
 				if stats != nil {
 					*stats = fastStats
@@ -2830,7 +2836,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 					return cp.execColumnarFallbackWithPriorScan(ctx, stats, priorScanned+fastStats.RowsExamined)
 				}
-				if !(errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes && maxScan <= 0) {
+				if errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes && maxScan <= 0 {
+					postMKSpillNeeded = true
+				} else {
 					if stats != nil {
 						*stats = fastStats
 						if err == nil && priorScanned > 0 {
@@ -2843,12 +2851,12 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		}
 		// Spill high-cardinality GROUP BY with string/date MIN/MAX (q064) or multi-column
 		// COUNT(DISTINCT) (q095) natively via queryspill.Store when MultiKey declines / exceeds RAM.
-		if !sinkInvoked.Load() && (priorScanned == 0 || maxScan == 0) {
+		if !cb1b14Attempted && !sinkInvoked.Load() && (priorScanned == 0 || maxScan == 0) {
 			fastStats = ExecutionStats{}
 			if stats != nil {
 				fastStats = *stats
 			}
-			if rows, used, err := attemptCP.tryExecColumnarCB1B14PartitionedGroupBy(ctx, workers, maxMem, remMaxScan, false, &fastStats); err != nil || used {
+			if rows, used, err := attemptCP.tryExecColumnarCB1B14PartitionedGroupBy(ctx, workers, maxMem, remMaxScan, postMKSpillNeeded, &fastStats); err != nil || used {
 				if err != nil && sinkInvoked.Load() {
 					if stats != nil {
 						*stats = fastStats

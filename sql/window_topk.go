@@ -3674,7 +3674,11 @@ func evalTypedTop1PredRow(batch *collections.ProjectedColumnBatch, p *typedTop1P
 		}
 		if hasLUT {
 			if len(sl.DictCodesU32) > 0 {
-				return r < len(sl.DictCodesU32) && int(sl.DictCodesU32[r]) < len(lut) && lut[sl.DictCodesU32[r]] != 0
+				if r >= len(sl.DictCodesU32) {
+					return false
+				}
+				code := sl.DictCodesU32[r]
+				return uint64(code) < uint64(len(lut)) && lut[code] != 0
 			}
 			return r < len(sl.DictCodes) && sl.DictCodes[r] >= 0 && int(sl.DictCodes[r]) < len(lut) && lut[sl.DictCodes[r]] != 0
 		}
@@ -3768,11 +3772,12 @@ func (ec *extendedExecCtx) tryEvalTypedParallelInt64Top1(
 	}
 	scanWorkers = max(1, min(scanWorkers, 16))
 	var spillTrigger, stageMax, shardMapCap int64
-	numParts := 64
-	if scanWorkers < 4 {
-		numParts = 32
+	numParts := 32
+	if scanWorkers >= 4 && (budgetLimit == 0 || budgetLimit > 4<<20) {
+		numParts = 64
 	}
 	maxOpenFDs := 32
+	shardBatchCap := 64
 	if budgetLimit > 0 {
 		if budgetLimit < 32<<10 {
 			return false, nil
@@ -3783,26 +3788,37 @@ func (ec *extendedExecCtx) tryEvalTypedParallelInt64Top1(
 			spillTrigger = budgetLimit / 2
 		}
 		stageMax = budgetLimit - spillTrigger
-		for numParts > 4 && spillTrigger/int64(numParts) < 4<<10 {
-			numParts >>= 1
-		}
-		shardMapCap = spillTrigger / int64(numParts)
+		// Preserve full 32-way spill fan-out under tight budgets (never collapsing
+		// numParts below 32) so per-partition replay memory matches the boxed path.
+		shardMapCap = max(int64(1024), spillTrigger/int64(numParts))
 		if budgetLimit < 512<<10 {
 			maxOpenFDs = min(numParts, 8)
 		} else {
 			maxOpenFDs = min(numParts, 32)
+		}
+		// Bound total per-worker shard staging buffers to <= stageMax/4; drop to
+		// scanWorkers=1 (zero shardBufs) when budget is too tight for parallel staging.
+		rowBytes := int64(unsafe.Sizeof(typedTop1Row{}))
+		scratchLimit := stageMax / 4
+		for scanWorkers > 1 && int64(scanWorkers)*int64(numParts)*int64(shardBatchCap)*rowBytes > scratchLimit {
+			if shardBatchCap > 8 {
+				shardBatchCap >>= 1
+			} else {
+				scanWorkers--
+			}
 		}
 	}
 	shardMask := uint64(numParts - 1)
 	recSize := 8 + 8*ordSpec.nOrd + 8*nPay + 3
 
 	var (
-		spillInitMu sync.Mutex
-		spillStore  *queryspill.Store
-		spillCurMem atomic.Int64
-		spillPkMem  atomic.Int64
-		spilled     atomic.Bool
-		emittedAny  atomic.Bool
+		spillInitMu    sync.Mutex
+		spillStore     *queryspill.Store
+		spillCurMem    atomic.Int64
+		spillPkMem     atomic.Int64
+		liveShardBytes atomic.Int64
+		spilled        atomic.Bool
+		emittedAny     atomic.Bool
 	)
 	defer func() {
 		if spillStore != nil {
@@ -3841,7 +3857,7 @@ func (ec *extendedExecCtx) tryEvalTypedParallelInt64Top1(
 		store := ensureSpillStore()
 		chunkCap := 64 << 10
 		if stageMax > 0 {
-			chunkCap = min(chunkCap, max(recSize*16, int(stageMax/4)))
+			chunkCap = int(min(int64(chunkCap), max(int64(recSize*16), stageMax/4)))
 		}
 		allocCap := min(chunkCap, len(sh.entries)*recSize)
 		if stageMax > 0 && !queryspill.TryReserveAtomicMem(&spillCurMem, &spillPkMem, int64(allocCap), stageMax) {
@@ -3883,6 +3899,9 @@ func (ec *extendedExecCtx) tryEvalTypedParallelInt64Top1(
 				return err
 			}
 		}
+		if sh.entryBytes > 0 {
+			liveShardBytes.Add(-sh.entryBytes)
+		}
 		sh.entries, sh.entryBytes = nil, 0
 		return nil
 	}
@@ -3901,7 +3920,8 @@ func (ec *extendedExecCtx) tryEvalTypedParallelInt64Top1(
 				}
 				continue
 			}
-			if shardMapCap > 0 && sh.entryBytes+typedTop1EntryMemBytes > shardMapCap {
+			if (shardMapCap > 0 && sh.entryBytes+typedTop1EntryMemBytes > shardMapCap) ||
+				(spillTrigger > 0 && len(sh.entries) > 0 && liveShardBytes.Load()+typedTop1EntryMemBytes > spillTrigger) {
 				if err := flushShardLocked(p, sh); err != nil {
 					return err
 				}
@@ -3915,11 +3935,11 @@ func (ec *extendedExecCtx) tryEvalTypedParallelInt64Top1(
 			}
 			sh.entries[r.key] = r.en
 			sh.entryBytes += typedTop1EntryMemBytes
+			liveShardBytes.Add(typedTop1EntryMemBytes)
 		}
 		return nil
 	}
 
-	const shardBatchCap = 64
 	type typedTop1Worker struct {
 		hasNullPart, nullMiss bool
 		nullEntry             typedTop1Entry
@@ -3978,7 +3998,8 @@ func (ec *extendedExecCtx) tryEvalTypedParallelInt64Top1(
 		Workers: scanWorkers, ZeroCopyGranules: true, ZonePredicates: zonePreds,
 		AcceptDictCodesU32: true, SkipStringDictMaterialization: true, SkipDictBytesMaterialization: true,
 	}
-	if len(preds) > 0 && len(whereCols) > 0 && len(whereCols) < len(reqCols) {
+	hasPreFilter := len(preds) > 0 && len(whereCols) > 0 && len(whereCols) < len(reqCols)
+	if hasPreFilter {
 		scanOpts.PreFilterColumns = whereCols
 		scanOpts.PreFilterGranule = func(workerID int, batch *collections.ProjectedColumnBatch) (bool, error) {
 			if batch.Rows == 0 {
@@ -4022,11 +4043,7 @@ func (ec *extendedExecCtx) tryEvalTypedParallelInt64Top1(
 			}
 			return false, nil
 		}
-		windowTopKPreFilterActive.Add(1)
 	}
-
-	windowTopKColumnarHits.Add(1)
-	windowTopKTypedInt64Top1Hits.Add(1)
 
 	_, scanErr := col.ScanProjectedColumnsParallel(ec.ctx, reqCols, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		emittedAny.Store(true)
@@ -4112,7 +4129,8 @@ func (ec *extendedExecCtx) tryEvalTypedParallelInt64Top1(
 					sh.entries[k] = en
 					continue
 				}
-				if shardMapCap > 0 && sh.entryBytes+typedTop1EntryMemBytes > shardMapCap {
+				if (shardMapCap > 0 && sh.entryBytes+typedTop1EntryMemBytes > shardMapCap) ||
+					(spillTrigger > 0 && len(sh.entries) > 0 && liveShardBytes.Load()+typedTop1EntryMemBytes > spillTrigger) {
 					if err := flushShardLocked(p, sh); err != nil {
 						return err
 					}
@@ -4128,6 +4146,7 @@ func (ec *extendedExecCtx) tryEvalTypedParallelInt64Top1(
 				readPayloads(batch, r, &en)
 				sh.entries[k] = en
 				sh.entryBytes += typedTop1EntryMemBytes
+				liveShardBytes.Add(typedTop1EntryMemBytes)
 				continue
 			}
 
@@ -4158,11 +4177,22 @@ func (ec *extendedExecCtx) tryEvalTypedParallelInt64Top1(
 		}
 		return nil
 	})
+	// Release scan-phase per-worker scratch before replay and emission.
+	for i := range workers {
+		workers[i].shardBufs = nil
+		workers[i].dictLUTs = nil
+		workers[i].preLUTs = nil
+	}
 	if scanErr != nil {
 		if !emittedAny.Load() && errors.Is(scanErr, collections.ErrColumnQueryPlanUnsupported) {
 			return false, nil
 		}
 		return false, scanErr
+	}
+	windowTopKColumnarHits.Add(1)
+	windowTopKTypedInt64Top1Hits.Add(1)
+	if hasPreFilter {
+		windowTopKPreFilterActive.Add(1)
 	}
 
 	outTbl := buildColumnarTopKOutputSchema(stmt, rnIdx, outCols, schemaTbl)
@@ -4208,19 +4238,21 @@ func (ec *extendedExecCtx) tryEvalTypedParallelInt64Top1(
 		}
 	}
 	emitMap := func(m map[int64]typedTop1Entry) error {
-		if len(m) == 0 {
+		rem := len(m)
+		if rem == 0 {
 			return nil
 		}
 		const slabRows = 4096
-		slab := make([]query.Value, min(len(m), slabRows)*nOut)
+		slab := make([]query.Value, min(rem, slabRows)*nOut)
 		off := 0
 		for k, en := range m {
 			if off+nOut > len(slab) {
-				slab = make([]query.Value, slabRows*nOut)
+				slab = make([]query.Value, min(rem, slabRows)*nOut)
 				off = 0
 			}
 			row := slab[off : off+nOut : off+nOut]
 			off += nOut
+			rem--
 			fillRow(row, k, false, false, &en)
 			if err := emitRow(row); err != nil {
 				return err

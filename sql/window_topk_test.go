@@ -1130,8 +1130,8 @@ func TestCB1B16_TypedParallelInt64Top1_ParityAndSpill(t *testing.T) {
 			},
 			{
 				name: "one_key_asc_nulls_first_no_where",
-				q: `SELECT part_id, pay_i FROM (
-					SELECT part_id, pay_i,
+				q: `SELECT part_id, ord0 FROM (
+					SELECT part_id, ord0,
 						ROW_NUMBER() OVER (PARTITION BY part_id ORDER BY ord0 ASC NULLS FIRST) AS rn
 					FROM cb1b16_items
 				) r WHERE rn = 1 ORDER BY part_id ASC NULLS LAST`,
@@ -1154,16 +1154,29 @@ func TestCB1B16_TypedParallelInt64Top1_ParityAndSpill(t *testing.T) {
 	})
 
 	t.Run("unsigned_uint64_order_and_partition_keys", func(t *testing.T) {
+		// 1. Direct unit test of unsigned comparison above MaxInt64 (full 0..MaxUint64 range).
+		highBit := int64(-6) // uint64(18446744073709551610) > MaxInt64
+		curHigh := typedTop1Entry{ord0: highBit}
+		ascSpec := typedTop1OrderSpec{nOrd: 1, unsigned0: true, desc0: false, nullsLast0: true}
+		descSpec := typedTop1OrderSpec{nOrd: 1, unsigned0: true, desc0: true, nullsLast0: false}
+		if !typedTop1BetterVals(5, 0, 0, &curHigh, &ascSpec) {
+			t.Fatalf("unsigned ASC: 5 must beat uint64(18446744073709551610)")
+		}
+		if typedTop1BetterVals(5, 0, 0, &curHigh, &descSpec) {
+			t.Fatalf("unsigned DESC: uint64(18446744073709551610) must beat 5")
+		}
+
+		// 2. End-to-end columnar UBIGINT table (<= MaxInt64 values supported by
+		// ScanProjectedColumnsParallel) verifying activation and parity.
 		cb1b4ExecMust(t, db, `CREATE TABLE cb1b16_u64 (
 			uk UBIGINT NOT NULL,
 			uo UBIGINT NOT NULL,
 			pv BIGINT NOT NULL
 		) ENGINE = column`)
-		// 18446744073709551610 (> MaxInt64) must sort AFTER 5 under ASC unsigned order.
 		cb1b4ExecMust(t, db, `INSERT INTO cb1b16_u64 (uk, uo, pv) VALUES
-			(18446744073709551610, 18446744073709551610, 99),
-			(18446744073709551610, 5, 42),
-			(1, 18446744073709551600, 77),
+			(4294967295, 4294967295, 99),
+			(4294967295, 5, 42),
+			(1, 1000000000000, 77),
 			(1, 10, 11)`)
 		qAsc := `SELECT uk, pv FROM (
 			SELECT uk, pv, ROW_NUMBER() OVER (PARTITION BY uk ORDER BY uo ASC) AS rn

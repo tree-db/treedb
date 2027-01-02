@@ -2404,6 +2404,7 @@ type extendedExecCtx struct {
 	opts            query.QueryOptions
 	budget          *memBudget
 	ctes            map[string]*memTable
+	spilledCTEs     map[string]*spilledCTERel
 	visitedViews    map[string]bool
 	populateSchemas map[*populateCastTarget]*populateRecordSchema
 	loadTable       extendedTableLoader
@@ -2694,17 +2695,32 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 
 	// 1. Materialize CTEs sequentially in definition order.
 	var prevCTEs map[string]*memTable
+	var prevSpilledCTEs map[string]*spilledCTERel
 	if len(stmt.With) > 0 {
 		prevCTEs = make(map[string]*memTable, len(ec.ctes))
 		for k, v := range ec.ctes {
 			prevCTEs[k] = v
 		}
-		defer func() { ec.ctes = prevCTEs }()
+		if len(ec.spilledCTEs) > 0 {
+			prevSpilledCTEs = make(map[string]*spilledCTERel, len(ec.spilledCTEs))
+			for k, v := range ec.spilledCTEs {
+				prevSpilledCTEs[k] = v
+			}
+		}
+		var ownedSpilled []*spilledCTERel
+		defer func() {
+			ec.ctes = prevCTEs
+			ec.spilledCTEs = prevSpilledCTEs
+			for _, rel := range ownedSpilled {
+				rel.Close()
+			}
+		}()
 
 		var deferredCTEs map[string]*CTEDef
 		var streamDeferred map[string]*CTEDef
+		ctePartPlan := inferCTEPartitionHints(stmt)
 		for cteIdx, cte := range stmt.With {
-			if !zeroRowMode && outer == nil && tryDeferGroupByCTEForWindowTopKHook != nil {
+			if !zeroRowMode && outer == nil && tryDeferGroupByCTEForWindowTopKHook != nil && !ec.stmtTreeReferencesSpilledCTE(cte.Query) {
 				if deferredCTEs == nil {
 					deferredCTEs = make(map[string]*CTEDef)
 				}
@@ -2717,7 +2733,7 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 					continue
 				}
 			}
-			if tryDeferStreamCTE(ec, stmt, outer, zeroRowMode, cteIdx, streamDeferred) {
+			if !ec.stmtTreeReferencesSpilledCTE(cte.Query) && tryDeferStreamCTE(ec, stmt, outer, zeroRowMode, cteIdx, streamDeferred) {
 				if streamDeferred == nil {
 					streamDeferred = make(map[string]*CTEDef)
 				}
@@ -2748,6 +2764,7 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 						mat = normalizeDerivedMemTable(mat, cte.Query)
 					}
 					ec.ctes[cte.Name] = mat
+					delete(ec.spilledCTEs, cte.Name)
 					continue
 				}
 			}
@@ -2769,6 +2786,7 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 						mat = normalizeDerivedMemTable(mat, cte.Query)
 					}
 					ec.ctes[cte.Name] = mat
+					delete(ec.spilledCTEs, cte.Name)
 					continue
 				}
 				if err := materializeDeferredCTEsForQuery(ec, stmt, outer, zeroRowMode, cte.Query, streamDeferred); err != nil {
@@ -2779,6 +2797,22 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 				if err := materializeDeferredCTEsForQuery(ec, stmt, outer, zeroRowMode, cte.Query, deferredCTEs); err != nil {
 					return nil, err
 				}
+			}
+			if mat, spRel, handled, sErr := ec.tryEvalSpillableCTE(cte, outer, zeroRowMode, cteHint, ctePartPlan); sErr != nil {
+				return nil, sErr
+			} else if handled {
+				if spRel != nil {
+					ownedSpilled = append(ownedSpilled, spRel)
+					if ec.spilledCTEs == nil {
+						ec.spilledCTEs = make(map[string]*spilledCTERel, len(stmt.With))
+					}
+					ec.spilledCTEs[cte.Name] = spRel
+					delete(ec.ctes, cte.Name)
+				} else {
+					ec.ctes[cte.Name] = mat
+					delete(ec.spilledCTEs, cte.Name)
+				}
+				continue
 			}
 			mat, err := ec.evalSelectWithModeHint(cte.Query, outer, zeroRowMode, cteHint)
 			if err != nil {
@@ -2796,6 +2830,7 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 				mat = normalizeDerivedMemTable(mat, cte.Query)
 			}
 			ec.ctes[cte.Name] = mat
+			delete(ec.spilledCTEs, cte.Name)
 		}
 		if len(streamDeferred) > 0 {
 			if tbl, handled, sErr := tryEvalDeferredStreamCTEsForMain(ec, stmt, outer, zeroRowMode, streamDeferred); sErr != nil {
@@ -2820,7 +2855,7 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 	var preResolvedWhere Expr
 	var preResolvedSelect []SelectItem
 	var preResolvedHaving Expr
-	if !zeroRowMode && ec.loadTable == nil && stmt.HasExtended {
+	if !zeroRowMode && ec.loadTable == nil && stmt.HasExtended && !ec.stmtTreeReferencesSpilledCTE(stmt) {
 		tbl, resolvedWhere, resolvedSelect, resolvedHaving, handled, dErr := ec.tryExecNativeDecorrelatedWhere(stmt, outer)
 		if dErr != nil {
 			return nil, dErr
@@ -2833,7 +2868,7 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 		preResolvedHaving = resolvedHaving
 	}
 
-	if !zeroRowMode && outer == nil && ec.loadTable == nil && stmt.HasExtended {
+	if !zeroRowMode && outer == nil && ec.loadTable == nil && stmt.HasExtended && !ec.stmtTreeReferencesSpilledCTE(stmt) {
 		if tbl, handled, wErr := ec.tryEvalWindowOverNativeGroupBy(stmt, preResolvedWhere, preResolvedHaving, rnHint); wErr != nil {
 			return nil, wErr
 		} else if handled {
@@ -2848,13 +2883,21 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 		}
 	}
 
+	if !zeroRowMode && outer == nil && ec.loadTable == nil {
+		if tbl, handled, jErr := ec.tryExecSpillOrPushdownJoinSelect(stmt, outer, zeroRowMode, rnHint); jErr != nil {
+			return nil, jErr
+		} else if handled {
+			return tbl, nil
+		}
+	}
+
 	// Fast path: if this sub-SELECT has no extended features, no CTE reference,
 	// no view reference, and a real collection, delegate directly to TreeDB/query!
 	// Skip the native fast path for SELECT * over a RowSchema collection so
 	// derived/subquery tables materialize every declared schema column rather
 	// than collapsing to (_id, _doc).
 	if !zeroRowMode && ec.loadTable == nil && !stmt.HasExtended && stmt.From.Name != "" && stmt.From.Subquery == nil && (stmt.Join == nil || stmt.Join.Subquery == nil) {
-		if _, isCTE := ec.ctes[stmt.From.Name]; !isCTE {
+		if !ec.hasCTE(stmt.From.Name) {
 			hasStar := false
 			for _, item := range stmt.Select {
 				if item.Star {
@@ -2865,7 +2908,7 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 			joinIsCTEOrView := false
 			joinHasRowSchema := false
 			if stmt.Join != nil {
-				if _, isCTE2 := ec.ctes[stmt.Join.Table]; isCTE2 {
+				if ec.hasCTE(stmt.Join.Table) {
 					joinIsCTEOrView = true
 				} else if jcol, err := ec.mgr.OpenCollection(stmt.Join.Table); errors.Is(err, collections.ErrCollectionNotFound) {
 					joinIsCTEOrView = true
@@ -2880,7 +2923,7 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 			if pErr != nil {
 				return nil, pErr
 			}
-			if !joinIsCTEOrView && !selIsPart && !postJoinUnnestResolvesToJoin(ec.mgr, stmt, ec.ctes) {
+			if !joinIsCTEOrView && !selIsPart && !postJoinUnnestResolvesToJoin(ec.mgr, stmt, ec.allCTESchemas()) {
 				col, err := ec.mgr.OpenCollection(stmt.From.Name)
 				if err == nil {
 					meta := col.Meta()
@@ -2972,7 +3015,7 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 			}
 		}
 		if ec.loadTable == nil {
-			if semiWhere, emptyJoin := ec.buildCTESemiJoinPushdown(stmt, primaryAlias); emptyJoin {
+			if semiWhere, emptyJoin := ec.buildSmallSideSemiJoinPushdown(stmt, primaryAlias); emptyJoin {
 				proj.emptyResult = true
 			} else if semiWhere != nil {
 				if proj.where != nil {
@@ -4316,7 +4359,7 @@ func (ec *extendedExecCtx) evalTableFuncZeroRow(tf *TableFunc, alias string, col
 	if isPGTableFunc(tf.Name) {
 		if isPopulateRecordFunc(tf.Name) {
 			binding := lateralOuterBinding{ec: ec, scope: outer, validateOnly: true}
-			tf = binding.rewriteTableFunc(tf, nil, nil, ec.ctes)
+			tf = binding.rewriteTableFunc(tf, nil, nil, ec.allCTESchemas())
 			if binding.err != nil {
 				return nil, binding.err
 			}
@@ -4404,7 +4447,7 @@ func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases
 			// A scalar subquery can turn an unresolved name into a NULL before
 			// ordinary argument validation runs. Bind known scopes without executing.
 			binding := lateralOuterBinding{ec: ec, scope: outer, validateOnly: true}
-			binding.rewriteTableFunc(tf, nil, nil, ec.ctes)
+			binding.rewriteTableFunc(tf, nil, nil, ec.allCTESchemas())
 			if binding.err != nil {
 				return nil, binding.err
 			}
@@ -4424,6 +4467,9 @@ func (ec *extendedExecCtx) loadTableSource(name, alias string) (*memTable, error
 func (ec *extendedExecCtx) loadTargetTableOmitDoc(name, alias string) (*memTable, error) {
 	if cteTbl, ok := ec.ctes[name]; ok {
 		return cteTbl.cloneWithAlias(alias, name), nil
+	}
+	if spRel, ok := ec.spilledCTEs[name]; ok {
+		return ec.materializeSpilledCTE(spRel, alias, name)
 	}
 	col, err := ec.mgr.OpenCollection(name)
 	if err == nil {
@@ -4462,6 +4508,9 @@ func (ec *extendedExecCtx) loadTableSourceWithProjection(name, alias string, pro
 	// 1. Check active CTEs first (standard SQL shadowing).
 	if cteTbl, ok := ec.ctes[name]; ok {
 		return cteTbl.cloneWithAlias(alias, name), nil
+	}
+	if spRel, ok := ec.spilledCTEs[name]; ok {
+		return ec.materializeSpilledCTE(spRel, alias, name)
 	}
 
 	// 2. Check real collections.
@@ -4520,9 +4569,12 @@ func (ec *extendedExecCtx) loadTableSourceWithProjection(name, alias string, pro
 	// shadow tables referenced by the view definition, while retaining shared
 	// memory accounting and cycle detection.
 	savedCTEs := ec.ctes
+	savedSpilledCTEs := ec.spilledCTEs
 	ec.ctes = make(map[string]*memTable)
+	ec.spilledCTEs = nil
 	viewTbl, err := ec.evalSelect(viewSel, nil)
 	ec.ctes = savedCTEs
+	ec.spilledCTEs = savedSpilledCTEs
 	if err != nil {
 		return nil, err
 	}
@@ -5254,7 +5306,7 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 			// Document collections that retain payload may hold undeclared JSON
 			// fields in _doc, so treat them as open unless they are strict
 			// RowSchema tables or payload-free omit-PK column stores.
-			if ref.Subquery == nil && ref.TableFunc == nil && ref.Name != "" && ec.ctes[ref.Name] == nil && ec.mgr != nil {
+			if ref.Subquery == nil && ref.TableFunc == nil && ref.Name != "" && !ec.hasCTE(ref.Name) && ec.mgr != nil {
 				if col, err := ec.mgr.OpenCollection(ref.Name); err == nil {
 					meta := col.Meta()
 					if meta.Options.RowSchema == nil && !(metaOmitsPrimaryKeyIndex(meta) && meta.Options.ColumnStore.RetainedPayload == collections.ColumnRetainedPayloadNone) {
@@ -5263,7 +5315,7 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 					}
 				}
 			}
-			cols, known := collectTableRefColumns(ref, ec.mgr, ec.ctes)
+			cols, known := collectTableRefColumns(ref, ec.mgr, ec.allCTESchemas())
 			if !known {
 				otherColsAllKnown = false
 				return
@@ -5527,7 +5579,7 @@ func (ec *extendedExecCtx) buildMemTableProjection(stmt *SelectStmt, tableName, 
 		if sub == nil || proj.allCols {
 			return
 		}
-		sAliases, sCols := collectInnerScope(sub, ec.mgr, ec.ctes)
+		sAliases, sCols := collectInnerScope(sub, ec.mgr, ec.allCTESchemas())
 		mergedAliases := make(map[string]bool, len(outerAliases)+len(sAliases))
 		for k, v := range outerAliases {
 			mergedAliases[k] = v
@@ -6783,7 +6835,21 @@ func (ec *extendedExecCtx) execMemJoin(
 	if nRight := int64(len(right.rows)); nRight > 0 {
 		// Reserve rightKeys (nRight * sizeof(Value)), matchedRight (nRight * 1B),
 		// and hashBuckets map + bucket slice baseline before allocating.
+		var savedUsed int64
+		if ec.budget != nil {
+			savedUsed = ec.budget.used
+		}
 		if err := ec.budget.addBytes(nRight*(valSlotBytes+1+40) + 64); err != nil {
+			if ec.budget != nil {
+				ec.budget.used = savedUsed
+			}
+			if errors.Is(err, query.ErrMemoryLimitExceeded) && ec.canUseJoinCTESpill() {
+				if tbl, handled, sErr := ec.tryExecSpilledMemJoin(left, leftAlias, leftTable, right, rightAlias, j, buildJoinedMemTable, isLeftPref, isRightPref); sErr != nil {
+					return nil, sErr
+				} else if handled {
+					return tbl, nil
+				}
+			}
 			return nil, err
 		}
 	}
@@ -8015,29 +8081,42 @@ func (ec *extendedExecCtx) resolveInnerScopeWithUnnest(sub *SelectStmt, outer *o
 		}
 		if needMatCTE {
 			prevCTEs := ec.ctes
+			prevSpilled := ec.spilledCTEs
 			matCTEs := make(map[string]*memTable, len(ec.ctes)+len(sub.With))
 			for k, v := range ec.ctes {
 				matCTEs[k] = v
 			}
+			var matSpilled map[string]*spilledCTERel
+			if len(ec.spilledCTEs) > 0 {
+				matSpilled = make(map[string]*spilledCTERel, len(ec.spilledCTEs))
+				for k, v := range ec.spilledCTEs {
+					matSpilled[k] = v
+				}
+			}
 			ec.ctes = matCTEs
+			ec.spilledCTEs = matSpilled
 			for _, cte := range sub.With {
 				if cte.Query == nil {
 					continue
 				}
-				cAliases, cCols, cErr := ec.resolveInnerScope(cte.Query, outer, matCTEs)
+				scopeSchemas := ec.allCTESchemas()
+				cAliases, cCols, cErr := ec.resolveInnerScope(cte.Query, outer, scopeSchemas)
 				if cErr != nil {
 					ec.ctes = prevCTEs
+					ec.spilledCTEs = prevSpilled
 					return nil, nil, cErr
 				}
-				if selectRefsOuter(cte.Query, outer, cAliases, cCols, ec.mgr, matCTEs) {
+				if selectRefsOuter(cte.Query, outer, cAliases, cCols, ec.mgr, scopeSchemas) {
 					continue
 				}
 				tbl, evalErr := ec.evalSelect(cte.Query, nil)
 				if evalErr != nil {
 					ec.ctes = prevCTEs
+					ec.spilledCTEs = prevSpilled
 					return nil, nil, evalErr
 				}
 				matCTEs[cte.Name] = tbl
+				delete(matSpilled, cte.Name)
 				colMap := collectMemTableCols(tbl)
 				colList := make([]string, 0, len(colMap))
 				for cn := range colMap {
@@ -8046,6 +8125,7 @@ func (ec *extendedExecCtx) resolveInnerScopeWithUnnest(sub *SelectStmt, outer *o
 				effCTEs[cte.Name] = &memTable{columns: colList}
 			}
 			ec.ctes = prevCTEs
+			ec.spilledCTEs = prevSpilled
 		}
 	}
 
@@ -8314,11 +8394,12 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 	}
 	switch n := e.(type) {
 	case *SubqueryExpr:
-		innerAliases, innerCols, err := ec.resolveInnerScope(n.Query, outer, ec.ctes)
+		scopeCTEs := ec.allCTESchemas()
+		innerAliases, innerCols, err := ec.resolveInnerScope(n.Query, outer, scopeCTEs)
 		if err != nil {
 			return nil, err
 		}
-		if selectRefsOuter(n.Query, outer, innerAliases, innerCols, ec.mgr, ec.ctes) {
+		if selectRefsOuter(n.Query, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
 			return ec.decorrelateScalarAggSubquery(n, outer)
 		}
 		tbl, err := ec.evalSelect(n.Query, nil)
@@ -8350,11 +8431,12 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		return lit, nil
 
 	case *InSubqueryExpr:
-		innerAliases, innerCols, err := ec.resolveInnerScope(n.Query, outer, ec.ctes)
+		scopeCTEs := ec.allCTESchemas()
+		innerAliases, innerCols, err := ec.resolveInnerScope(n.Query, outer, scopeCTEs)
 		if err != nil {
 			return nil, err
 		}
-		if selectRefsOuter(n.Query, outer, innerAliases, innerCols, ec.mgr, ec.ctes) {
+		if selectRefsOuter(n.Query, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
 			return nil, fmt.Errorf("%w: correlated IN subqueries are not supported", ErrUnsupportedSQL)
 		}
 		ch, err := ec.resolveSubqueriesInExpr(n.Child, outer, outerTbl)
@@ -8685,12 +8767,13 @@ func (ec *extendedExecCtx) resolveExistsSubqueryWithMode(ex *ExistsExpr, outer *
 
 func (ec *extendedExecCtx) resolveExistsSubqueryWithModeAndTbl(ex *ExistsExpr, outer *outerScope, allowNativeInRewrite bool, outerUUIDCol func(*IdentExpr) bool, outerTbl *memTable) (Expr, error) {
 	sub := ex.Query
-	scopeCTEs := ec.ctes
+	scopeCTEs := ec.allCTESchemas()
 	if len(sub.With) > 0 {
-		scopeCTEs = make(map[string]*memTable, len(ec.ctes)+len(sub.With))
-		for k, v := range ec.ctes {
-			scopeCTEs[k] = v
+		copied := make(map[string]*memTable, len(scopeCTEs)+len(sub.With))
+		for k, v := range scopeCTEs {
+			copied[k] = v
 		}
+		scopeCTEs = copied
 		for _, cte := range sub.With {
 			if cte.Query != nil {
 				cAliases, cCols := collectInnerScope(cte.Query, ec.mgr, scopeCTEs)
@@ -8867,7 +8950,17 @@ func (ec *extendedExecCtx) resolveExistsSubqueryWithModeAndTbl(ex *ExistsExpr, o
 			for k, v := range ec.ctes {
 				prevCTEs[k] = v
 			}
-			defer func() { ec.ctes = prevCTEs }()
+			var prevSpilled map[string]*spilledCTERel
+			if len(ec.spilledCTEs) > 0 {
+				prevSpilled = make(map[string]*spilledCTERel, len(ec.spilledCTEs))
+				for k, v := range ec.spilledCTEs {
+					prevSpilled[k] = v
+				}
+			}
+			defer func() {
+				ec.ctes = prevCTEs
+				ec.spilledCTEs = prevSpilled
+			}()
 			for _, cte := range sub.With {
 				mat, err := ec.evalSelect(cte.Query, nil)
 				if err != nil {
@@ -8885,6 +8978,7 @@ func (ec *extendedExecCtx) resolveExistsSubqueryWithModeAndTbl(ex *ExistsExpr, o
 					mat = normalizeDerivedMemTable(mat, cte.Query)
 				}
 				ec.ctes[cte.Name] = mat
+				delete(ec.spilledCTEs, cte.Name)
 			}
 		}
 		if sub.From.TableFunc != nil {

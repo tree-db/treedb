@@ -1,0 +1,1162 @@
+package sql
+
+import (
+	"context"
+	stdsql "database/sql"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+	"treedb.dev/query"
+)
+
+func cb1b6OpenTestDB(t *testing.T) (*collections.CollectionManager, *stdsql.DB, func()) {
+	t.Helper()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	db := OpenDB(mgr)
+	return mgr, db, func() {
+		_ = db.Close()
+		_ = mgr.Close()
+		_ = cleanupDB()
+	}
+}
+
+func cb1b6ExecMust(t *testing.T, db *stdsql.DB, q string) {
+	t.Helper()
+	if _, err := db.Exec(q); err != nil {
+		t.Fatalf("exec %q: %v", q, err)
+	}
+}
+
+func cb1b6QueryRows(t *testing.T, db *stdsql.DB, q string) [][]any {
+	t.Helper()
+	rows, err := db.Query(q)
+	if err != nil {
+		t.Fatalf("query failed: %s\nerr: %v", q, err)
+	}
+	defer func() { _ = rows.Close() }()
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatalf("Columns: %v", err)
+	}
+	var out [][]any
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		out = append(out, vals)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	return out
+}
+
+func cb1b6AssertRowsEqual(t *testing.T, label string, got, want [][]any) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: row count mismatch: got %d, want %d\ngot:  %v\nwant: %v", label, len(got), len(want), got, want)
+	}
+	for i := range got {
+		if len(got[i]) != len(want[i]) {
+			t.Fatalf("%s row %d: col count mismatch: got %v, want %v", label, i, got[i], want[i])
+		}
+		for j := range got[i] {
+			gv, wv := got[i][j], want[i][j]
+			gf, gok := gv.(float64)
+			wf, wok := wv.(float64)
+			if gok && wok {
+				if math.IsNaN(gf) && math.IsNaN(wf) {
+					continue
+				}
+				if math.Abs(gf-wf) <= 1e-9*(1+math.Abs(wf)) {
+					continue
+				}
+				t.Fatalf("%s row %d col %d: got %v, want %v", label, i, j, gv, wv)
+			}
+			if !reflect.DeepEqual(gv, wv) {
+				t.Fatalf("%s row %d col %d: got %T(%v), want %T(%v)\ngotRow:  %v\nwantRow: %v", label, i, j, gv, gv, wv, wv, got[i], want[i])
+			}
+		}
+	}
+}
+
+func cb1b6TrackRawLoads(t *testing.T) *atomic.Int64 {
+	t.Helper()
+	var count atomic.Int64
+	fn := func(name string) {
+		if name == "hits" {
+			count.Add(1)
+		}
+	}
+	prev := testOnLoadCollectionToMemTable.Swap(&fn)
+	t.Cleanup(func() {
+		testOnLoadCollectionToMemTable.Store(prev)
+	})
+	return &count
+}
+
+func cb1b6CreateAndSeedHits(t *testing.T, mgr *collections.CollectionManager, db *stdsql.DB, numRows int) {
+	t.Helper()
+	cb1b6ExecMust(t, db, `CREATE TABLE hits (
+		WatchID BIGINT NOT NULL,
+		UserID BIGINT NOT NULL,
+		EventDate DATE NOT NULL,
+		EventTime TIMESTAMP NOT NULL,
+		UserAgent SMALLINT NOT NULL,
+		WindowClientHeight INT NOT NULL,
+		RegionID INT NOT NULL,
+		CounterClass SMALLINT NOT NULL,
+		NetMajor INT NOT NULL,
+		IsRefresh SMALLINT NOT NULL,
+		SilverlightVersion3 INT NOT NULL,
+		JavaEnable SMALLINT NOT NULL,
+		ResolutionDepth SMALLINT NOT NULL,
+		HasGCLID SMALLINT NOT NULL,
+		RemoteIP BIGINT NOT NULL,
+		TraficSourceID SMALLINT NOT NULL,
+		SearchPhrase TEXT NOT NULL,
+		AdvEngineID SMALLINT NOT NULL,
+		Age SMALLINT NOT NULL
+	) ENGINE = column`)
+
+	const batchSize = 200
+	var b strings.Builder
+	for start := 0; start < numRows; start += batchSize {
+		end := start + batchSize
+		if end > numRows {
+			end = numRows
+		}
+		b.Reset()
+		b.WriteString(`INSERT INTO hits (_id, WatchID, UserID, EventDate, EventTime, UserAgent, WindowClientHeight, RegionID, CounterClass, NetMajor, IsRefresh, SilverlightVersion3, JavaEnable, ResolutionDepth, HasGCLID, RemoteIP, TraficSourceID, SearchPhrase, AdvEngineID, Age) VALUES `)
+		for i := start; i < end; i++ {
+			if i > start {
+				b.WriteByte(',')
+			}
+			// Deterministic rich distribution covering all CB1B-6 query shapes:
+			// - ~numRows/2 distinct UserIDs across multiple EventDates (days 1..28)
+			// - RemoteIPs with multiple regions for q025 self-join and early/late split for q022
+			// - UserAgent (0..11) skewed toward 1..5 for q041
+			// - (RegionID, CounterClass) with refresh clusters for q073
+			// - SilverlightVersion3 (0..6) for q100
+			// - HasGCLID 1 on early days, 0 on later days for q079
+			// - SearchPhrase / AdvEngineID overlapping on subsets of users for q050/q055/q098
+			uid := int64((i % (numRows / 2)) + 1)
+			day := (i % 28) + 1
+			if i >= numRows/2 {
+				day = ((i + 3) % 28) + 1
+			}
+			eventDate := fmt.Sprintf("2013-07-%02d", day)
+			hour := i % 24
+			minute := (i / 24) % 60
+			sec := i % 60
+			eventTime := fmt.Sprintf("%s %02d:%02d:%02d", eventDate, hour, minute, sec)
+
+			ua := i % 12
+			if i%3 == 0 {
+				ua = (i % 5) + 1
+			}
+			wch := 600 + (i%6)*100
+			if i%17 == 0 {
+				wch = 0
+			}
+			regionID := (i % 8) + 1
+			counterClass := i % 4
+			netMajor := 100 + (i % 7)
+			isRefresh := 0
+			if i%2 == 0 {
+				isRefresh = 1
+			}
+			sv3 := i % 6
+			javaEnable := i % 2
+			resDepth := 16 + (i%3)*8
+			hasGCLID := 0
+			if day <= 5 && uid%3 == 0 {
+				hasGCLID = 1
+			}
+			// RemoteIP: group into /24 subnets (net24 = ip - ip%256)
+			subnet := int64((i % (numRows / 8)) + 1)
+			remoteIP := subnet*256 + int64(i%16)
+			if day >= 25 {
+				// Half of subnets vanish before day 25 for q022.
+				remoteIP = (subnet/2+1)*256 + int64(i%8)
+			}
+			traficSource := int((uid + int64(day)) % 5)
+			searchPhrase := ""
+			if uid%2 == 0 {
+				searchPhrase = fmt.Sprintf("q%d", uid%19)
+			}
+			advEngine := 0
+			if uid%3 == 0 {
+				advEngine = int((uid % 4) + 1)
+			}
+			age := int(18 + (uid % 40))
+
+			fmt.Fprintf(&b, "('%d',%d,%d,'%s','%s',%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,'%s',%d,%d)",
+				i+1, i+1, uid, eventDate, eventTime, ua, wch, regionID, counterClass, netMajor,
+				isRefresh, sv3, javaEnable, resDepth, hasGCLID, remoteIP, traficSource, searchPhrase, advEngine, age)
+		}
+		cb1b6ExecMust(t, db, b.String())
+	}
+
+	col, err := mgr.OpenCollection("hits")
+	if err != nil {
+		t.Fatalf("open hits: %v", err)
+	}
+	if _, err := col.FlushColumnarBuffer(); err != nil {
+		t.Fatalf("FlushColumnarBuffer(hits): %v", err)
+	}
+}
+
+func TestJoinSmallSideColumnarPushdown_Q041_Q073_Q100_ZeroFullTableLoad(t *testing.T) {
+	mgr, db, cleanup := cb1b6OpenTestDB(t)
+	defer cleanup()
+
+	cb1b6CreateAndSeedHits(t, mgr, db, 600)
+
+	// Reference oracle uses ec.loadTable != nil (the unmodified standard
+	// execMemJoin fallback path) so we simultaneously verify:
+	// (a) exact parity against standard execMemJoin semantics, and
+	// (b) Anti-Hydra fail-closed boundary when ec.loadTable != nil.
+	refQuery := func(q string) [][]any {
+		parsed, err := Parse(q)
+		if err != nil {
+			t.Fatalf("ref Parse(%s): %v", q, err)
+		}
+		sel, ok := parsed.(*SelectStmt)
+		if !ok {
+			t.Fatalf("ref expected *SelectStmt, got %T", parsed)
+		}
+		resolved, err := resolveSelectWithSearchPath(context.Background(), mgr, nil, sel)
+		if err != nil {
+			t.Fatalf("ref resolveSelect: %v", err)
+		}
+		opts := query.QueryOptions{NullSemantics: query.NullSemanticsSQL}
+		var ec *extendedExecCtx
+		ec = &extendedExecCtx{
+			ctx:    context.Background(),
+			mgr:    mgr,
+			opts:   opts,
+			budget: newMemBudget(opts),
+			ctes:   make(map[string]*memTable),
+			loadTable: func(_ context.Context, col *collections.Collection, name, alias string, _ *memBudget) (*memTable, error) {
+				if col == nil {
+					return nil, collections.ErrCollectionNotFound
+				}
+				return ec.loadCollectionToMemTable(col, name, alias)
+			},
+		}
+		tbl, err := ec.evalSelect(resolved, nil)
+		if err != nil {
+			t.Fatalf("ref evalSelect(%s): %v", q, err)
+		}
+		var out [][]any
+		for _, r := range tbl.rows {
+			row := make([]any, len(r))
+			for i, v := range r {
+				switch v.Kind {
+				case query.KindNull, query.KindMissing:
+					row[i] = nil
+				case query.KindInt64:
+					row[i] = v.I64
+				case query.KindUint64:
+					row[i] = v.U64
+				case query.KindFloat64:
+					row[i] = v.F64
+				case query.KindBool:
+					row[i] = v.Bool
+				case query.KindString:
+					row[i] = v.AsString()
+				default:
+					row[i] = v.AsString()
+				}
+			}
+			out = append(out, row)
+		}
+		return out
+	}
+
+	var pushdownHits atomic.Int64
+	hooks := &joinCTESpillTestHooks{
+		onSmallSidePushdown: func(table string, _ []string, _ int, _ bool) {
+			if table == "hits" {
+				pushdownHits.Add(1)
+			}
+		},
+	}
+	prevHooks := testJoinCTESpillHooks.Swap(hooks)
+	defer testJoinCTESpillHooks.Store(prevHooks)
+
+	rawLoads := cb1b6TrackRawLoads(t)
+
+	// 1. q041: hits x INNER JOIN small CTE b (LIMIT 5) + WHERE x.WindowClientHeight > 0 + GROUP BY + RANK() <= 3
+	q041 := `WITH b AS (
+			SELECT UserAgent AS ua, COUNT(*) AS n
+			FROM hits
+			WHERE WindowClientHeight > 0
+			GROUP BY UserAgent
+			ORDER BY n DESC, ua
+			LIMIT 5
+		),
+		h AS (
+			SELECT x.UserAgent AS ua, x.WindowClientHeight AS wch, COUNT(*) AS n
+			FROM hits x
+			INNER JOIN b ON x.UserAgent = b.ua
+			WHERE x.WindowClientHeight > 0
+			GROUP BY x.UserAgent, x.WindowClientHeight
+		),
+		r AS (
+			SELECT ua, wch, n, RANK() OVER (PARTITION BY ua ORDER BY n DESC, wch) AS rk
+			FROM h
+		)
+		SELECT ua, wch, n, rk FROM r WHERE rk <= 3 ORDER BY ua, rk, wch`
+	want041 := refQuery(q041)
+	rawLoads.Store(0)
+	got041 := cb1b6QueryRows(t, db, q041)
+	if n := rawLoads.Load(); n != 0 {
+		t.Fatalf("q041: expected 0 raw loadCollectionToMemTable calls on hits, got %d", n)
+	}
+	cb1b6AssertRowsEqual(t, "q041", got041, want041)
+
+	// 2. q073: hits h JOIN derived subquery rc on composite (RegionID, CounterClass) + COUNT(DISTINCT)
+	q073 := `SELECT h.NetMajor, COUNT(*) AS hit_count, COUNT(DISTINCT h.RegionID) AS regions, SUM(h.IsRefresh) AS refreshes
+		FROM hits h
+		JOIN (
+			SELECT RegionID, CounterClass
+			FROM hits
+			WHERE IsRefresh = 1
+			GROUP BY RegionID, CounterClass
+			HAVING COUNT(*) >= 8
+		) rc ON h.RegionID = rc.RegionID AND h.CounterClass = rc.CounterClass
+		GROUP BY h.NetMajor
+		ORDER BY hit_count DESC, h.NetMajor
+		LIMIT 20`
+	want073 := refQuery(q073)
+	rawLoads.Store(0)
+	got073 := cb1b6QueryRows(t, db, q073)
+	if n := rawLoads.Load(); n != 0 {
+		t.Fatalf("q073: expected 0 raw loadCollectionToMemTable calls on hits, got %d", n)
+	}
+	cb1b6AssertRowsEqual(t, "q073", got073, want073)
+
+	// 3. q100: hits h JOIN CTE versions on SilverlightVersion3
+	q100 := `WITH versions AS (
+			SELECT SilverlightVersion3 AS sv, COUNT(DISTINCT UserID) AS users
+			FROM hits
+			WHERE SilverlightVersion3 <> 0
+			GROUP BY SilverlightVersion3
+			HAVING COUNT(DISTINCT UserID) >= 10
+		)
+		SELECT h.SilverlightVersion3 AS sv3, v.users, COUNT(*) AS views, SUM(h.JavaEnable) AS java_views,
+		       AVG(CAST(h.ResolutionDepth AS DOUBLE PRECISION)) AS avg_depth
+		FROM hits h
+		JOIN versions v ON h.SilverlightVersion3 = v.sv
+		GROUP BY h.SilverlightVersion3, v.users
+		ORDER BY views DESC, sv3
+		LIMIT 20`
+	want100 := refQuery(q100)
+	rawLoads.Store(0)
+	got100 := cb1b6QueryRows(t, db, q100)
+	if n := rawLoads.Load(); n != 0 {
+		t.Fatalf("q100: expected 0 raw loadCollectionToMemTable calls on hits, got %d", n)
+	}
+	cb1b6AssertRowsEqual(t, "q100", got100, want100)
+
+	// 4. Empty / all-NULL build side short-circuit (0 full loads) + duplicate build multiplicity + NULL exclusion.
+	qEmptyInner := `WITH empty_v AS (
+			SELECT SilverlightVersion3 AS sv FROM hits WHERE SilverlightVersion3 = 999999
+		)
+		SELECT h.SilverlightVersion3, COUNT(*) AS c
+		FROM hits h JOIN empty_v v ON h.SilverlightVersion3 = v.sv
+		GROUP BY h.SilverlightVersion3`
+	rawLoads.Store(0)
+	gotEmpty := cb1b6QueryRows(t, db, qEmptyInner)
+	if n := rawLoads.Load(); n != 0 {
+		t.Fatalf("empty INNER JOIN: expected 0 raw loads on hits, got %d", n)
+	}
+	if len(gotEmpty) != 0 {
+		t.Fatalf("empty INNER JOIN: expected 0 rows, got %v", gotEmpty)
+	}
+
+	// Ungrouped COUNT(*) over empty INNER JOIN must still return 1 row with 0.
+	qEmptyUngrouped := `WITH empty_v AS (
+			SELECT SilverlightVersion3 AS sv FROM hits WHERE SilverlightVersion3 = 999999
+		)
+		SELECT COUNT(*) FROM hits h JOIN empty_v v ON h.SilverlightVersion3 = v.sv`
+	rawLoads.Store(0)
+	gotEmptyCount := cb1b6QueryRows(t, db, qEmptyUngrouped)
+	if n := rawLoads.Load(); n != 0 {
+		t.Fatalf("empty ungrouped INNER JOIN: expected 0 raw loads on hits, got %d", n)
+	}
+	cb1b6AssertRowsEqual(t, "empty_ungrouped", gotEmptyCount, [][]any{{int64(0)}})
+
+	// Duplicate build-side keys + NULL exclusion:
+	qDupNull := `WITH dup_b(sv, lbl) AS (
+			VALUES (1, 'a'), (1, 'b'), (NULL, 'nil')
+		)
+		SELECT b.lbl, COUNT(*) AS c
+		FROM hits h
+		INNER JOIN dup_b b ON h.SilverlightVersion3 = b.sv
+		GROUP BY b.lbl
+		ORDER BY b.lbl`
+	wantDupNull := refQuery(qDupNull)
+	rawLoads.Store(0)
+	gotDupNull := cb1b6QueryRows(t, db, qDupNull)
+	if n := rawLoads.Load(); n != 0 {
+		t.Fatalf("dup+null INNER JOIN: expected 0 raw loads on hits, got %d", n)
+	}
+	cb1b6AssertRowsEqual(t, "dup_null_inner", gotDupNull, wantDupNull)
+
+	// LEFT JOIN where physical table is on the right (non-preserved probe side):
+	qLeftRightPhys := `WITH small_l(sv, tag) AS (
+			VALUES (1, 'hit'), (999, 'miss'), (NULL, 'null_key')
+		)
+		SELECT l.tag, COUNT(h.WatchID) AS matched_hits
+		FROM small_l l
+		LEFT JOIN hits h ON l.sv = h.SilverlightVersion3
+		GROUP BY l.tag
+		ORDER BY l.tag`
+	wantLeftRight := refQuery(qLeftRightPhys)
+	rawLoads.Store(0)
+	gotLeftRight := cb1b6QueryRows(t, db, qLeftRightPhys)
+	if n := rawLoads.Load(); n != 0 {
+		t.Fatalf("LEFT JOIN right physical: expected 0 raw loads on hits, got %d", n)
+	}
+	cb1b6AssertRowsEqual(t, "left_right_phys", gotLeftRight, wantLeftRight)
+	if pushdownHits.Load() < 7 {
+		t.Fatalf("expected >= 7 small-side pushdown activations on hits, got %d", pushdownHits.Load())
+	}
+}
+
+func TestJoinAndCTESpill_GraceHashJoin_MultiCTE_AndStreamingAgg_Q007_Q014_Q022_Q025_Q029_Q050_Q079_Q098(t *testing.T) {
+	mgr, refDB, cleanup := cb1b6OpenTestDB(t)
+	defer cleanup()
+
+	// Seed 2,400 rows (~1,200 distinct UserIDs, ~300 subnets) so CTEs + joins
+	// exceed a tight 512 KiB - 1 MiB budget unless spilled via queryspill.Store.
+	cb1b6CreateAndSeedHits(t, mgr, refDB, 2400)
+
+	// Tight budget DB (1 MiB, >= 256 KiB spill threshold).
+	tightDB := OpenDB(mgr, WithMaxMemoryBytes(1<<20))
+	defer func() { _ = tightDB.Close() }()
+
+	// Very tight budget DB (512 KiB) to stress CTE + Grace hash join spilling.
+	veryTightDB := OpenDB(mgr, WithMaxMemoryBytes(512<<10))
+	defer func() { _ = veryTightDB.Close() }()
+
+	cases := []struct {
+		name string
+		db   *stdsql.DB
+		q    string
+	}{
+		{
+			name: "q007_firsts_join_utot",
+			db:   veryTightDB,
+			q: `WITH firsts AS (
+					SELECT UserID, TraficSourceID,
+					       ROW_NUMBER() OVER (PARTITION BY UserID ORDER BY EventTime, WatchID) AS rn
+					FROM hits
+					WHERE EventDate >= '2013-07-01' AND EventDate <= '2013-07-07'
+				),
+				utot AS (
+					SELECT UserID, COUNT(*) AS total_hits, COUNT(DISTINCT EventDate) AS active_days
+					FROM hits
+					WHERE EventDate >= '2013-07-01' AND EventDate <= '2013-07-07'
+					GROUP BY UserID
+				)
+				SELECT f.TraficSourceID AS first_source, COUNT(*) AS users,
+				       AVG(u.total_hits) AS avg_hits, AVG(u.active_days) AS avg_days
+				FROM firsts f
+				JOIN utot u ON f.UserID = u.UserID
+				WHERE f.rn = 1
+				GROUP BY f.TraficSourceID
+				HAVING COUNT(*) >= 5
+				ORDER BY users DESC, first_source
+				LIMIT 20`,
+		},
+		{
+			name: "q014_per_min_stats_peaks",
+			db:   tightDB,
+			q: `WITH per_min AS (
+					SELECT RemoteIP - RemoteIP % 256 AS net24,
+					       EXTRACT(HOUR FROM EventTime) * 60 + EXTRACT(MINUTE FROM EventTime) AS minute_of_day,
+					       COUNT(*) AS c
+					FROM hits
+					GROUP BY RemoteIP - RemoteIP % 256, EXTRACT(HOUR FROM EventTime) * 60 + EXTRACT(MINUTE FROM EventTime)
+				),
+				stats AS (
+					SELECT net24, COUNT(*) AS active_minutes, SUM(c) AS total_hits, MAX(c) AS peak
+					FROM per_min
+					GROUP BY net24
+					HAVING COUNT(*) >= 2
+				),
+				peaks AS (
+					SELECT p.net24, p.minute_of_day, p.c,
+					       ROW_NUMBER() OVER (PARTITION BY p.net24 ORDER BY p.c DESC, p.minute_of_day) AS rn
+					FROM per_min p
+					JOIN stats s ON p.net24 = s.net24
+				)
+				SELECT s.net24, s.active_minutes, s.total_hits, s.peak, pk.minute_of_day AS peak_minute,
+				       CAST(s.peak AS DOUBLE PRECISION) * s.active_minutes / s.total_hits AS burstiness
+				FROM stats s
+				JOIN peaks pk ON pk.net24 = s.net24 AND pk.rn = 1
+				ORDER BY burstiness DESC, s.net24
+				LIMIT 25`,
+		},
+		{
+			name: "q022_vanished_ips_join_hits",
+			db:   veryTightDB,
+			q: `WITH early AS (
+					SELECT DISTINCT RemoteIP AS ip FROM hits WHERE EventDate <= '2013-07-07'
+				),
+				late AS (
+					SELECT DISTINCT RemoteIP AS ip FROM hits WHERE EventDate >= '2013-07-25'
+				),
+				vanished AS (
+					SELECT ip FROM early EXCEPT SELECT ip FROM late
+				)
+				SELECT h.RegionID, COUNT(DISTINCT h.RemoteIP) AS vanished_ips, COUNT(*) AS early_hits
+				FROM hits h
+				JOIN vanished v ON h.RemoteIP = v.ip
+				WHERE h.EventDate <= '2013-07-07'
+				GROUP BY h.RegionID
+				ORDER BY vanished_ips DESC, early_hits DESC, h.RegionID
+				LIMIT 20`,
+		},
+		{
+			name: "q025_ipr_self_join_inequality",
+			db:   veryTightDB,
+			q: `WITH ipr AS (
+					SELECT RemoteIP, RegionID
+					FROM hits
+					GROUP BY RemoteIP, RegionID
+				)
+				SELECT a.RegionID AS region_a, b.RegionID AS region_b, COUNT(*) AS shared_ips
+				FROM ipr a
+				JOIN ipr b ON a.RemoteIP = b.RemoteIP
+				WHERE a.RegionID < b.RegionID
+				GROUP BY a.RegionID, b.RegionID
+				ORDER BY shared_ips DESC, region_a, region_b
+				LIMIT 20`,
+		},
+		{
+			name: "q029_ud_self_left_join",
+			db:   veryTightDB,
+			q: `WITH ud AS (
+					SELECT UserID, CAST(EXTRACT(DAY FROM EventDate) AS INTEGER) AS dy
+					FROM hits
+					GROUP BY UserID, CAST(EXTRACT(DAY FROM EventDate) AS INTEGER)
+				)
+				SELECT a.dy, COUNT(*) AS active_users,
+				       SUM(CASE WHEN COALESCE(b.prev_dy, 0) > 0 THEN 1 ELSE 0 END) AS returned_next_day
+				FROM ud a
+				LEFT JOIN (SELECT UserID, dy - 1 AS prev_dy FROM ud) b
+				  ON a.UserID = b.UserID AND a.dy = b.prev_dy
+				WHERE a.dy < 31
+				GROUP BY a.dy
+				ORDER BY a.dy`,
+		},
+		{
+			name: "q050_multi_cte_inner_join_streaming_agg",
+			db:   veryTightDB,
+			q: `WITH s AS (
+					SELECT UserID, COUNT(*) AS searches FROM hits WHERE SearchPhrase <> '' GROUP BY UserID
+				),
+				a AS (
+					SELECT UserID, COUNT(*) AS ad_hits FROM hits WHERE AdvEngineID <> 0 GROUP BY UserID
+				)
+				SELECT CASE WHEN a.ad_hits >= s.searches THEN 'ad_heavy' ELSE 'search_heavy' END AS profile,
+				       COUNT(*) AS users, SUM(a.ad_hits) AS total_ad_hits, SUM(s.searches) AS total_searches,
+				       MAX(a.ad_hits) AS max_user_ad_hits
+				FROM s
+				INNER JOIN a ON s.UserID = a.UserID
+				GROUP BY CASE WHEN a.ad_hits >= s.searches THEN 'ad_heavy' ELSE 'search_heavy' END
+				ORDER BY profile`,
+		},
+		{
+			name: "q055_multi_cte_alias_groupby_order_agg",
+			db:   veryTightDB,
+			q: `WITH s AS (
+					SELECT UserID, COUNT(*) AS searches FROM hits WHERE SearchPhrase <> '' GROUP BY UserID
+				),
+				a AS (
+					SELECT UserID, COUNT(*) AS ad_hits FROM hits WHERE AdvEngineID <> 0 GROUP BY UserID
+				)
+				SELECT CASE WHEN s.searches = 1 THEN '1' WHEN s.searches <= 5 THEN '2-5' ELSE '6+' END AS search_bucket,
+				       COUNT(*) AS users, ROUND(AVG(a.ad_hits), 2) AS avg_ad_hits, MAX(a.ad_hits) AS max_ad_hits
+				FROM s
+				JOIN a ON s.UserID = a.UserID
+				GROUP BY search_bucket
+				ORDER BY MIN(s.searches), search_bucket`,
+		},
+		{
+			name: "q079_hits_join_subquery_inequality_where_count_distinct",
+			db:   veryTightDB,
+			q: `SELECT EXTRACT(DAY FROM h.EventDate) - p.first_day AS days_after,
+			       COUNT(*) AS organic_hits, COUNT(DISTINCT h.UserID) AS returning_users
+				FROM hits h
+				JOIN (
+					SELECT UserID, MIN(EXTRACT(DAY FROM EventDate)) AS first_day
+					FROM hits
+					WHERE HasGCLID = 1
+					GROUP BY UserID
+				) p ON h.UserID = p.UserID
+				WHERE h.HasGCLID = 0 AND EXTRACT(DAY FROM h.EventDate) > p.first_day
+				GROUP BY EXTRACT(DAY FROM h.EventDate) - p.first_day
+				ORDER BY days_after
+				LIMIT 31`,
+		},
+		{
+			name: "q098_not_exists_multi_cte",
+			db:   veryTightDB,
+			q: `WITH srch AS (
+					SELECT UserID, MIN(Age) AS user_age FROM hits WHERE SearchPhrase <> '' GROUP BY UserID
+				),
+				adv AS (
+					SELECT UserID FROM hits WHERE AdvEngineID <> 0 GROUP BY UserID
+				)
+				SELECT s.user_age, COUNT(*) AS searchers_without_ads
+				FROM srch s
+				WHERE NOT EXISTS (SELECT 1 FROM adv a WHERE a.UserID = s.UserID)
+				GROUP BY s.user_age
+				ORDER BY s.user_age`,
+		},
+		{
+			name: "multi_cte_3way_left_join_chain",
+			db:   veryTightDB,
+			q: `WITH s AS (
+					SELECT UserID, COUNT(*) AS searches FROM hits WHERE SearchPhrase <> '' GROUP BY UserID
+				),
+				a AS (
+					SELECT UserID, COUNT(*) AS ad_hits FROM hits WHERE AdvEngineID <> 0 GROUP BY UserID
+				),
+				g AS (
+					SELECT UserID, COUNT(*) AS gclid_hits FROM hits WHERE HasGCLID = 1 GROUP BY UserID
+				)
+				SELECT CASE WHEN a.ad_hits IS NOT NULL THEN 1 ELSE 0 END AS has_ad,
+				       CASE WHEN g.gclid_hits IS NOT NULL THEN 1 ELSE 0 END AS has_gclid,
+				       COUNT(*) AS users,
+				       SUM(COALESCE(a.ad_hits, 0)) AS sum_ads,
+				       SUM(COALESCE(g.gclid_hits, 0)) AS sum_gclid
+				FROM s
+				LEFT JOIN a ON s.UserID = a.UserID
+				LEFT JOIN g ON s.UserID = g.UserID
+				GROUP BY CASE WHEN a.ad_hits IS NOT NULL THEN 1 ELSE 0 END,
+				         CASE WHEN g.gclid_hits IS NOT NULL THEN 1 ELSE 0 END
+				ORDER BY has_ad, has_gclid`,
+		},
+		{
+			name: "left_join_residual_on_vs_post_where",
+			db:   veryTightDB,
+			q: `WITH s AS (
+					SELECT UserID, COUNT(*) AS searches FROM hits GROUP BY UserID
+				),
+				a AS (
+					SELECT UserID, COUNT(*) AS ad_hits FROM hits WHERE AdvEngineID <> 0 GROUP BY UserID
+				)
+				SELECT CASE WHEN a.UserID IS NULL THEN 'unmatched' ELSE 'matched' END AS status,
+				       COUNT(*) AS users, SUM(s.searches) AS total_s
+				FROM s
+				LEFT JOIN a ON s.UserID = a.UserID AND a.ad_hits >= 2
+				WHERE s.UserID <= 600
+				GROUP BY CASE WHEN a.UserID IS NULL THEN 'unmatched' ELSE 'matched' END
+				ORDER BY status`,
+		},
+	}
+
+	var spillEvents atomic.Int64
+	var graceJoinEvents atomic.Int64
+	spillHooks := &joinCTESpillTestHooks{
+		onCTESpill: func(_ string, _ string, _ int64, _ int64) {
+			spillEvents.Add(1)
+		},
+		onGraceHashJoin: func(_, _ int64, _ int, _ bool) {
+			graceJoinEvents.Add(1)
+		},
+	}
+	prevSpillHooks := testJoinCTESpillHooks.Swap(spillHooks)
+	defer testJoinCTESpillHooks.Store(prevSpillHooks)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := cb1b6QueryRows(t, refDB, tc.q)
+			got := cb1b6QueryRows(t, tc.db, tc.q)
+			cb1b6AssertRowsEqual(t, tc.name, got, want)
+		})
+	}
+	if spillEvents.Load() == 0 {
+		t.Fatalf("expected CTE queryspill.Store spills under tight 512 KiB-1 MiB budgets, got 0")
+	}
+	if graceJoinEvents.Load() == 0 {
+		t.Fatalf("expected Grace hash join activations under tight 512 KiB-1 MiB budgets, got 0")
+	}
+
+	// Verify < 64 KiB fail-closed budget still returns query.ErrMemoryLimitExceeded.
+	t.Run("fail_closed_under_64KiB", func(t *testing.T) {
+		tinyDB := OpenDB(mgr, WithMaxMemoryBytes(32<<10))
+		defer func() { _ = tinyDB.Close() }()
+		rows, err := tinyDB.Query(`WITH s AS (
+				SELECT UserID, COUNT(*) AS searches FROM hits GROUP BY UserID
+			),
+			a AS (
+				SELECT UserID, COUNT(*) AS ad_hits FROM hits WHERE AdvEngineID <> 0 GROUP BY UserID
+			)
+			SELECT COUNT(*) FROM s JOIN a ON s.UserID = a.UserID`)
+		if err == nil {
+			defer func() { _ = rows.Close() }()
+			for rows.Next() {
+			}
+			err = rows.Err()
+		}
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded under 32 KiB budget, got %v", err)
+		}
+	})
+
+	// Verify heavy-hitter single-key skew completes with exact parity under tight budget.
+	t.Run("heavy_key_skew_subpartition_and_block_join", func(t *testing.T) {
+		skewMgr, skewRefDB, skewCleanup := cb1b6OpenTestDB(t)
+		defer skewCleanup()
+		cb1b6ExecMust(t, skewRefDB, `CREATE TABLE skew_a (k INT NOT NULL, v INT NOT NULL, pad TEXT NOT NULL) ENGINE = column`)
+		cb1b6ExecMust(t, skewRefDB, `CREATE TABLE skew_b (k INT NOT NULL, v INT NOT NULL, pad TEXT NOT NULL) ENGINE = column`)
+		pad := strings.Repeat("x", 180)
+		var ba, bb strings.Builder
+		ba.WriteString(`INSERT INTO skew_a (_id, k, v, pad) VALUES `)
+		bb.WriteString(`INSERT INTO skew_b (_id, k, v, pad) VALUES `)
+		for i := 0; i < 600; i++ {
+			if i > 0 {
+				ba.WriteByte(',')
+				bb.WriteByte(',')
+			}
+			// 80% of rows share k=1 (heavy-hitter skew); 20% have distinct keys.
+			k := 1
+			if i%5 == 0 {
+				k = i + 10
+			}
+			fmt.Fprintf(&ba, "('a%d',%d,%d,'%s')", i, k, i%7, pad)
+			fmt.Fprintf(&bb, "('b%d',%d,%d,'%s')", i, k, i%5, pad)
+		}
+		cb1b6ExecMust(t, skewRefDB, ba.String())
+		cb1b6ExecMust(t, skewRefDB, bb.String())
+		for _, nm := range []string{"skew_a", "skew_b"} {
+			c, err := skewMgr.OpenCollection(nm)
+			if err != nil {
+				t.Fatalf("open %s: %v", nm, err)
+			}
+			if _, err := c.FlushColumnarBuffer(); err != nil {
+				t.Fatalf("FlushColumnarBuffer(%s): %v", nm, err)
+			}
+		}
+		skewTightDB := OpenDB(skewMgr, WithMaxMemoryBytes(300<<10))
+		defer func() { _ = skewTightDB.Close() }()
+
+		q := `WITH a AS (SELECT k, v, pad, COUNT(*) AS c FROM skew_a GROUP BY k, v, pad),
+		           b AS (SELECT k, v, pad, COUNT(*) AS c FROM skew_b GROUP BY k, v, pad)
+		      SELECT a.k, COUNT(*) AS pairs, SUM(a.v + b.v) AS sv
+		      FROM a LEFT JOIN b ON a.k = b.k AND a.v = b.v
+		      GROUP BY a.k
+		      ORDER BY a.k`
+		want := cb1b6QueryRows(t, skewRefDB, q)
+		got := cb1b6QueryRows(t, skewTightDB, q)
+		cb1b6AssertRowsEqual(t, "heavy_skew", got, want)
+	})
+
+	// Verify OnSpillDir fires during CTE/join spill and context cancellation leaves 0 leaked spill dirs.
+	t.Run("on_spill_dir_cancel_cleanup", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var (
+			mu        sync.Mutex
+			spillDirs []string
+		)
+		hooks := &joinCTESpillTestHooks{
+			onSpillDir: func(dir string) {
+				mu.Lock()
+				spillDirs = append(spillDirs, dir)
+				mu.Unlock()
+				cancel()
+			},
+		}
+		prev := testJoinCTESpillHooks.Swap(hooks)
+		defer testJoinCTESpillHooks.Store(prev)
+
+		q := `WITH s AS (
+				SELECT UserID, COUNT(*) AS searches FROM hits WHERE SearchPhrase <> '' GROUP BY UserID
+			),
+			a AS (
+				SELECT UserID, COUNT(*) AS ad_hits FROM hits WHERE AdvEngineID <> 0 GROUP BY UserID
+			)
+			SELECT COUNT(*), SUM(s.searches + a.ad_hits)
+			FROM s JOIN a ON s.UserID = a.UserID`
+		rows, err := veryTightDB.QueryContext(ctx, q)
+		if err == nil {
+			defer func() { _ = rows.Close() }()
+			for rows.Next() {
+			}
+			err = rows.Err()
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled when cancelled inside onSpillDir, got %v", err)
+		}
+		mu.Lock()
+		dirs := append([]string(nil), spillDirs...)
+		mu.Unlock()
+		if len(dirs) == 0 {
+			t.Fatalf("expected onSpillDir to fire at least once under 512 KiB budget")
+		}
+		for _, dir := range dirs {
+			if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+				t.Fatalf("spill directory %q leaked after cancellation (stat err=%v)", dir, statErr)
+			}
+		}
+	})
+}
+
+func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
+	mgr, refDB, cleanup := cb1b6OpenTestDB(t)
+	defer cleanup()
+
+	cb1b6CreateAndSeedHits(t, mgr, refDB, 1200)
+	tightDB := OpenDB(mgr, WithMaxMemoryBytes(512<<10))
+	defer func() { _ = tightDB.Close() }()
+
+	cases := []struct {
+		name string
+		q    string
+	}{
+		{
+			// P0 #1: non-aggregate physical columnar join with qualified columns & colliding names
+			name: "non_agg_physical_join_qualified_cols",
+			q: `WITH small_v(SilverlightVersion3, RegionID) AS (
+					VALUES (1, 99), (2, 88)
+				)
+				SELECT h.WatchID, h.RegionID AS h_reg, v.RegionID AS v_reg
+				FROM hits h
+				INNER JOIN small_v v ON h.SilverlightVersion3 = v.SilverlightVersion3
+				ORDER BY v.RegionID DESC, h.WatchID ASC
+				LIMIT 15`,
+		},
+		{
+			// P0 #1: non-aggregate spilled CTE join with colliding column names & qualified ORDER BY
+			name: "non_agg_spilled_cte_join_qualified_cols",
+			q: `WITH s AS (
+					SELECT UserID, COUNT(*) AS cnt FROM hits WHERE SearchPhrase <> '' GROUP BY UserID
+				),
+				a AS (
+					SELECT UserID, COUNT(*) AS cnt FROM hits WHERE AdvEngineID <> 0 GROUP BY UserID
+				)
+				SELECT s.UserID, s.cnt AS s_cnt, a.cnt AS a_cnt
+				FROM s
+				INNER JOIN a ON s.UserID = a.UserID
+				ORDER BY a.cnt DESC, s.UserID ASC
+				LIMIT 15`,
+		},
+		{
+			// P0 #1 (re-review #3): compound ORDER BY expr referencing column sharing a SELECT alias name
+			name: "non_agg_physical_join_compound_order_by_alias_collision",
+			q: `WITH small_v(SilverlightVersion3, tag) AS (
+					VALUES (1, 'a'), (2, 'b')
+				)
+				SELECT h.WatchID, h.RegionID AS RegionID, v.tag
+				FROM hits h
+				INNER JOIN small_v v ON h.SilverlightVersion3 = v.SilverlightVersion3
+				ORDER BY COALESCE(RegionID, 0) DESC, RegionID + 1 DESC, h.WatchID ASC
+				LIMIT 15`,
+		},
+		{
+			// P0 #2 (WHERE-less physical RHS exercising identity projection on non-CTE branch)
+			name: "spilled_setop_mixed_cte_and_physical_table_no_where",
+			q: `WITH early AS (
+					SELECT DISTINCT RemoteIP AS ip FROM hits WHERE EventDate <= '2013-07-07'
+				),
+				vanished AS (
+					SELECT ip FROM early EXCEPT SELECT RemoteIP AS ip FROM hits
+				)
+				SELECT COUNT(*) FROM vanished`,
+		},
+		{
+			// P0 #1 (re-review): IN (SELECT ...) inside WHERE over spilled CTE falls back cleanly
+			name: "spilled_cte_join_with_in_subquery_where",
+			q: `WITH s AS (
+					SELECT UserID, COUNT(*) AS cnt FROM hits WHERE SearchPhrase <> '' GROUP BY UserID
+				),
+				a AS (
+					SELECT UserID, COUNT(*) AS cnt FROM hits WHERE AdvEngineID <> 0 GROUP BY UserID
+				)
+				SELECT COUNT(*)
+				FROM s JOIN a ON s.UserID = a.UserID
+				WHERE s.UserID IN (SELECT UserID FROM hits WHERE HasGCLID = 1)`,
+		},
+		{
+			// P0 #2: spilled SetOp CTE where RHS is a physical table (not a CTE) with renamed column
+			name: "spilled_setop_mixed_cte_and_physical_table",
+			q: `WITH early AS (
+					SELECT DISTINCT RemoteIP AS ip FROM hits WHERE EventDate <= '2013-07-07'
+				),
+				vanished AS (
+					SELECT ip FROM early EXCEPT SELECT RemoteIP AS ip FROM hits WHERE EventDate >= '2013-07-25'
+				)
+				SELECT COUNT(*) FROM vanished`,
+		},
+		{
+			// P0 #3a: unqualified shared column on FROM small_cte JOIN hits (binds to left CTE, not hits!)
+			name: "unqualified_shared_col_binds_left_cte",
+			q: `WITH c(UserID, UserAgent) AS (
+					VALUES (1, 100), (2, 0), (3, 100)
+				)
+				SELECT c.UserID, COUNT(*) AS n
+				FROM c
+				INNER JOIN hits h ON c.UserID = h.UserID
+				WHERE UserAgent > 50
+				GROUP BY c.UserID
+				ORDER BY c.UserID`,
+		},
+		{
+			// P0 #3b: fallible WHERE conjunct must not divide-by-zero on non-matching hits rows
+			name: "fallible_where_conjunct_not_pushed_before_join",
+			q: `WITH only_ua2(ua) AS (VALUES (2))
+				SELECT COUNT(*)
+				FROM hits h
+				INNER JOIN only_ua2 b ON h.UserAgent = b.ua
+				WHERE h.WatchID / (h.UserAgent - 1) > 0`,
+		},
+		{
+			// P0 #4b: shadowed same-alias s.UserID = s.UserID inside NOT EXISTS
+			name: "spilled_cte_not_exists_shadowed_same_alias",
+			q: `WITH srch AS (
+					SELECT UserID, MIN(Age) AS user_age FROM hits WHERE SearchPhrase <> '' GROUP BY UserID
+				)
+				SELECT COUNT(*)
+				FROM srch s
+				WHERE NOT EXISTS (SELECT 1 FROM srch s WHERE s.UserID = s.UserID)`,
+		},
+		{
+			// P1 #5: LEFT JOIN + ROW_NUMBER() OVER (PARTITION BY right.key) shares ONE NULL partition
+			name: "left_join_window_partition_by_right_key",
+			q: `WITH s AS (
+					SELECT UserID, COUNT(*) AS searches FROM hits GROUP BY UserID
+				),
+				a AS (
+					SELECT UserID, COUNT(*) AS ad_hits FROM hits WHERE AdvEngineID <> 0 GROUP BY UserID
+				),
+				r AS (
+					SELECT s.UserID, a.UserID AS a_uid,
+					       ROW_NUMBER() OVER (PARTITION BY a.UserID ORDER BY s.UserID) AS rn
+					FROM s LEFT JOIN a ON s.UserID = a.UserID
+				)
+				SELECT COUNT(*) FROM r WHERE rn = 1`,
+		},
+		{
+			// P1 #6: aggregates nested inside ARRAY[...] in streaming post-join GROUP BY
+			name: "agg_nested_inside_array_expr",
+			q: `WITH s AS (
+					SELECT UserID, COUNT(*) AS searches FROM hits WHERE SearchPhrase <> '' GROUP BY UserID
+				),
+				a AS (
+					SELECT UserID, COUNT(*) AS ad_hits FROM hits WHERE AdvEngineID <> 0 GROUP BY UserID
+				)
+				SELECT CASE WHEN a.ad_hits >= s.searches THEN 1 ELSE 0 END AS bucket,
+				       ARRAY[COUNT(*), SUM(a.ad_hits)] AS stats
+				FROM s JOIN a ON s.UserID = a.UserID
+				GROUP BY CASE WHEN a.ad_hits >= s.searches THEN 1 ELSE 0 END
+				ORDER BY bucket`,
+		},
+		{
+			// P1 #8: SELECT DISTINCT <int literal> CTE must not lower to positional GROUP BY
+			name: "select_distinct_int_literal_cte",
+			q: `WITH d AS (
+					SELECT DISTINCT 99 AS k FROM hits
+				)
+				SELECT k FROM d`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := cb1b6QueryRows(t, refDB, tc.q)
+			got := cb1b6QueryRows(t, tightDB, tc.q)
+			cb1b6AssertRowsEqual(t, tc.name, got, want)
+		})
+	}
+
+	// Verify q098 spilled anti-join fast path actually executes (not dead code).
+	t.Run("q098_spilled_anti_join_executes", func(t *testing.T) {
+		antiDB := OpenDB(mgr, WithMaxMemoryBytes(260<<10))
+		defer func() { _ = antiDB.Close() }()
+		var antiHits atomic.Int64
+		prev := testJoinCTESpillHooks.Swap(&joinCTESpillTestHooks{
+			onSpilledAntiJoin: func(_, _ string, negated bool) {
+				if negated {
+					antiHits.Add(1)
+				}
+			},
+		})
+		defer testJoinCTESpillHooks.Store(prev)
+		q := `WITH srch AS (
+				SELECT UserID, MIN(Age) AS user_age, MIN(EventDate) AS first_d, MAX(EventTime) AS last_t
+				FROM hits
+				GROUP BY UserID
+			),
+			adv AS (
+				SELECT UserID FROM hits WHERE AdvEngineID <> 0 GROUP BY UserID
+			)
+			SELECT s.user_age, COUNT(*) AS searchers_without_ads
+			FROM srch s
+			WHERE NOT EXISTS (SELECT 1 FROM adv a WHERE a.UserID = s.UserID)
+			GROUP BY s.user_age
+			ORDER BY s.user_age`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, antiDB, q)
+		cb1b6AssertRowsEqual(t, "q098_anti_exec", got, want)
+		if antiHits.Load() == 0 {
+			t.Fatalf("expected tryExecSpilledCTENotExists anti-join fast path to execute for q098, got 0")
+		}
+	})
+
+	// P1 #4: persisted SQL view must not be shadowed by caller's spilled CTE.
+	t.Run("persisted_view_isolated_from_spilled_cte", func(t *testing.T) {
+		cb1b6ExecMust(t, refDB, `CREATE VIEW cb1b6_v_hits_cnt AS SELECT COUNT(*) AS n FROM hits`)
+		viewDB := OpenDB(mgr, WithMaxMemoryBytes(260<<10))
+		defer func() { _ = viewDB.Close() }()
+		var hitsSpilled atomic.Int64
+		prev := testJoinCTESpillHooks.Swap(&joinCTESpillTestHooks{
+			onCTESpill: func(name, _ string, _, _ int64) {
+				if name == "hits" {
+					hitsSpilled.Add(1)
+				}
+			},
+		})
+		defer testJoinCTESpillHooks.Store(prev)
+		q := `WITH hits AS (
+				SELECT UserID, MIN(Age) AS min_age, MIN(EventDate) AS first_d, MAX(EventTime) AS last_t
+				FROM hits
+				GROUP BY UserID
+			)
+			SELECT n FROM cb1b6_v_hits_cnt`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, viewDB, q)
+		cb1b6AssertRowsEqual(t, "view_isolation", got, want)
+		if len(got) != 1 || got[0][0] != int64(1200) {
+			t.Fatalf("expected view to read real hits (1200 rows), got %v", got)
+		}
+		if hitsSpilled.Load() == 0 {
+			t.Fatalf("expected CTE \"hits\" to spill during persisted_view_isolated_from_spilled_cte")
+		}
+	})
+
+	// Round-3 P1 #1: a spilled CTE that shadows a physical collection must never
+	// be bypassed by native decorrelation or columnar window Top-K fast paths.
+	t.Run("spilled_cte_shadows_physical_table_in_subquery_and_window_topk", func(t *testing.T) {
+		shadowDB := OpenDB(mgr, WithMaxMemoryBytes(512<<10))
+		defer func() { _ = shadowDB.Close() }()
+		var hitsSpilled atomic.Int64
+		prev := testJoinCTESpillHooks.Swap(&joinCTESpillTestHooks{
+			onCTESpill: func(name, _ string, _, _ int64) {
+				if name == "hits" {
+					hitsSpilled.Add(1)
+				}
+			},
+		})
+		defer testJoinCTESpillHooks.Store(prev)
+
+		qIn := `WITH hits AS (
+				SELECT UserID, MIN(Age) AS Age, MIN(EventDate) AS d1, MAX(EventDate) AS d2, MIN(EventTime) AS t1, MAX(EventTime) AS t2
+				FROM hits
+				WHERE SearchPhrase <> ''
+				GROUP BY UserID
+			)
+			SELECT COUNT(*) AS cnt
+			FROM hits
+			WHERE UserID IN (SELECT UserID FROM hits WHERE Age >= 20)`
+		wantIn := cb1b6QueryRows(t, refDB, qIn)
+		gotIn := cb1b6QueryRows(t, shadowDB, qIn)
+		cb1b6AssertRowsEqual(t, "shadow_in_subquery", gotIn, wantIn)
+
+		qTopK := `WITH hits AS (
+				SELECT UserID, MIN(Age) AS Age, MIN(EventDate) AS d1, MAX(EventDate) AS d2, MIN(EventTime) AS t1, MAX(EventTime) AS t2
+				FROM hits
+				WHERE SearchPhrase <> ''
+				GROUP BY UserID
+			),
+			r AS (
+				SELECT UserID, Age, ROW_NUMBER() OVER (PARTITION BY Age ORDER BY UserID) AS rn
+				FROM hits
+			)
+			SELECT COUNT(*) AS cnt FROM r WHERE rn = 1`
+		wantTopK := cb1b6QueryRows(t, refDB, qTopK)
+		gotTopK := cb1b6QueryRows(t, shadowDB, qTopK)
+		cb1b6AssertRowsEqual(t, "shadow_window_topk", gotTopK, wantTopK)
+
+		if hitsSpilled.Load() < 2 {
+			t.Fatalf("expected spilled CTE \"hits\" in both shadow queries, got %d spills", hitsSpilled.Load())
+		}
+
+		// Round-4 P1 #1: inner WITH ... UNION shadowing an outer spilled CTE
+		// must read the inner materialized CTE, never the shadowed outer spill.
+		qNestedShadow := `WITH hits AS (
+				SELECT UserID, MIN(Age) AS Age, MIN(EventDate) AS d1, MAX(EventDate) AS d2, MIN(EventTime) AS t1, MAX(EventTime) AS t2
+				FROM hits
+				WHERE SearchPhrase <> ''
+				GROUP BY UserID
+			)
+			SELECT COUNT(*) AS cnt
+			FROM hits
+			WHERE UserID IN (
+				WITH hits AS (SELECT UserID FROM hits WHERE UserID <= 10)
+				SELECT a.UserID FROM hits a JOIN hits b ON a.UserID = b.UserID
+				UNION
+				SELECT 999999
+			)`
+		wantNested := cb1b6QueryRows(t, refDB, qNestedShadow)
+		gotNested := cb1b6QueryRows(t, shadowDB, qNestedShadow)
+		cb1b6AssertRowsEqual(t, "nested_with_union_shadow", gotNested, wantNested)
+		if hitsSpilled.Load() < 3 {
+			t.Fatalf("expected spilled CTE \"hits\" in nested WITH UNION shadow query, got %d total spills", hitsSpilled.Load())
+		}
+	})
+
+	// P0 #4a: correlated NOT EXISTS with LIMIT 0 must fall back to standard
+	// fail-closed ErrUnsupportedSQL instead of silently dropping LIMIT 0.
+	t.Run("spilled_cte_not_exists_limit_zero_fails_closed", func(t *testing.T) {
+		q := `WITH srch AS (
+				SELECT UserID, MIN(Age) AS user_age FROM hits WHERE SearchPhrase <> '' GROUP BY UserID
+			),
+			adv AS (
+				SELECT UserID FROM hits WHERE AdvEngineID <> 0 GROUP BY UserID
+			)
+			SELECT COUNT(*)
+			FROM srch s
+			WHERE NOT EXISTS (SELECT 1 FROM adv a WHERE a.UserID = s.UserID LIMIT 0)`
+		rows, err := tightDB.Query(q)
+		if err == nil {
+			defer func() { _ = rows.Close() }()
+			for rows.Next() {
+			}
+			err = rows.Err()
+		}
+		if !errors.Is(err, ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for correlated NOT EXISTS with LIMIT 0, got %v", err)
+		}
+	})
+}

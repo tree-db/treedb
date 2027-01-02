@@ -742,6 +742,89 @@ func TestRoaringCountDistinct_WarmBytesTableAggStrArenaAndPhase2ParallelMergeErr
 
 	// 4. Verify full multi-worker parity with warm pools and string MIN/MAX sibling aggs.
 	runRoaringABCompare(t, ctx, col, mgr, plan, 4, 64<<20, true, false)
+
+	// 5. Verify GroupRowSink streaming parity AND emit-OOM no-fallback-duplicate guarantee.
+	var streamed []Row
+	cpSink, err := Compile(col, mgr, QueryPlan{
+		GroupBy: plan.GroupBy,
+	}, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        4,
+		MaxMemoryBytes: 64 << 20,
+		OmitRowID:      true,
+		GroupRowSink: func(r Row) error {
+			streamed = append(streamed, r)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("compile GroupRowSink: %v", err)
+	}
+	sinkRes, err := cpSink.Execute(ctx)
+	if err != nil {
+		t.Fatalf("exec GroupRowSink: %v", err)
+	}
+	if len(sinkRes.Rows) != 0 || len(streamed) != 320 {
+		t.Fatalf("expected 320 streamed rows and 0 materialized rows, got streamed=%d rows=%d", len(streamed), len(sinkRes.Rows))
+	}
+
+	var sinkCalls int
+	cpSinkOOM, err := Compile(col, mgr, QueryPlan{
+		GroupBy: plan.GroupBy,
+	}, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        4,
+		MaxMemoryBytes: 512 << 10,
+		OmitRowID:      true,
+		GroupRowSink: func(_ Row) error {
+			sinkCalls++
+			return ErrMemoryLimitExceeded
+		},
+	})
+	if err != nil {
+		t.Fatalf("compile GroupRowSink OOM: %v", err)
+	}
+	if _, err := cpSinkOOM.Execute(ctx); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded from GroupRowSink, got %v", err)
+	}
+	if sinkCalls != 1 {
+		t.Fatalf("expected GroupRowSink OOM to abort without fallback duplicate emission, got sinkCalls=%d", sinkCalls)
+	}
+
+	// 6. Unsupported sibling agg type (e.g. SUM over string Payload) with a filter
+	// and exact MaxScanDocs == 16000 (total rows) must be rejected at compile time
+	// without PreFilterGranule charging rows before fallback and causing a false
+	// ErrScanLimitExceeded.
+	cpUnsupportedSib, err := Compile(col, mgr, QueryPlan{
+		Filter: Neq(Field("GroupKey"), Lit(StringValue("nonexistent"))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "g", Expr: Field("GroupKey")}},
+			Aggs: []AggSpec{
+				{Name: "da", Op: AggCountDistinct, Expr: Field("CodeA")},
+				{Name: "db", Op: AggCountDistinct, Expr: Field("CodeB")},
+				{Name: "sum_str", Op: AggSum, Expr: Field("Payload")},
+			},
+		},
+	}, QueryOptions{
+		NullSemantics: NullSemanticsSQL,
+		Workers:       4,
+		MaxScanDocs:   numParts * rowsPerPart,
+		OmitRowID:     true,
+	})
+	if err != nil {
+		t.Fatalf("compile unsupported sibling agg: %v", err)
+	}
+	hitsBefore := roaringCountDistinctExecHits.Load()
+	unsupRes, err := cpUnsupportedSib.Execute(ctx)
+	if err != nil {
+		t.Fatalf("expected unsupported sibling agg with exact MaxScanDocs=%d to succeed via fallback without double-scan, got %v", numParts*rowsPerPart, err)
+	}
+	if len(unsupRes.Rows) != 320 {
+		t.Fatalf("expected 320 groups from fallback, got %d", len(unsupRes.Rows))
+	}
+	if roaringCountDistinctExecHits.Load() != hitsBefore {
+		t.Fatalf("expected unsupported sibling agg to bypass Roaring at compile time")
+	}
 }
 
 func BenchmarkColumnarGroupByMultiCountDistinct(b *testing.B) {

@@ -218,6 +218,21 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 		return roaringCountDistinctPlan{}, false
 	}
 
+	for _, slot := range keySlots {
+		kf, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[slot])
+		if !ok && slot < len(cp.projectedFields) {
+			kf, ok = cachedLayout.FieldByNameOrPath(cp.projectedFields[slot])
+		}
+		if !ok || kf.Owner != collections.TypedStorageOwnerColumnPart {
+			return roaringCountDistinctPlan{}, false
+		}
+		if !isRoaringAnyIntType(kf.ValueType) &&
+			kf.ValueType != collections.ColumnStoreValueString &&
+			kf.ValueType != collections.ColumnStoreValueBool {
+			return roaringCountDistinctPlan{}, false
+		}
+	}
+
 	plan := roaringCountDistinctPlan{
 		keySlots:   keySlots,
 		zonePreds:  zonePreds,
@@ -225,6 +240,7 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 		hasFilter:  hasFilter,
 	}
 	distinctBySlot := make(map[int]int, 4)
+	hasFloatSumAvg := false
 
 	for i, a := range cp.groupAggs {
 		switch a.op {
@@ -238,10 +254,35 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 			if a.expr == nil || a.expr.kind != ExprFieldRef || a.expr.slotIdx < 0 || a.expr.slotIdx >= len(cp.columnarFields) || len(a.expr.subPath) != 0 {
 				return roaringCountDistinctPlan{}, false
 			}
+			sSlot := a.expr.slotIdx
+			sf, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[sSlot])
+			if !ok && sSlot < len(cp.projectedFields) {
+				sf, ok = cachedLayout.FieldByNameOrPath(cp.projectedFields[sSlot])
+			}
+			if !ok || sf.Owner != collections.TypedStorageOwnerColumnPart {
+				return roaringCountDistinctPlan{}, false
+			}
+			if a.op != AggCount {
+				isInt := isRoaringAnyIntType(sf.ValueType)
+				isFlt := isRadixFloatColumnType(sf.ValueType)
+				switch a.op {
+				case AggSum, AggAvg:
+					if !isInt && !isFlt {
+						return roaringCountDistinctPlan{}, false
+					}
+					if isFlt {
+						hasFloatSumAvg = true
+					}
+				case AggMin, AggMax:
+					if !isInt && !isFlt && sf.ValueType != collections.ColumnStoreValueString {
+						return roaringCountDistinctPlan{}, false
+					}
+				}
+			}
 			plan.siblingAggs = append(plan.siblingAggs, distinctSiblingAggSpec{
 				aggIdx:  i,
 				op:      a.op,
-				colSlot: a.expr.slotIdx,
+				colSlot: sSlot,
 			})
 		case AggCountDistinct:
 			if a.expr == nil || a.expr.kind != ExprFieldRef || a.expr.slotIdx < 0 || a.expr.slotIdx >= len(cp.columnarFields) || len(a.expr.subPath) != 0 {
@@ -333,10 +374,14 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 		}
 	}
 
-	// Under MaxScanDocs > 0, decline speculative dynamic-span 64-bit integer
-	// plans so a Guardrail-1 bailout never rescans rows against the caller's
-	// scan-doc budget.
+	// Under MaxScanDocs > 0, decline plans that can bail out mid-scan (speculative
+	// dynamic-span 64-bit integer columns, fallible float SUM/AVG overflow/NaN
+	// guards, or non-SQL null semantics) so fallback never rescans rows against
+	// the caller's scan-doc budget.
 	if cp.opts.MaxScanDocs > 0 {
+		if hasFloatSumAvg || cp.opts.NullSemantics != NullSemanticsSQL {
+			return roaringCountDistinctPlan{}, false
+		}
 		for i := range plan.distinctCols {
 			if plan.distinctCols[i].kind == roaringDistinctColInt && !plan.distinctCols[i].hasStaticWindow {
 				return roaringCountDistinctPlan{}, false
@@ -720,15 +765,20 @@ func (c *roaringKeyCodeCache) release(usedMem *atomic.Int64) {
 //     via ordinalset.FromSortedU32 + ordinalset.Or into an adaptive *ordinalset.Set
 //     (KindSmallSorted <= 64, KindRoaring32 > 64), filtering repeats via O(1)
 //     1-slot MRU and set.ContainsU32.
+const roaringMidFoldThreshold = 16
+
 type roaringColAccum struct {
-	last    uint32
-	hasLast bool
-	nInline uint8
-	inline  [roaringInlineDistinctCap]uint32
-	buf     []uint32
-	set     *ordinalset.Set
-	bufMem  int64
-	setMem  int64
+	last       uint32
+	hasLast    bool
+	nInline    uint8
+	midFlushes uint8
+	inline     [roaringInlineDistinctCap]uint32
+	buf        []uint32
+	mid        *ordinalset.Set
+	set        *ordinalset.Set
+	bufMem     int64
+	midMem     int64
+	setMem     int64
 }
 
 func dedupSortedU32InPlace(vals []uint32) []uint32 {
@@ -759,6 +809,90 @@ func safeOrdinalSetOr(dst, a, b *ordinalset.Set) (out *ordinalset.Set, err error
 	return ordinalset.Or(dst, a, b), nil
 }
 
+// buildSortedU32Charged reserves transient construction memory against maxMem
+// before calling ordinalset.FromSortedU32 and reconciles usedMem to s.MemBytes().
+func buildSortedU32Charged(
+	unique []uint32,
+	usedMem, peakMem *atomic.Int64,
+	maxMem int64,
+) (*ordinalset.Set, int64, error) {
+	estBytes := int64(len(unique))*8 + 64
+	if !pairHashChargeMem(usedMem, peakMem, maxMem, estBytes) {
+		return nil, 0, ErrMemoryLimitExceeded
+	}
+	s, err := ordinalset.FromSortedU32(unique)
+	if err != nil {
+		if usedMem != nil {
+			usedMem.Add(-estBytes)
+		}
+		if errors.Is(err, ordinalset.ErrOrdinalSetMemoryLimit) {
+			return nil, 0, ErrMemoryLimitExceeded
+		}
+		return nil, 0, err
+	}
+	actual := int64(s.MemBytes())
+	if actual > estBytes {
+		if !pairHashChargeMem(usedMem, peakMem, maxMem, actual-estBytes) {
+			ordinalset.ReleaseSet(s)
+			if usedMem != nil {
+				usedMem.Add(-estBytes)
+			}
+			return nil, 0, ErrMemoryLimitExceeded
+		}
+	} else if actual < estBytes && usedMem != nil {
+		usedMem.Add(actual - estBytes)
+	}
+	return s, actual, nil
+}
+
+// unionSetsChargedTake reserves transient output bitmap memory while both
+// already-charged inputs remain live, takes ownership of lhs and rhs (releasing
+// both on all paths), and reconciles usedMem to merged.MemBytes().
+func unionSetsChargedTake(
+	lhs *ordinalset.Set,
+	lhsMem int64,
+	rhs *ordinalset.Set,
+	rhsMem int64,
+	usedMem, peakMem *atomic.Int64,
+	maxMem int64,
+) (*ordinalset.Set, int64, error) {
+	estOut := max(lhsMem+rhsMem, 64)
+	if !pairHashChargeMem(usedMem, peakMem, maxMem, estOut) {
+		ordinalset.ReleaseSet(lhs)
+		ordinalset.ReleaseSet(rhs)
+		if usedMem != nil && lhsMem+rhsMem > 0 {
+			usedMem.Add(-(lhsMem + rhsMem))
+		}
+		return nil, 0, ErrMemoryLimitExceeded
+	}
+	merged, oerr := safeOrdinalSetOr(nil, lhs, rhs)
+	ordinalset.ReleaseSet(lhs)
+	ordinalset.ReleaseSet(rhs)
+	priorCharged := lhsMem + rhsMem + estOut
+	if oerr != nil {
+		if usedMem != nil {
+			usedMem.Add(-priorCharged)
+		}
+		if errors.Is(oerr, ordinalset.ErrOrdinalSetMemoryLimit) {
+			return nil, 0, ErrMemoryLimitExceeded
+		}
+		return nil, 0, oerr
+	}
+	newMem := int64(merged.MemBytes())
+	if newMem > priorCharged {
+		if !pairHashChargeMem(usedMem, peakMem, maxMem, newMem-priorCharged) {
+			ordinalset.ReleaseSet(merged)
+			if usedMem != nil {
+				usedMem.Add(-priorCharged)
+			}
+			return nil, 0, ErrMemoryLimitExceeded
+		}
+	} else if newMem < priorCharged && usedMem != nil {
+		usedMem.Add(newMem - priorCharged)
+	}
+	return merged, newMem, nil
+}
+
 func (a *roaringColAccum) add(ord uint32, usedMem, peakMem *atomic.Int64, maxMem int64) error {
 	if a.hasLast && a.last == ord {
 		return nil
@@ -766,7 +900,7 @@ func (a *roaringColAccum) add(ord uint32, usedMem, peakMem *atomic.Int64, maxMem
 	a.last = ord
 	a.hasLast = true
 
-	if a.set == nil && a.buf == nil {
+	if a.set == nil && a.mid == nil && a.buf == nil {
 		n := int(a.nInline)
 		for i := 0; i < n; i++ {
 			if a.inline[i] == ord {
@@ -791,7 +925,7 @@ func (a *roaringColAccum) add(ord uint32, usedMem, peakMem *atomic.Int64, maxMem
 		return nil
 	}
 
-	if a.set != nil && a.set.ContainsU32(ord) {
+	if (a.set != nil && a.set.ContainsU32(ord)) || (a.mid != nil && a.mid.ContainsU32(ord)) {
 		return nil
 	}
 
@@ -823,42 +957,64 @@ func (a *roaringColAccum) add(ord uint32, usedMem, peakMem *atomic.Int64, maxMem
 	return nil
 }
 
+func (a *roaringColAccum) foldMidIntoSet(usedMem, peakMem *atomic.Int64, maxMem int64) error {
+	if a.mid == nil {
+		return nil
+	}
+	if a.set == nil {
+		a.set = a.mid
+		a.setMem = a.midMem
+		a.mid = nil
+		a.midMem = 0
+		a.midFlushes = 0
+		return nil
+	}
+	lhs, lhsMem := a.set, a.setMem
+	rhs, rhsMem := a.mid, a.midMem
+	a.set, a.setMem = nil, 0
+	a.mid, a.midMem, a.midFlushes = nil, 0, 0
+	merged, mMem, err := unionSetsChargedTake(lhs, lhsMem, rhs, rhsMem, usedMem, peakMem, maxMem)
+	if err != nil {
+		return err
+	}
+	a.set = merged
+	a.setMem = mMem
+	return nil
+}
+
 func (a *roaringColAccum) flushBuf(usedMem, peakMem *atomic.Int64, maxMem int64) error {
 	if len(a.buf) == 0 {
 		return nil
 	}
 	unique := dedupSortedU32InPlace(a.buf)
-	batchSet, err := ordinalset.FromSortedU32(unique)
 	a.buf = a.buf[:0]
+	batchSet, batchMem, err := buildSortedU32Charged(unique, usedMem, peakMem, maxMem)
 	if err != nil {
-		if errors.Is(err, ordinalset.ErrOrdinalSetMemoryLimit) {
-			return ErrMemoryLimitExceeded
-		}
 		return err
 	}
-	if a.set == nil {
+	if a.set == nil && a.mid == nil {
 		a.set = batchSet
-	} else {
-		merged, oerr := safeOrdinalSetOr(nil, a.set, batchSet)
-		ordinalset.ReleaseSet(batchSet)
-		if oerr != nil {
-			if errors.Is(oerr, ordinalset.ErrOrdinalSetMemoryLimit) {
-				return ErrMemoryLimitExceeded
-			}
-			return oerr
-		}
-		ordinalset.ReleaseSet(a.set)
-		a.set = merged
+		a.setMem = batchMem
+		return nil
 	}
-	newMem := int64(a.set.MemBytes())
-	delta := newMem - a.setMem
-	if delta > 0 && !pairHashChargeMem(usedMem, peakMem, maxMem, delta) {
-		return ErrMemoryLimitExceeded
+	if a.mid == nil {
+		a.mid = batchSet
+		a.midMem = batchMem
+		a.midFlushes = 1
+		return nil
 	}
-	if delta < 0 && usedMem != nil {
-		usedMem.Add(delta)
+	lhs, lhsMem := a.mid, a.midMem
+	a.mid, a.midMem = nil, 0
+	mergedMid, midMem, err := unionSetsChargedTake(lhs, lhsMem, batchSet, batchMem, usedMem, peakMem, maxMem)
+	if err != nil {
+		return err
 	}
-	a.setMem = newMem
+	a.mid = mergedMid
+	a.midMem = midMem
+	a.midFlushes++
+	if a.midFlushes >= roaringMidFoldThreshold {
+		return a.foldMidIntoSet(usedMem, peakMem, maxMem)
+	}
 	return nil
 }
 
@@ -872,6 +1028,15 @@ func (a *roaringColAccum) dropBuf(usedMem *atomic.Int64) {
 
 func (a *roaringColAccum) releaseAll(usedMem *atomic.Int64) {
 	a.dropBuf(usedMem)
+	if a.mid != nil {
+		ordinalset.ReleaseSet(a.mid)
+		a.mid = nil
+	}
+	if a.midMem > 0 && usedMem != nil {
+		usedMem.Add(-a.midMem)
+		a.midMem = 0
+	}
+	a.midFlushes = 0
 	if a.set != nil {
 		ordinalset.ReleaseSet(a.set)
 		a.set = nil
@@ -885,7 +1050,7 @@ func (a *roaringColAccum) releaseAll(usedMem *atomic.Int64) {
 }
 
 func (a *roaringColAccum) countSingleAndRelease(usedMem, peakMem *atomic.Int64, maxMem int64) (int64, error) {
-	if a.set == nil {
+	if a.set == nil && a.mid == nil {
 		if len(a.buf) == 0 {
 			c := int64(a.nInline)
 			a.nInline = 0
@@ -902,13 +1067,19 @@ func (a *roaringColAccum) countSingleAndRelease(usedMem, peakMem *atomic.Int64, 
 			return 0, err
 		}
 	}
+	if a.mid != nil {
+		if err := a.foldMidIntoSet(usedMem, peakMem, maxMem); err != nil {
+			a.releaseAll(usedMem)
+			return 0, err
+		}
+	}
 	c := int64(a.set.Count())
 	a.releaseAll(usedMem)
 	return c, nil
 }
 
 func (a *roaringColAccum) materializeSet(usedMem, peakMem *atomic.Int64, maxMem int64) (*ordinalset.Set, error) {
-	if a.set == nil && len(a.buf) == 0 {
+	if a.set == nil && a.mid == nil && len(a.buf) == 0 {
 		if a.nInline == 0 {
 			return nil, nil
 		}
@@ -916,17 +1087,9 @@ func (a *roaringColAccum) materializeSet(usedMem, peakMem *atomic.Int64, maxMem 
 		n := int(a.nInline)
 		copy(tmp[:n], a.inline[:n])
 		unique := dedupSortedU32InPlace(tmp[:n])
-		s, err := ordinalset.FromSortedU32(unique)
+		s, sm, err := buildSortedU32Charged(unique, usedMem, peakMem, maxMem)
 		if err != nil {
-			if errors.Is(err, ordinalset.ErrOrdinalSetMemoryLimit) {
-				return nil, ErrMemoryLimitExceeded
-			}
 			return nil, err
-		}
-		sm := int64(s.MemBytes())
-		if sm > 0 && !pairHashChargeMem(usedMem, peakMem, maxMem, sm) {
-			ordinalset.ReleaseSet(s)
-			return nil, ErrMemoryLimitExceeded
 		}
 		a.set = s
 		a.setMem = sm
@@ -935,6 +1098,11 @@ func (a *roaringColAccum) materializeSet(usedMem, peakMem *atomic.Int64, maxMem 
 	}
 	if len(a.buf) > 0 {
 		if err := a.flushBuf(usedMem, peakMem, maxMem); err != nil {
+			return nil, err
+		}
+	}
+	if a.mid != nil {
+		if err := a.foldMidIntoSet(usedMem, peakMem, maxMem); err != nil {
 			return nil, err
 		}
 	}
@@ -2170,7 +2338,17 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 		global0Arena     []byte
 		contribOffsets   []int32
 		contribRefs      []uint64 // high 32 = workerID, low 32 = uint32(int32(localRef))
+		csrBytesHeld     int64
 	)
+	releaseCSR := func() {
+		contribOffsets = nil
+		contribRefs = nil
+		if csrBytesHeld > 0 {
+			usedMem.Add(-csrBytesHeld)
+			csrBytesHeld = 0
+		}
+	}
+	defer releaseCSR()
 	defer func() {
 		if strCap := int64(cap(global0Arena)); strCap > 0 {
 			usedMem.Add(-strCap)
@@ -2266,7 +2444,7 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 		if !pairHashChargeMem(&usedMem, &peakMem, maxMem, csrBytes) {
 			return nil, true, ErrMemoryLimitExceeded
 		}
-		defer usedMem.Add(-csrBytes)
+		csrBytesHeld = csrBytes
 		contribOffsets = make([]int32, totalGroups+1)
 		contribRefs = make([]uint64, totalGroups)
 		for g := 0; g < nKeys; g++ {
@@ -2282,9 +2460,11 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 	case int64SingleMode:
 		estGroups := 64
 		totalPairs := 0
+		totalIntKeys := 0
 		for _, wi := range activeWorkers {
 			ws := workerStates[wi]
 			n := len(ws.intTable.keys)
+			totalIntKeys += n
 			totalPairs += n
 			if ws.hasNullIntKey {
 				totalPairs++
@@ -2311,10 +2491,25 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 			localMap []int32
 			nullGID  int32
 		}
+		mapBytes := int64(totalIntKeys)*4 + int64(len(activeWorkers))*int64(unsafe.Sizeof(workerGroupMap{}))
+		if mapBytes > 0 && !pairHashChargeMem(&usedMem, &peakMem, maxMem, mapBytes) {
+			return nil, true, ErrMemoryLimitExceeded
+		}
+		mapHeld := mapBytes > 0
+		defer func() {
+			if mapHeld {
+				usedMem.Add(-mapBytes)
+				mapHeld = false
+			}
+		}()
+		allLocalMaps := make([]int32, totalIntKeys)
+		mapCursor := 0
 		wMaps := make([]workerGroupMap, len(activeWorkers))
 		for mi, wi := range activeWorkers {
 			ws := workerStates[wi]
-			lMap := make([]int32, len(ws.intTable.keys))
+			nLocal := len(ws.intTable.keys)
+			lMap := allLocalMaps[mapCursor : mapCursor+nLocal]
+			mapCursor += nLocal
 			for li, k := range ws.intTable.keys {
 				gid, inserted := globalIntTbl.findOrInsert(k)
 				if inserted {
@@ -2391,10 +2586,11 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 		}
 
 		csrBytes := int64(totalGroups+1)*4 + int64(totalPairs)*8
-		if !pairHashChargeMem(&usedMem, &peakMem, maxMem, csrBytes) {
+		writePosBytes := int64(totalGroups) * 4
+		if !pairHashChargeMem(&usedMem, &peakMem, maxMem, csrBytes+writePosBytes) {
 			return nil, true, ErrMemoryLimitExceeded
 		}
-		defer usedMem.Add(-csrBytes)
+		csrBytesHeld = csrBytes
 		contribOffsets = make([]int32, totalGroups+1)
 		for _, wm := range wMaps {
 			for _, gg := range wm.localMap {
@@ -2422,6 +2618,16 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 				writePos[wm.nullGID] = pos + 1
 			}
 		}
+		writePos = nil
+		allLocalMaps = nil
+		wMaps = nil
+		if writePosBytes > 0 {
+			usedMem.Add(-writePosBytes)
+		}
+		if mapHeld {
+			usedMem.Add(-mapBytes)
+			mapHeld = false
+		}
 
 	case len(activeWorkers) == 1:
 		wi := activeWorkers[0]
@@ -2435,7 +2641,7 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 		if !pairHashChargeMem(&usedMem, &peakMem, maxMem, csrBytes) {
 			return nil, true, ErrMemoryLimitExceeded
 		}
-		defer usedMem.Add(-csrBytes)
+		csrBytesHeld = csrBytes
 		contribOffsets = make([]int32, totalGroups+1)
 		contribRefs = make([]uint64, totalGroups)
 		for g := 0; g < totalGroups; g++ {
@@ -2474,12 +2680,26 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 			wi       int
 			localMap []int32
 		}
+		mapBytes := int64(totalPairs)*4 + int64(len(activeWorkers))*int64(unsafe.Sizeof(workerBytesMap{}))
+		if mapBytes > 0 && !pairHashChargeMem(&usedMem, &peakMem, maxMem, mapBytes) {
+			return nil, true, ErrMemoryLimitExceeded
+		}
+		mapHeld := mapBytes > 0
+		defer func() {
+			if mapHeld {
+				usedMem.Add(-mapBytes)
+				mapHeld = false
+			}
+		}()
+		allLocalMaps := make([]int32, totalPairs)
+		mapCursor := 0
 		wMaps := make([]workerBytesMap, len(activeWorkers))
 		for mi, wi := range activeWorkers {
 			ws := workerStates[wi]
 			wt := ws.keys
 			nLocal := len(wt.keyHashes)
-			lMap := make([]int32, nLocal)
+			lMap := allLocalMaps[mapCursor : mapCursor+nLocal]
+			mapCursor += nLocal
 			for li := 0; li < nLocal; li++ {
 				kb, isNull := wt.keyBytes(li)
 				var gid int
@@ -2532,10 +2752,11 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 
 		totalGroups = len(globalBytesTbl.keyHashes)
 		csrBytes := int64(totalGroups+1)*4 + int64(totalPairs)*8
-		if !pairHashChargeMem(&usedMem, &peakMem, maxMem, csrBytes) {
+		writePosBytes := int64(totalGroups) * 4
+		if !pairHashChargeMem(&usedMem, &peakMem, maxMem, csrBytes+writePosBytes) {
 			return nil, true, ErrMemoryLimitExceeded
 		}
-		defer usedMem.Add(-csrBytes)
+		csrBytesHeld = csrBytes
 		contribOffsets = make([]int32, totalGroups+1)
 		for _, wm := range wMaps {
 			for _, gg := range wm.localMap {
@@ -2554,6 +2775,16 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 				contribRefs[pos] = packRef(wm.wi, int32(li))
 				writePos[gg] = pos + 1
 			}
+		}
+		writePos = nil
+		allLocalMaps = nil
+		wMaps = nil
+		if writePosBytes > 0 {
+			usedMem.Add(-writePosBytes)
+		}
+		if mapHeld {
+			usedMem.Add(-mapBytes)
+			mapHeld = false
 		}
 	}
 
@@ -2633,7 +2864,7 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 					for _, ref := range refs {
 						wi, lref := unpackRef(ref)
 						acc := getAccum(wi, lref, di)
-						if acc.set != nil || len(acc.buf) > 0 {
+						if acc.set != nil || acc.mid != nil || len(acc.buf) > 0 {
 							allInline = false
 							break
 						}
@@ -2695,31 +2926,19 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 							acc.releaseAll(&usedMem)
 							continue
 						}
-						nextUnion, oerr := safeOrdinalSetOr(nil, unionSet, srcSet)
+						srcMem := acc.setMem
+						acc.set = nil
+						acc.setMem = 0
 						acc.releaseAll(&usedMem)
+						prevUnion, prevMem := unionSet, unionMem
+						unionSet, unionMem = nil, 0
+						nextUnion, nextMem, oerr := unionSetsChargedTake(prevUnion, prevMem, srcSet, srcMem, &usedMem, &peakMem, maxMem)
 						if oerr != nil {
-							releaseUnion()
-							if errors.Is(oerr, ordinalset.ErrOrdinalSetMemoryLimit) {
-								setMergeErr(ErrMemoryLimitExceeded)
-							} else {
-								setMergeErr(oerr)
-							}
+							setMergeErr(oerr)
 							return
 						}
-						newMem := int64(nextUnion.MemBytes())
-						delta := newMem - unionMem
-						if delta > 0 && !pairHashChargeMem(&usedMem, &peakMem, maxMem, delta) {
-							ordinalset.ReleaseSet(nextUnion)
-							releaseUnion()
-							setMergeErr(ErrMemoryLimitExceeded)
-							return
-						}
-						if delta < 0 {
-							usedMem.Add(delta)
-						}
-						ordinalset.ReleaseSet(unionSet)
 						unionSet = nextUnion
-						unionMem = newMem
+						unionMem = nextMem
 					}
 					if unionSet != nil {
 						distinctCounts[g*numDist+di] = int64(unionSet.Count())
@@ -2748,7 +2967,9 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 		return nil, true, mergeErr
 	}
 
-	// Release Phase-1 worker accumulators now that distinctCounts are materialized.
+	// Release contributor CSR and Phase-1 worker accumulators before result
+	// finalization so only global keys, sibling aggs, and distinctCounts remain live.
+	releaseCSR()
 	for i, ws := range workerStates {
 		releaseWorker(ws)
 		workerStates[i] = nil
@@ -2815,6 +3036,32 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 		}
 	}
 
+	finalizeMaxMem := maxMem
+	if maxMem > 0 {
+		rem := maxMem - usedMem.Load()
+		if rem <= 0 {
+			return nil, true, ErrMemoryLimitExceeded
+		}
+		finalizeMaxMem = rem
+		if !cp.canStreamGroupRows() {
+			outGroups := totalGroups
+			if !cp.plan.Distinct && cp.plan.Limit > 0 {
+				off := max(cp.plan.Offset, 0)
+				if len(cp.orderBy) == 0 && cp.havingExpr == nil && off < totalGroups && cp.plan.Limit < totalGroups-off {
+					outGroups = cp.plan.Limit
+				} else if len(cp.orderBy) > 0 && off < totalGroups/4 && cp.plan.Limit < totalGroups/4-off {
+					outGroups = min(cp.plan.Limit, totalGroups-off)
+				}
+			}
+			minOutBytes := int64(outGroups) * (int64(unsafe.Sizeof([]Value{})) + int64(tupleCols)*int64(unsafe.Sizeof(Value{})))
+			if !pairHashChargeMem(&usedMem, &peakMem, maxMem, minOutBytes) {
+				return nil, true, ErrMemoryLimitExceeded
+			}
+			defer usedMem.Add(-minOutBytes)
+			finalizeMaxMem = max(maxMem-usedMem.Load(), 1)
+		}
+	}
+
 	roaringCountDistinctExecHits.Add(1)
 	stats.RowsExamined = totalScanned
 	stats.PrimaryDocsRead = 0
@@ -2834,8 +3081,11 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 			fillGroup(idx, row, false)
 			return row
 		},
-		maxMem,
+		finalizeMaxMem,
 		stats,
 	)
+	if stats.MemoryBytesUsed < peakMem.Load() {
+		stats.MemoryBytesUsed = peakMem.Load()
+	}
 	return rows, true, ferr
 }

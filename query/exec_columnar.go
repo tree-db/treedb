@@ -2658,11 +2658,28 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	}
 	var roaringScanCount atomic.Int64
 	{
+		var roaringSinkInvoked atomic.Bool
+		roaringCP := cp
+		if cp.opts.GroupRowSink != nil {
+			origSink := cp.opts.GroupRowSink
+			cpCopy := *cp
+			cpCopy.opts.GroupRowSink = func(r Row) error {
+				roaringSinkInvoked.Store(true)
+				return origSink(r)
+			}
+			roaringCP = &cpCopy
+		}
 		var roaringStats ExecutionStats
 		if stats != nil {
 			roaringStats = *stats
 		}
-		if rows, used, err := cp.tryExecColumnarRoaringCountDistinct(ctx, workers, maxMem, maxScan, &roaringScanCount, &roaringStats); err != nil || used {
+		if rows, used, err := roaringCP.tryExecColumnarRoaringCountDistinct(ctx, workers, maxMem, maxScan, &roaringScanCount, &roaringStats); err != nil || used {
+			if err != nil && roaringSinkInvoked.Load() {
+				if stats != nil {
+					*stats = roaringStats
+				}
+				return rows, err
+			}
 			if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 				return cp.execColumnarFallbackWithPriorScan(ctx, stats, roaringScanCount.Load())
 			}

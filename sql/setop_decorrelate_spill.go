@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
+	"strings"
 	"sync/atomic"
 
+	"treedb.dev/collections"
 	"treedb.dev/internal/queryspill"
 	"treedb.dev/query"
 )
@@ -32,18 +35,52 @@ const (
 	cb1b5MaxOuterDomainBytes  = 64 << 10
 	cb1b5MaxSmallScalarAgg    = 64
 	cb1b5MaxDecodeDepth       = 64
+
+	// CB1B-10 budgeted outer-domain ExprInList caps (replaces the fixed 8192 cliff
+	// with memory-budgeted colPredIntIn / colPredDictIn pushdown).
+	cb1b10MaxOuterDomainInValsCap = 1 << 20   // 1,048,576 distinct scalar keys max
+	cb1b10OuterDomainEntryBytes   = int64(128) // conservative AST + colPredIntIn map slot cost
+	cb1b10MaxOuterDomainBudget    = int64(128 << 20)
 )
 
 // Atomic telemetry counters for whitebox verification in tests (zero-alloc).
 var (
-	cb1b5SetOpSpillOps          atomic.Int64
-	cb1b5SetOpSpillBytes        atomic.Int64
-	cb1b5ExistsSpillOps         atomic.Int64
-	cb1b5ExistsSpillBytes       atomic.Int64
-	cb1b5OuterDomainPushdownOps atomic.Int64
-	cb1b5CTEScalarAggDirectOps  atomic.Int64
-	cb1b5SelectDistinctLowerOps atomic.Int64
+	cb1b5SetOpSpillOps               atomic.Int64
+	cb1b5SetOpSpillBytes             atomic.Int64
+	cb1b5ExistsSpillOps              atomic.Int64
+	cb1b5ExistsSpillBytes            atomic.Int64
+	cb1b5OuterDomainPushdownOps      atomic.Int64
+	cb1b5CTEScalarAggDirectOps       atomic.Int64
+	cb1b5SelectDistinctLowerOps      atomic.Int64
+	cb1b10OuterDomainInListOps       atomic.Int64
+	cb1b10OuterDomainInListOver8192  atomic.Int64
+	cb1b10CompositeExistsPrefilters  atomic.Int64
+	cb1b10InnerCorrKeysSpillOps      atomic.Int64
+	cb1b10SelfCTEScalarAggStreamOps  atomic.Int64
 )
+
+// cb1b5OuterDomainInLimits returns the memory-budgeted maximum number of distinct
+// scalar IN-list keys and string payload bytes for outer-driven columnar semi/anti
+// filter pushdown (query/exec_columnar_filter.go colPredIntIn / colPredDictIn).
+func cb1b5OuterDomainInLimits(budget *memBudget) (maxVals int, maxStrBytes int64) {
+	if budget == nil || budget.limit <= 0 {
+		return cb1b10MaxOuterDomainInValsCap, 32 << 20
+	}
+	rem := budget.limit - budget.used
+	if rem <= 0 {
+		return 0, 0
+	}
+	domBudget := rem / 8
+	if domBudget > cb1b10MaxOuterDomainBudget {
+		domBudget = cb1b10MaxOuterDomainBudget
+	}
+	maxVals = int(domBudget / cb1b10OuterDomainEntryBytes)
+	if maxVals > cb1b10MaxOuterDomainInValsCap {
+		maxVals = cb1b10MaxOuterDomainInValsCap
+	}
+	maxStrBytes = domBudget / 2
+	return maxVals, maxStrBytes
+}
 
 func cb1b5SpillParamsForBudget(budgetLimit int64) (numParts, maxOpenWriters, chunkTarget int) {
 	numParts = cb1b5DefaultSpillParts
@@ -951,7 +988,33 @@ type cb1b5OuterDomainConstraint struct {
 }
 
 type cb1b5OuterDomain struct {
-	byCol map[string][]cb1b5OuterDomainConstraint
+	byCol        map[string][]cb1b5OuterDomainConstraint
+	budget       *memBudget
+	chargedBytes int64
+}
+
+func (d *cb1b5OuterDomain) chargeBytes(b *memBudget, delta int64) error {
+	if d == nil || b == nil || b.limit <= 0 || delta <= 0 {
+		return nil
+	}
+	if err := b.addBytes(delta); err != nil {
+		b.releaseBytes(delta)
+		return err
+	}
+	d.budget = b
+	d.chargedBytes += delta
+	return nil
+}
+
+func (d *cb1b5OuterDomain) Release() {
+	if d == nil {
+		return
+	}
+	if d.chargedBytes > 0 && d.budget != nil {
+		d.budget.releaseBytes(d.chargedBytes)
+		d.chargedBytes = 0
+	}
+	d.budget = nil
 }
 
 func cb1b5GetOuterDomain(ctx context.Context) *cb1b5OuterDomain {
@@ -1183,8 +1246,6 @@ func cb1b5SpillExistsSemiJoin(
 	}
 	numParts, maxOpen, chunkTarget := cb1b5SpillParamsForBudget(spillMaxMem)
 
-	outerStore := cb1b5NewTupleSpillWithBudget(numParts, maxOpen, chunkTarget, spillMaxMem, "treedb-cb1b5-exists-o-*")
-	defer outerStore.Close()
 	innerStore := cb1b5NewTupleSpillWithBudget(numParts, maxOpen, chunkTarget, spillMaxMem, "treedb-cb1b5-exists-i-*")
 	defer innerStore.Close()
 
@@ -1217,6 +1278,36 @@ func cb1b5SpillExistsSemiJoin(
 	if err := innerStore.SealForRead(); err != nil {
 		return nil, err
 	}
+	return cb1b5SpillExistsSemiJoinFromStore(ctx, outerTbl, outerCorrCEs, innerStore, k, negated, budget)
+}
+
+// cb1b5SpillExistsSemiJoinFromStore probes outerTbl against an already-sealed
+// hash-partitioned inner key store (partitioned by HashValueTuple(key) % numParts).
+func cb1b5SpillExistsSemiJoinFromStore(
+	ctx context.Context,
+	outerTbl *memTable,
+	outerCorrCEs []*compiledMemExpr,
+	innerStore *cb1b5TupleSpill,
+	k int,
+	negated bool,
+	budget *memBudget,
+) (*memTable, error) {
+	spillTotalMem, err := cb1b5SpillStoreBudget(budget)
+	if err != nil {
+		return nil, err
+	}
+	spillMaxMem := spillTotalMem / 2
+	if spillMaxMem < cb1b5MinSpillChunkBytes {
+		return nil, fmt.Errorf("%w: insufficient remaining budget for exists spill (%d bytes)", query.ErrMemoryLimitExceeded, spillTotalMem)
+	}
+	numParts := innerStore.numParts
+	_, maxOpen, chunkTarget := cb1b5SpillParamsForBudget(spillMaxMem)
+	if maxOpen > numParts {
+		maxOpen = numParts
+	}
+
+	outerStore := cb1b5NewTupleSpillWithBudget(numParts, maxOpen, chunkTarget, spillMaxMem, "treedb-cb1b5-exists-o-*")
+	defer outerStore.Close()
 
 	// Stream outer rows: rows with any NULL correlation key bypass partitioning
 	// directly (they can never match: drop for EXISTS, keep for NOT EXISTS).
@@ -1226,6 +1317,7 @@ func cb1b5SpillExistsSemiJoin(
 		if budget != nil && budget.limit > 0 {
 			rb := estimateRowBytes(row)
 			if err := budget.addBytes(rb); err != nil {
+				budget.releaseBytes(rb)
 				return err
 			}
 			outBytes += rb
@@ -1318,6 +1410,7 @@ func cb1b5SpillExistsSemiJoin(
 			if budget != nil && budget.limit > 0 {
 				delta := cb1b5ExistsEntryBytes + estimateRowBytes(key)
 				if err := budget.addBytes(delta); err != nil {
+					budget.releaseBytes(delta)
 					return err
 				}
 				partBytes += delta
@@ -1948,4 +2041,1165 @@ func cb1b5RewriteSmallScalarAggConjunctToNative(bin *BinaryExpr, agg *resolvedSc
 		cur = &BinaryExpr{Op: query.OpOr, Left: cur, Right: b}
 	}
 	return cur, true
+}
+
+// cb1b5CloneValueOwned returns a detached copy of v whose backing byte slice /
+// compound payloads do not alias reusable executor scratch buffers.
+func cb1b5CloneValueOwned(v query.Value) query.Value {
+	return query.CloneValueOwned(v)
+}
+
+func cb1b5ExtractNativeRow(r query.Row, cs *CompiledSelect, ncols int) []query.Value {
+	row := make([]query.Value, ncols)
+	if cs != nil && len(cs.JoinExtracts) > 0 {
+		for _, je := range cs.JoinExtracts {
+			if je.OutColIdx >= len(row) {
+				continue
+			}
+			var v query.Value
+			if je.SourceColIdx >= 0 && je.SourceColIdx < len(r.Values) {
+				v = r.Values[je.SourceColIdx]
+			}
+			if je.Field != "" {
+				v = lookupObjectPath(v, je.Field)
+			}
+			row[je.OutColIdx] = cb1b5CloneValueOwned(v)
+		}
+		return row
+	}
+	for i := range row {
+		if i < len(r.Values) {
+			row[i] = cb1b5CloneValueOwned(r.Values[i])
+		} else {
+			row[i] = query.NullValue()
+		}
+	}
+	return row
+}
+
+// cb1b5EvalInnerCorrKeysSpillable evaluates the inner correlation key GROUP BY
+// via query.GroupRowSink, spilling directly to a hash-partitioned cb1b5TupleSpill
+// (internal/queryspill.Store) if the distinct key set exceeds the remaining SQL
+// memory trigger. Falls back to cb1b5EvalInnerCorrKeys for non-columnar or
+// non-spill-eligible inputs. Caller must Close() the returned store when non-nil.
+func (ec *extendedExecCtx) cb1b5EvalInnerCorrKeysSpillable(
+	sub *SelectStmt,
+	innerOnly, innerCorrExprs, domainPreds []Expr,
+) (*memTable, *cb1b5TupleSpill, error) {
+	if ec.budget == nil || ec.budget.limit < cb1b5MinSpillBudgetBytes || sub == nil {
+		tbl, err := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
+		return tbl, nil, err
+	}
+	if sub.From.Name == "" || sub.From.Subquery != nil || sub.From.TableFunc != nil ||
+		sub.Join != nil || len(sub.ExtraJoins) > 0 || sub.Unnest != nil || len(sub.With) > 0 {
+		tbl, err := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
+		return tbl, nil, err
+	}
+	if _, isCTE := ec.ctes[sub.From.Name]; isCTE {
+		tbl, err := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
+		return tbl, nil, err
+	}
+
+	k := len(innerCorrExprs)
+	innerProj := make([]SelectItem, k)
+	innerGroupBy := make([]Expr, k)
+	whereConj := make([]Expr, 0, len(innerOnly)+len(domainPreds)+k)
+	whereConj = append(whereConj, innerOnly...)
+	whereConj = append(whereConj, domainPreds...)
+	for i, ie := range innerCorrExprs {
+		innerProj[i] = SelectItem{Expr: ie, Alias: fmt.Sprintf("__corr_%d", i)}
+		innerGroupBy[i] = &LiteralExpr{Val: query.Int64Value(int64(i + 1))}
+		whereConj = append(whereConj, &UnaryExpr{Op: query.OpIsNotNull, Child: ie})
+	}
+	innerCopy := *sub
+	innerCopy.Select = innerProj
+	innerCopy.Where = combineAndConjuncts(whereConj)
+	innerCopy.GroupBy = innerGroupBy
+	innerCopy.Having = nil
+	innerCopy.OrderBy = nil
+
+	selIsPart, pErr := selectInvolvesPartitionedParent(ec.mgr, &innerCopy)
+	if pErr != nil || selIsPart {
+		tbl, err := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
+		return tbl, nil, err
+	}
+	col, err := ec.mgr.OpenCollection(innerCopy.From.Name)
+	if err != nil {
+		tbl, err := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
+		return tbl, nil, err
+	}
+	meta := col.Meta()
+	if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled ||
+		meta.Options.DocumentFormat == collections.DocumentFormatBSON ||
+		selectHasMixedJSONWithLookup(&innerCopy, meta, nil) {
+		tbl, err := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
+		return tbl, nil, err
+	}
+
+	rem := ec.budget.limit - ec.budget.used
+	if rem < cb1b5MinSpillBudgetBytes/2 {
+		tbl, err := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
+		return tbl, nil, err
+	}
+	nativeBudget := rem / 2
+	sinkBudget := rem - nativeBudget
+	spillTrigger := sinkBudget / 3
+	if spillTrigger < 24<<10 {
+		spillTrigger = 24 << 10
+	}
+	if spillTrigger > sinkBudget/2 {
+		spillTrigger = sinkBudget / 2
+	}
+	numParts, maxOpen, chunkTarget := cb1b5SpillParamsForBudget(sinkBudget)
+
+	var (
+		cs         *CompiledSelect
+		sinkCalled bool
+		bufRows    [][]query.Value
+		bufBytes   int64
+		spillStore *cb1b5TupleSpill
+	)
+	releaseBuf := func() {
+		if bufBytes > 0 {
+			ec.budget.releaseBytes(bufBytes)
+			bufBytes = 0
+		}
+		bufRows = nil
+	}
+	cleanupOnErr := func() {
+		releaseBuf()
+		if spillStore != nil {
+			spillStore.Close()
+			spillStore = nil
+		}
+	}
+
+	ingestRow := func(row []query.Value) error {
+		if len(row) < k {
+			return nil
+		}
+		key := row[:k:k]
+		for j := 0; j < k; j++ {
+			if key[j].IsNullOrMissing() {
+				return nil
+			}
+		}
+		if spillStore == nil {
+			rb := estimateRowBytes(key)
+			if bufBytes+rb > spillTrigger {
+				st := cb1b5NewTupleSpillWithBudget(numParts, maxOpen, chunkTarget, sinkBudget, "treedb-cb1b10-inner-keys-*")
+				for _, prev := range bufRows {
+					h := query.HashValueTuple(prev)
+					if err := st.Append(int(h%uint64(numParts)), prev); err != nil {
+						st.Close()
+						return err
+					}
+				}
+				releaseBuf()
+				spillStore = st
+			} else {
+				if err := ec.budget.addBytes(rb); err != nil {
+					ec.budget.releaseBytes(rb)
+					return err
+				}
+				bufBytes += rb
+				bufRows = append(bufRows, key)
+				return nil
+			}
+		}
+		h := query.HashValueTuple(key)
+		return spillStore.Append(int(h%uint64(numParts)), key)
+	}
+
+	origCtx := ec.ctx
+	execCtx := cb1b5ClearOuterDomain(origCtx)
+	opts := ec.opts
+	opts.NullSemantics = query.NullSemanticsSQL
+	opts.MaxMemoryBytes = nativeBudget
+	opts.MaxResultBytes = 0
+	opts.OmitRowID = true
+	opts.SkipOrderByDocIDTieBreak = true
+	opts.GroupRowSink = func(r query.Row) error {
+		sinkCalled = true
+		return ingestRow(cb1b5ExtractNativeRow(r, cs, k))
+	}
+
+	cs, err = compileSelectWithContext(execCtx, col, ec.mgr, &innerCopy, ec.params, opts, DatabaseNameFromContext(execCtx))
+	if err != nil {
+		if errors.Is(err, ErrUnsupportedSQL) || errors.Is(err, query.ErrUnsupportedPlan) {
+			tbl, fbErr := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
+			return tbl, nil, fbErr
+		}
+		return nil, nil, err
+	}
+	if cs.LimitZero {
+		cols := make([]string, k)
+		for i := range cols {
+			cols[i] = fmt.Sprintf("__corr_%d", i)
+		}
+		return newMemTable(cols), nil, nil
+	}
+
+	var nativeReserved int64
+	releaseNative := func() {
+		if nativeReserved > 0 {
+			ec.budget.releaseBytes(nativeReserved)
+			nativeReserved = 0
+		}
+	}
+	if nativeBudget > 0 {
+		if rErr := ec.budget.addBytes(nativeBudget); rErr != nil {
+			ec.budget.releaseBytes(nativeBudget)
+			return nil, nil, rErr
+		}
+		nativeReserved = nativeBudget
+	}
+	defer releaseNative()
+
+	res, err := cs.Plan.Execute(execCtx)
+	if err != nil {
+		cleanupOnErr()
+		return nil, nil, err
+	}
+	if !sinkCalled {
+		for _, r := range res.Rows {
+			if err := ingestRow(cb1b5ExtractNativeRow(r, cs, k)); err != nil {
+				cleanupOnErr()
+				return nil, nil, err
+			}
+		}
+		res.Rows = nil
+	}
+	releaseNative()
+
+	if spillStore != nil {
+		if err := spillStore.SealForRead(); err != nil {
+			spillStore.Close()
+			return nil, nil, err
+		}
+		cb1b10InnerCorrKeysSpillOps.Add(1)
+		return nil, spillStore, nil
+	}
+
+	cols := cs.Columns
+	if len(cols) != k {
+		cols = make([]string, k)
+		for i := range cols {
+			cols[i] = fmt.Sprintf("__corr_%d", i)
+		}
+	}
+	tbl := newMemTable(cols)
+	tbl.rows = bufRows
+	return tbl, nil, nil
+}
+
+// cb1b10TryEvalSelfCTEScalarAgg streams a single self-referenced CTE defined by
+// a columnar GROUP BY through query.GroupRowSink into internal/queryspill.Store
+// partitioned on the correlation key, computes per-partition correlated scalar
+// aggregates (COUNT/SUM/AVG/MIN/MAX) via windowAggAcc, and evaluates the outer
+// WHERE + optional ORDER BY ... LIMIT Top-K with bounded RAM — eliminating eager
+// ec.ctes[name] materialization on queries like ClickBench q076.
+func (ec *extendedExecCtx) cb1b10TryEvalSelfCTEScalarAgg(
+	stmt *SelectStmt,
+	outer *outerScope,
+	zeroRowMode bool,
+	rnHint *rowNumberTopKHint,
+) (*memTable, bool, error) {
+	if outer != nil || zeroRowMode || ec == nil || ec.loadTable != nil || stmt == nil {
+		return nil, false, nil
+	}
+	if ec.budget == nil || ec.budget.limit < cb1b5MinSpillBudgetBytes {
+		return nil, false, nil
+	}
+	if len(stmt.With) != 1 || stmt.With[0] == nil || stmt.With[0].Query == nil {
+		return nil, false, nil
+	}
+	cte := stmt.With[0]
+	if stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.Unnest != nil ||
+		stmt.setOp != nil || stmt.recursive != nil || stmt.Values != nil || stmt.Locking != nil {
+		return nil, false, nil
+	}
+	if stmt.From.Subquery != nil || stmt.From.TableFunc != nil || stmt.From.Lateral ||
+		len(stmt.From.ColumnAliases) > 0 || stmt.From.Name != cte.Name || stmt.Where == nil {
+		return nil, false, nil
+	}
+	// Outer SELECT/GROUP BY/HAVING/ORDER BY must not contain subqueries or
+	// window functions (avoiding window fast paths bypassing cb1b5WithBoundFrom).
+	for _, item := range stmt.Select {
+		if !item.Star && (exprHasSubquery(item.Expr) || exprHasInSubquery(item.Expr) || exprContainsWindow(item.Expr)) {
+			return nil, false, nil
+		}
+	}
+	for _, g := range stmt.GroupBy {
+		if exprHasSubquery(g) || exprHasInSubquery(g) || exprContainsWindow(g) {
+			return nil, false, nil
+		}
+	}
+	if exprHasSubquery(stmt.Having) || exprHasInSubquery(stmt.Having) || exprContainsWindow(stmt.Having) {
+		return nil, false, nil
+	}
+	for _, ob := range stmt.OrderBy {
+		if exprHasSubquery(ob.Expr) || exprHasInSubquery(ob.Expr) || exprContainsWindow(ob.Expr) {
+			return nil, false, nil
+		}
+	}
+
+	// Verify CTE query is an eligible single-table native columnar GROUP BY.
+	cteQ := cte.Query
+	if len(cteQ.With) > 0 || cteQ.Join != nil || len(cteQ.ExtraJoins) > 0 ||
+		cteQ.From.Subquery != nil || cteQ.From.TableFunc != nil || cteQ.From.Lateral ||
+		cteQ.From.Name == "" || len(cteQ.GroupBy) == 0 ||
+		cteQ.setOp != nil || cteQ.recursive != nil || cteQ.Values != nil ||
+		cteQ.Unnest != nil || cteQ.Locking != nil || selectHasVolatileDecorrelate(cteQ) {
+		return nil, false, nil
+	}
+	if _, outerCTE := ec.ctes[cteQ.From.Name]; outerCTE {
+		return nil, false, nil
+	}
+	for _, item := range cteQ.Select {
+		if item.Star || exprHasSubquery(item.Expr) || exprHasInSubquery(item.Expr) || exprContainsWindow(item.Expr) {
+			return nil, false, nil
+		}
+	}
+	if exprHasSubquery(cteQ.Where) || exprHasInSubquery(cteQ.Where) ||
+		exprHasSubquery(cteQ.Having) || exprHasInSubquery(cteQ.Having) {
+		return nil, false, nil
+	}
+	selIsPart, pErr := selectInvolvesPartitionedParent(ec.mgr, cteQ)
+	if pErr != nil || selIsPart {
+		return nil, false, nil
+	}
+	col, err := ec.mgr.OpenCollection(cteQ.From.Name)
+	if err != nil {
+		return nil, false, nil
+	}
+	meta := col.Meta()
+	if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled ||
+		meta.Options.DocumentFormat == collections.DocumentFormatBSON ||
+		selectHasMixedJSONWithLookup(cteQ, meta, nil) {
+		return nil, false, nil
+	}
+
+	// Locate exactly ONE scalar *SubqueryExpr inside stmt.Where (no EXISTS, IN subquery,
+	// windows, or volatile funcs in stmt.Where).
+	var targetSub *SubqueryExpr
+	subCount := 0
+	whereOK := true
+	var walkWhere func(Expr)
+	walkWhere = func(e Expr) {
+		if e == nil || !whereOK {
+			return
+		}
+		switch n := e.(type) {
+		case *SubqueryExpr:
+			subCount++
+			if subCount > 1 || n.Query == nil {
+				whereOK = false
+				return
+			}
+			targetSub = n
+		case *ExistsExpr, *InSubqueryExpr, *WindowExpr:
+			whereOK = false
+		case *BinaryExpr:
+			walkWhere(n.Left)
+			walkWhere(n.Right)
+		case *UnaryExpr:
+			walkWhere(n.Child)
+		case *BetweenExpr:
+			walkWhere(n.Child)
+			walkWhere(n.Low)
+			walkWhere(n.High)
+		case *InExpr:
+			walkWhere(n.Child)
+			for _, it := range n.List {
+				walkWhere(it)
+			}
+		case *LikeExpr:
+			walkWhere(n.Child)
+			walkWhere(n.Pattern)
+		case *CastExpr:
+			walkWhere(n.Expr)
+		case *CaseExpr:
+			walkWhere(n.Operand)
+			walkWhere(n.Else)
+			for _, w := range n.Whens {
+				walkWhere(w.Cond)
+				walkWhere(w.Result)
+			}
+		case *FuncExpr:
+			if isVolatileDecorrelateFuncName(n.Name) || len(n.OrderBy) > 0 || len(n.WithinGroup) > 0 {
+				whereOK = false
+				return
+			}
+			for _, a := range n.Args {
+				walkWhere(a)
+			}
+		case *ArrayExpr:
+			for _, el := range n.Elements {
+				walkWhere(el)
+			}
+		case *SubscriptExpr:
+			walkWhere(n.Target)
+			walkWhere(n.Index)
+		case *JSONPathExpr:
+			walkWhere(n.Target)
+		}
+	}
+	walkWhere(stmt.Where)
+	if !whereOK || subCount != 1 || targetSub == nil || targetSub.Query == nil {
+		return nil, false, nil
+	}
+
+	// Verify targetSub.Query is a simple correlated scalar aggregate over the SAME CTE.
+	sub := targetSub.Query
+	if sub.From.Name != cte.Name || sub.From.Subquery != nil || sub.From.TableFunc != nil ||
+		sub.From.Lateral || len(sub.From.ColumnAliases) > 0 ||
+		sub.Join != nil || len(sub.ExtraJoins) > 0 || sub.Unnest != nil ||
+		len(sub.With) > 0 || len(sub.GroupBy) > 0 || sub.Having != nil ||
+		sub.Limit != nil || sub.Offset != nil || sub.setOp != nil || sub.recursive != nil ||
+		sub.Values != nil || sub.Where == nil || len(sub.Select) != 1 || sub.Select[0].Star ||
+		selectHasVolatileDecorrelate(sub) {
+		return nil, false, nil
+	}
+	aggFn, emptyVal, okAgg := classifyDecorrelatableScalarAgg(sub.Select[0].Expr)
+	if !okAgg || aggFn == nil || aggFn.Distinct {
+		return nil, false, nil
+	}
+	switch aggFn.Name {
+	case "COUNT", "SUM", "AVG", "MIN", "MAX":
+	default:
+		return nil, false, nil
+	}
+	if !aggFn.Star && len(aggFn.Args) != 1 {
+		return nil, false, nil
+	}
+
+	// Compile cteQ early (without executing) to inspect its exact output schema
+	// and validate correlation expressions before running any scan.
+	rem := ec.budget.limit - ec.budget.used
+	if rem < cb1b5MinSpillBudgetBytes/2 {
+		return nil, false, nil
+	}
+	nativeBudget := rem / 2
+	sinkBudget := rem - nativeBudget
+	numParts, maxOpen, chunkTarget := cb1b5SpillParamsForBudget(sinkBudget)
+
+	var (
+		cs         *CompiledSelect
+		sinkCalled bool
+		spillStore *cb1b5TupleSpill
+		outerCEs   []*compiledMemExpr
+		ncols      int
+	)
+	opts := ec.opts
+	opts.NullSemantics = query.NullSemanticsSQL
+	opts.MaxMemoryBytes = nativeBudget
+	opts.MaxResultBytes = 0
+	if !selectStmtReferencesIDOrDoc(cteQ) {
+		opts.OmitRowID = true
+		opts.SkipOrderByDocIDTieBreak = true
+	}
+
+	// Set GroupRowSink before compileSelectWithContext so the planner enables
+	// streaming sink mode; the closure uses spillStore/outerCEs initialized below
+	// right before cs.Plan.Execute runs.
+	var keyBuf []query.Value
+	ingestCTERow := func(row []query.Value) error {
+		hasNull := false
+		for i, ce := range outerCEs {
+			v, cErr := ce.eval(row)
+			if cErr != nil {
+				return cErr
+			}
+			if v.IsNullOrMissing() {
+				hasNull = true
+				break
+			}
+			keyBuf[i] = v
+		}
+		partIdx := 0
+		if !hasNull {
+			partIdx = int(query.HashValueTuple(keyBuf) % uint64(numParts))
+		}
+		return spillStore.Append(partIdx, row)
+	}
+	opts.GroupRowSink = func(r query.Row) error {
+		sinkCalled = true
+		return ingestCTERow(cb1b5ExtractNativeRow(r, cs, ncols))
+	}
+
+	cs, err = compileSelectWithContext(ec.ctx, col, ec.mgr, cteQ, ec.params, opts, DatabaseNameFromContext(ec.ctx))
+	if err != nil {
+		if errors.Is(err, ErrUnsupportedSQL) || errors.Is(err, query.ErrUnsupportedPlan) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if cs.LimitZero {
+		return nil, false, nil
+	}
+
+	// Build exact CTE schema matching evalSelectWithModeHint.
+	cteSchema := newMemTable(cs.Columns)
+	cteSchema.asPGArrayCols = cs.AsPGArrayCols
+	cteSchema.asJSONBCols = cs.AsJSONBCols
+	cteSchema.decodedJSONCols = cs.DecodedJSONCols
+	if len(cs.DocBackedCols) > 0 {
+		cteSchema.docBackedCols = cs.DocBackedCols
+	} else {
+		cteSchema.markNativeProjectionDocBackedCols(cteQ)
+	}
+	cteSchema.markNativeProjectionScalarTypes(cteQ, meta.Options.RowSchema)
+	if len(cte.Columns) > 0 {
+		if len(cte.Columns) != len(cteSchema.columns) {
+			return nil, false, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(cteSchema.columns))
+		}
+		renamed := newMemTable(cte.Columns)
+		renamed.inheritColumnMetadata(cteSchema)
+		cteSchema = renamed
+	} else {
+		cteSchema = normalizeDerivedMemTable(cteSchema, cteQ)
+	}
+	ncols = len(cteSchema.columns)
+	if ncols == 0 {
+		return nil, false, nil
+	}
+
+	outerAlias := stmt.From.Alias
+	if outerAlias == "" {
+		outerAlias = cte.Name
+	}
+	innerAlias := sub.From.Alias
+	if innerAlias == "" {
+		innerAlias = cte.Name
+	}
+	outerSchema := cteSchema.cloneWithAlias(outerAlias, cte.Name)
+	outerSchema.databaseName = DatabaseNameFromContext(ec.ctx)
+	outerSchema.catalogCtx = ec.ctx
+	outerSchema.sessionLookup = SessionParamLookupFromContext(ec.ctx)
+	innerSchema := cteSchema.cloneWithAlias(innerAlias, cte.Name)
+	innerSchema.databaseName = DatabaseNameFromContext(ec.ctx)
+	innerSchema.catalogCtx = ec.ctx
+	innerSchema.sessionLookup = SessionParamLookupFromContext(ec.ctx)
+
+	if !aggFn.Star && (aggFn.Name == "MIN" || aggFn.Name == "MAX") && exprHasMixedJSON(aggFn.Args[0], innerSchema.isDecodedJSONIdent) {
+		return nil, false, nil
+	}
+	isUUIDAgg := false
+	if (aggFn.Name == "MIN" || aggFn.Name == "MAX") && len(aggFn.Args) == 1 {
+		if id, ok := aggFn.Args[0].(*IdentExpr); ok {
+			if slot, _, found := innerSchema.resolveIdent(id); found && slot < len(innerSchema.scalarTypes) && isUUIDDeclaredType(innerSchema.scalarTypes[slot]) {
+				isUUIDAgg = true
+			}
+		}
+	}
+
+	// Build outer & inner scopes and extract pure-equality correlation conjuncts.
+	outerSc := &outerScope{
+		aliases: make(map[string]bool, 4),
+		columns: make(map[string]bool, len(cteSchema.columns)),
+	}
+	registerScopeSourceAlias(outerSc.aliases, cte.Name, outerAlias)
+	for _, cn := range cteSchema.columns {
+		outerSc.columns[cn] = true
+	}
+	innerAliases := make(map[string]bool, 4)
+	registerScopeSourceAlias(innerAliases, cte.Name, innerAlias)
+	innerCols := make(map[string]bool, len(cteSchema.columns))
+	for _, cn := range cteSchema.columns {
+		innerCols[cn] = true
+	}
+	scopeCTEs := map[string]*memTable{cte.Name: cteSchema}
+
+	var innerOnly, innerCorrExprs, outerCorrExprs []Expr
+	for _, conj := range splitAndConjuncts(sub.Where) {
+		if !exprRefsOuter(conj, outerSc, innerAliases, innerCols, ec.mgr, scopeCTEs) {
+			if exprIsVolatileForDecorrelate(conj) || exprHasSubquery(conj) || exprHasInSubquery(conj) {
+				return nil, false, nil
+			}
+			innerOnly = append(innerOnly, conj)
+			continue
+		}
+		bin, isBin := conj.(*BinaryExpr)
+		if !isBin || bin.Op != query.OpEq {
+			return nil, false, nil
+		}
+		lOuter := exprRefsOuter(bin.Left, outerSc, innerAliases, innerCols, ec.mgr, scopeCTEs)
+		rOuter := exprRefsOuter(bin.Right, outerSc, innerAliases, innerCols, ec.mgr, scopeCTEs)
+		lInner := exprRefsInner(bin.Left, innerAliases, innerCols, outerSc)
+		rInner := exprRefsInner(bin.Right, innerAliases, innerCols, outerSc)
+		var ie, oe Expr
+		if lOuter && !lInner && !rOuter {
+			oe, ie = bin.Left, bin.Right
+		} else if rOuter && !rInner && !lOuter {
+			oe, ie = bin.Right, bin.Left
+		} else {
+			return nil, false, nil
+		}
+		if isFixedCharCastExpr(ie) || isFixedCharCastExpr(oe) || exprIsVolatileForDecorrelate(ie) || exprIsVolatileForDecorrelate(oe) {
+			return nil, false, nil
+		}
+		innerCorrExprs = append(innerCorrExprs, ie)
+		outerCorrExprs = append(outerCorrExprs, oe)
+	}
+	k := len(innerCorrExprs)
+	if k == 0 {
+		return nil, false, nil
+	}
+
+	// Compile inner and outer correlation expressions and require symmetric
+	// single-slot correlation (e.g. u2.RegionID = u1.RegionID) so every row of
+	// the CTE hashes into the exact same partition for both Pass 2a and Pass 2b.
+	innerCEs := make([]*compiledMemExpr, k)
+	outerCEs = make([]*compiledMemExpr, k)
+	for i := 0; i < k; i++ {
+		ice, cErr := compileMemExpr(innerCorrExprs[i], innerSchema, ec.params)
+		if cErr != nil || !ice.slotOnly {
+			return nil, false, nil
+		}
+		oce, cErr := compileMemExpr(outerCorrExprs[i], outerSchema, ec.params)
+		if cErr != nil || !oce.slotOnly || oce.slotIdx != ice.slotIdx {
+			return nil, false, nil
+		}
+		innerCEs[i] = ice
+		outerCEs[i] = oce
+	}
+	var innerOnlyCE *compiledMemExpr
+	if len(innerOnly) > 0 {
+		var cErr error
+		innerOnlyCE, cErr = compileMemExpr(combineAndConjuncts(innerOnly), innerSchema, ec.params)
+		if cErr != nil {
+			return nil, false, nil
+		}
+	}
+	var aggArgCE *compiledMemExpr
+	if !aggFn.Star {
+		var cErr error
+		aggArgCE, cErr = compileMemExpr(aggFn.Args[0], innerSchema, ec.params)
+		if cErr != nil {
+			return nil, false, nil
+		}
+	}
+
+	// Substitute targetSub in stmt.Where with a reusable placeholder node whose
+	// Int64Map/ValMap is swapped per partition during Pass 2b.
+	aggNode := &resolvedScalarAggSubqueryExpr{
+		OuterExprs: outerCorrExprs,
+		EmptyVal:   emptyVal,
+	}
+	var aggReplacement Expr = aggNode
+	if isUUIDAgg {
+		aggReplacement = &CastExpr{Expr: aggNode, TargetType: "UUID"}
+	}
+	var replaceSub func(Expr) Expr
+	replaceSub = func(e Expr) Expr {
+		if e == nil {
+			return nil
+		}
+		if e == targetSub {
+			return aggReplacement
+		}
+		switch n := e.(type) {
+		case *BinaryExpr:
+			return &BinaryExpr{Op: n.Op, Left: replaceSub(n.Left), Right: replaceSub(n.Right)}
+		case *UnaryExpr:
+			return &UnaryExpr{Op: n.Op, Child: replaceSub(n.Child)}
+		case *BetweenExpr:
+			return &BetweenExpr{Child: replaceSub(n.Child), Low: replaceSub(n.Low), High: replaceSub(n.High), Negated: n.Negated}
+		case *InExpr:
+			list := make([]Expr, len(n.List))
+			for i, it := range n.List {
+				list[i] = replaceSub(it)
+			}
+			return &InExpr{Child: replaceSub(n.Child), List: list, Negated: n.Negated}
+		case *LikeExpr:
+			return &LikeExpr{Child: replaceSub(n.Child), Pattern: replaceSub(n.Pattern), CaseInsensitive: n.CaseInsensitive, Negated: n.Negated}
+		case *CastExpr:
+			return &CastExpr{Expr: replaceSub(n.Expr), TargetType: n.TargetType}
+		case *CaseExpr:
+			whens := make([]CaseWhen, len(n.Whens))
+			for i, w := range n.Whens {
+				whens[i] = CaseWhen{Cond: replaceSub(w.Cond), Result: replaceSub(w.Result)}
+			}
+			return &CaseExpr{Operand: replaceSub(n.Operand), Whens: whens, Else: replaceSub(n.Else)}
+		case *FuncExpr:
+			cp := *n
+			cp.Args = make([]Expr, len(n.Args))
+			for i, a := range n.Args {
+				cp.Args[i] = replaceSub(a)
+			}
+			return &cp
+		case *ArrayExpr:
+			elems := make([]Expr, len(n.Elements))
+			for i, el := range n.Elements {
+				elems[i] = replaceSub(el)
+			}
+			return &ArrayExpr{Elements: elems}
+		case *SubscriptExpr:
+			return &SubscriptExpr{Target: replaceSub(n.Target), Index: replaceSub(n.Index)}
+		case *JSONPathExpr:
+			return &JSONPathExpr{Target: replaceSub(n.Target), Path: n.Path, AsText: n.AsText}
+		default:
+			return e
+		}
+	}
+	rewrittenWhere := replaceSub(stmt.Where)
+	if _, cErr := compileMemExpr(rewrittenWhere, outerSchema, ec.params); cErr != nil {
+		return nil, false, nil
+	}
+
+	// Optional bounded Top-K max-heap when outer query is simple ORDER BY ... LIMIT
+	// without GROUP BY/HAVING/DISTINCT/windows (e.g. q076 LIMIT 30).
+	useTopK := false
+	topKCap := 0
+	var topKOrdCEs []*compiledMemExpr
+	if len(stmt.GroupBy) == 0 && stmt.Having == nil && !stmt.Distinct && len(stmt.OrderBy) > 0 && stmt.Limit != nil {
+		hasWinOrAgg := false
+		for _, item := range stmt.Select {
+			if !item.Star && (containsAggregate(item.Expr) || exprContainsWindow(item.Expr)) {
+				hasWinOrAgg = true
+				break
+			}
+		}
+		for _, ob := range stmt.OrderBy {
+			if containsAggregate(ob.Expr) || exprContainsWindow(ob.Expr) {
+				hasWinOrAgg = true
+				break
+			}
+		}
+		if !hasWinOrAgg {
+			limVal, lErr := evalStaticParamExpr(stmt.Limit, ec.params)
+			var offVal query.Value
+			var oErr error
+			if stmt.Offset != nil {
+				offVal, oErr = evalStaticParamExpr(stmt.Offset, ec.params)
+			}
+			limInt, limOK := int64(0), false
+			if lErr == nil && limVal.Kind == query.KindInt64 && limVal.I64 >= 0 {
+				limInt, limOK = limVal.I64, true
+			}
+			offInt, offOK := int64(0), stmt.Offset == nil
+			if stmt.Offset != nil && oErr == nil && offVal.Kind == query.KindInt64 && offVal.I64 >= 0 {
+				offInt, offOK = offVal.I64, true
+			}
+			if limOK && offOK && limInt > 0 && limInt <= 65536 && offInt <= 65536 && limInt+offInt <= 65536 {
+				totalK := int(limInt + offInt)
+				if totalK > 0 && totalK <= 65536 {
+					// Compile ORDER BY expressions against outerSchema (skipping if any
+					// ORDER BY is volatile or references a SELECT alias not in outerSchema).
+					ordCEs := make([]*compiledMemExpr, len(stmt.OrderBy))
+					allOrdOK := true
+					for oi, ob := range stmt.OrderBy {
+						if exprIsVolatileForDecorrelate(ob.Expr) {
+							allOrdOK = false
+							break
+						}
+						if lit, isLit := ob.Expr.(*LiteralExpr); isLit && lit.Val.Kind == query.KindInt64 {
+							allOrdOK = false
+							break
+						}
+						if id, isID := ob.Expr.(*IdentExpr); isID && len(id.Parts) == 1 {
+							// If a SELECT alias shadows a column with a different expression, decline Top-K shortcut.
+							for _, si := range stmt.Select {
+								if !si.Star && strings.EqualFold(si.Alias, id.Parts[0]) {
+									allOrdOK = false
+									break
+								}
+							}
+							if !allOrdOK {
+								break
+							}
+						}
+						oce, oErr := compileMemExpr(ob.Expr, outerSchema, ec.params)
+						if oErr != nil {
+							allOrdOK = false
+							break
+						}
+						ordCEs[oi] = oce
+					}
+					if allOrdOK {
+						useTopK = true
+						topKCap = totalK
+						topKOrdCEs = ordCEs
+					}
+				}
+			}
+		}
+	}
+
+	// Pass 1: Stream cteQ via GroupRowSink into hash-partitioned cb1b5TupleSpill.
+	spillStore = cb1b5NewTupleSpillWithBudget(numParts, maxOpen, chunkTarget, sinkBudget, "treedb-cb1b10-selfcte-*")
+	defer spillStore.Close()
+	keyBuf = make([]query.Value, k)
+
+	var nativeReserved int64
+	releaseNative := func() {
+		if nativeReserved > 0 {
+			ec.budget.releaseBytes(nativeReserved)
+			nativeReserved = 0
+		}
+	}
+	if nativeBudget > 0 {
+		if rErr := ec.budget.addBytes(nativeBudget); rErr != nil {
+			ec.budget.releaseBytes(nativeBudget)
+			return nil, true, rErr
+		}
+		nativeReserved = nativeBudget
+	}
+	defer releaseNative()
+
+	res, err := cs.Plan.Execute(ec.ctx)
+	if err != nil {
+		return nil, true, err
+	}
+	if !sinkCalled {
+		for _, r := range res.Rows {
+			if err := ingestCTERow(cb1b5ExtractNativeRow(r, cs, ncols)); err != nil {
+				return nil, true, err
+			}
+		}
+		res.Rows = nil
+	}
+	releaseNative()
+	if err := spillStore.SealForRead(); err != nil {
+		return nil, true, err
+	}
+
+	// Pass 2: For each partition p, compute per-key scalar aggregates (Pass 2a),
+	// then evaluate outer WHERE and retain surviving rows (Pass 2b).
+	type topKEntry struct {
+		ordKeys []query.Value
+		row     []query.Value
+		seq     int64
+	}
+	cmpTopK := func(a, b topKEntry) int {
+		for oi, ob := range stmt.OrderBy {
+			av, bv := a.ordKeys[oi], b.ordKeys[oi]
+			aNull, bNull := av.IsNullOrMissing(), bv.IsNullOrMissing()
+			if aNull || bNull {
+				if aNull && bNull {
+					continue
+				}
+				nullsFirst := !ob.NullsLast
+				if !ob.HasNullsOrder {
+					nullsFirst = ob.Desc
+				}
+				if aNull {
+					if nullsFirst {
+						return -1
+					}
+					return 1
+				}
+				if nullsFirst {
+					return 1
+				}
+				return -1
+			}
+			c, ok := query.CompareValues(av, bv, query.NullSemanticsSQL)
+			if !ok || c == 0 {
+				continue
+			}
+			if ob.Desc {
+				c = -c
+			}
+			return c
+		}
+		if a.seq < b.seq {
+			return -1
+		}
+		if a.seq > b.seq {
+			return 1
+		}
+		return 0
+	}
+
+	var (
+		topKHeap     []topKEntry
+		topKSeq      int64
+		outRows      [][]query.Value
+		retainedMem  int64
+		readScratch  []byte
+	)
+	releaseRetained := func() {
+		if retainedMem > 0 {
+			ec.budget.releaseBytes(retainedMem)
+			retainedMem = 0
+		}
+	}
+
+	for p := 0; p < numParts; p++ {
+		if err := ec.ctx.Err(); err != nil {
+			releaseRetained()
+			return nil, true, err
+		}
+		if spillStore.PartitionRecCount(p) == 0 {
+			spillStore.ReleasePartition(p)
+			continue
+		}
+
+		// Pass 2a: Build partition-local per-key windowAggAcc map.
+		var partAccBytes int64
+		releasePartAcc := func() {
+			if partAccBytes > 0 {
+				ec.budget.releaseBytes(partAccBytes)
+				partAccBytes = 0
+			}
+		}
+		intAccs := make(map[int64]*windowAggAcc)
+		valAccs := make(map[uint64][]struct {
+			key []query.Value
+			acc *windowAggAcc
+		})
+		useIntMap := k == 1
+		innerKeyBuf := make([]query.Value, k)
+		if err := spillStore.ForEachTuple(ec.ctx, p, &readScratch, func(row []query.Value) error {
+			if innerOnlyCE != nil {
+				okI, iErr := innerOnlyCE.evalBool(row)
+				if iErr != nil {
+					return iErr
+				}
+				if !okI {
+					return nil
+				}
+			}
+			for j, ce := range innerCEs {
+				kv, kErr := ce.eval(row)
+				if kErr != nil {
+					return kErr
+				}
+				if kv.IsNullOrMissing() {
+					return nil
+				}
+				innerKeyBuf[j] = kv
+			}
+			var av query.Value
+			if !aggFn.Star {
+				var aErr error
+				av, aErr = aggArgCE.eval(row)
+				if aErr != nil {
+					return aErr
+				}
+			}
+			if useIntMap && innerKeyBuf[0].Kind != query.KindInt64 {
+				// Promote existing int64 entries into valAccs on mixed types.
+				for ik, iacc := range intAccs {
+					kv := []query.Value{query.Int64Value(ik)}
+					h := query.HashValueTuple(kv)
+					valAccs[h] = append(valAccs[h], struct {
+						key []query.Value
+						acc *windowAggAcc
+					}{key: kv, acc: iacc})
+				}
+				clear(intAccs)
+				useIntMap = false
+			}
+			if useIntMap {
+				ik := innerKeyBuf[0].I64
+				acc, exists := intAccs[ik]
+				if !exists {
+					delta := int64(120)
+					if err := ec.budget.addBytes(delta); err != nil {
+						ec.budget.releaseBytes(delta)
+						return err
+					}
+					partAccBytes += delta
+					acc = &windowAggAcc{op: aggFn.Name, star: aggFn.Star}
+					intAccs[ik] = acc
+				}
+				acc.add(av)
+				return nil
+			}
+			h := query.HashValueTuple(innerKeyBuf)
+			var acc *windowAggAcc
+			for idx := range valAccs[h] {
+				if valueTuplesEqual(valAccs[h][idx].key, innerKeyBuf) {
+					acc = valAccs[h][idx].acc
+					break
+				}
+			}
+			if acc == nil {
+				keyCopy := make([]query.Value, k)
+				for j := range keyCopy {
+					keyCopy[j] = cb1b5CloneValueOwned(innerKeyBuf[j])
+				}
+				delta := estimateRowBytes(keyCopy) + 128
+				if err := ec.budget.addBytes(delta); err != nil {
+					ec.budget.releaseBytes(delta)
+					return err
+				}
+				partAccBytes += delta
+				acc = &windowAggAcc{op: aggFn.Name, star: aggFn.Star}
+				valAccs[h] = append(valAccs[h], struct {
+					key []query.Value
+					acc *windowAggAcc
+				}{key: keyCopy, acc: acc})
+			}
+			acc.add(av)
+			return nil
+		}); err != nil {
+			releasePartAcc()
+			releaseRetained()
+			spillStore.ReleasePartition(p)
+			return nil, true, err
+		}
+
+		if useIntMap {
+			intMap := make(map[int64]query.Value, len(intAccs))
+			for ik, acc := range intAccs {
+				intMap[ik] = acc.result()
+			}
+			aggNode.Int64Map = intMap
+			aggNode.ValMap = nil
+		} else {
+			valMap := make(map[uint64][]scalarAggEntry, len(valAccs))
+			for h, bucket := range valAccs {
+				ents := make([]scalarAggEntry, len(bucket))
+				for bi, b := range bucket {
+					ents[bi] = scalarAggEntry{key: b.key, val: b.acc.result()}
+				}
+				valMap[h] = ents
+			}
+			aggNode.Int64Map = nil
+			aggNode.ValMap = valMap
+		}
+
+		// Pass 2b: Recompile outer WHERE against this partition's populated
+		// aggNode maps (compileMemExpr captures Int64Map/ValMap by value), then
+		// stream partition rows and retain winners.
+		partWhereCE, wErr := compileMemExpr(rewrittenWhere, outerSchema, ec.params)
+		if wErr != nil {
+			aggNode.Int64Map = nil
+			aggNode.ValMap = nil
+			releasePartAcc()
+			releaseRetained()
+			spillStore.ReleasePartition(p)
+			return nil, true, wErr
+		}
+		if err := spillStore.ForEachTuple(ec.ctx, p, &readScratch, func(row []query.Value) error {
+			okW, wErr := partWhereCE.evalBool(row)
+			if wErr != nil {
+				return wErr
+			}
+			if !okW {
+				return nil
+			}
+			if useTopK {
+				okeys := make([]query.Value, len(topKOrdCEs))
+				for oi, oce := range topKOrdCEs {
+					v, oErr := oce.eval(row)
+					if oErr != nil {
+						return oErr
+					}
+					okeys[oi] = cb1b5CloneValueOwned(v)
+				}
+				topKSeq++
+				rowCopy := make([]query.Value, len(row))
+				for ci, v := range row {
+					rowCopy[ci] = cb1b5CloneValueOwned(v)
+				}
+				ent := topKEntry{ordKeys: okeys, row: rowCopy, seq: topKSeq}
+				if len(topKHeap) < topKCap {
+					delta := estimateRowBytes(ent.row) + estimateRowBytes(ent.ordKeys) + 48
+					if err := ec.budget.addBytes(delta); err != nil {
+						ec.budget.releaseBytes(delta)
+						return err
+					}
+					retainedMem += delta
+					topKHeap = append(topKHeap, ent)
+					idx := len(topKHeap) - 1
+					for idx > 0 {
+						parent := (idx - 1) >> 1
+						if cmpTopK(topKHeap[idx], topKHeap[parent]) <= 0 {
+							break
+						}
+						topKHeap[idx], topKHeap[parent] = topKHeap[parent], topKHeap[idx]
+						idx = parent
+					}
+				} else if cmpTopK(ent, topKHeap[0]) < 0 {
+					oldBytes := estimateRowBytes(topKHeap[0].row) + estimateRowBytes(topKHeap[0].ordKeys)
+					newBytes := estimateRowBytes(ent.row) + estimateRowBytes(ent.ordKeys)
+					if delta := newBytes - oldBytes; delta > 0 {
+						if err := ec.budget.addBytes(delta); err != nil {
+							ec.budget.releaseBytes(delta)
+							return err
+						}
+						retainedMem += delta
+					} else if delta < 0 {
+						ec.budget.releaseBytes(-delta)
+						retainedMem += delta
+					}
+					topKHeap[0] = ent
+					idx := 0
+					n := len(topKHeap)
+					for {
+						left := (idx << 1) + 1
+						if left >= n {
+							break
+						}
+						largest := left
+						if right := left + 1; right < n && cmpTopK(topKHeap[right], topKHeap[left]) > 0 {
+							largest = right
+						}
+						if cmpTopK(topKHeap[largest], topKHeap[idx]) <= 0 {
+							break
+						}
+						topKHeap[idx], topKHeap[largest] = topKHeap[largest], topKHeap[idx]
+						idx = largest
+					}
+				}
+				return nil
+			}
+			rowCopy := make([]query.Value, len(row))
+			for ci, v := range row {
+				rowCopy[ci] = cb1b5CloneValueOwned(v)
+			}
+			delta := estimateRowBytes(rowCopy)
+			if err := ec.budget.addBytes(delta); err != nil {
+				ec.budget.releaseBytes(delta)
+				return err
+			}
+			retainedMem += delta
+			outRows = append(outRows, rowCopy)
+			return nil
+		}); err != nil {
+			aggNode.Int64Map = nil
+			aggNode.ValMap = nil
+			releasePartAcc()
+			releaseRetained()
+			spillStore.ReleasePartition(p)
+			return nil, true, err
+		}
+		aggNode.Int64Map = nil
+		aggNode.ValMap = nil
+		releasePartAcc()
+		spillStore.ReleasePartition(p)
+	}
+
+	if useTopK {
+		slices.SortFunc(topKHeap, cmpTopK)
+		outRows = make([][]query.Value, len(topKHeap))
+		for i, ent := range topKHeap {
+			outRows[i] = ent.row
+		}
+		topKHeap = nil
+	}
+
+	filtered := newMemTable(cteSchema.columns)
+	filtered.inheritColumnMetadata(cteSchema)
+	filtered.rows = outRows
+
+	stmtCopy := *stmt
+	stmtCopy.With = nil
+	stmtCopy.Where = nil
+	stmtCopy.HasExtended = true
+	restoreFrom := ec.cb1b5WithBoundFrom(&stmtCopy, filtered, cte.Name)
+	defer restoreFrom()
+	finalRes, err := ec.evalSelect(&stmtCopy, nil)
+	releaseRetained()
+	if err != nil {
+		return nil, true, err
+	}
+	cb1b10SelfCTEScalarAggStreamOps.Add(1)
+	cb1b5CTEScalarAggDirectOps.Add(1)
+	return finalRes, true, nil
 }

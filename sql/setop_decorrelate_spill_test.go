@@ -101,8 +101,8 @@ func cb1b5AssertNoLeakedSpillDirs(t *testing.T) {
 		t.Fatalf("ReadDir(temp): %v", err)
 	}
 	for _, ent := range entries {
-		if strings.HasPrefix(ent.Name(), "treedb-cb1b5-") {
-			t.Fatalf("leaked CB1B-5 spill temp dir: %s", filepath.Join(os.TempDir(), ent.Name()))
+		if strings.HasPrefix(ent.Name(), "treedb-cb1b5-") || strings.HasPrefix(ent.Name(), "treedb-cb1b10-") {
+			t.Fatalf("leaked CB1B-5/CB1B-10 spill temp dir: %s", filepath.Join(os.TempDir(), ent.Name()))
 		}
 	}
 }
@@ -616,7 +616,6 @@ func TestValuesSetOp_QuerySpillExceptAndUnion_Q022(t *testing.T) {
 
 	cb1b5AssertNoLeakedSpillDirs(t)
 }
-
 func TestDecorrelate_OuterFilterPushdown_RegionAgg_AndQuerySpillSemiJoin_Q027_Q031_Q076_Q092(t *testing.T) {
 	db, mgr, cleanup := cb1b5OpenTestDB(t, WithAllowCopyFromFile(true))
 	defer cleanup()
@@ -1165,6 +1164,291 @@ func TestDecorrelate_OuterFilterPushdown_RegionAgg_AndQuerySpillSemiJoin_Q027_Q0
 			  AND EXISTS (SELECT 1 FROM cb1b5_in_b b WHERE b.k = c.id)`)
 		if len(got) != 0 {
 			t.Fatalf("expected 0 rows for disjoint dual EXISTS on CTE, got %v", got)
+		}
+	})
+
+	cb1b5AssertNoLeakedSpillDirs(t)
+}
+
+func TestCB1B10_BudgetedOuterInList_SelfCTEScalarAgg_AndScalarSubqueryPreFold(t *testing.T) {
+	db, mgr, cleanup := cb1b5OpenTestDB(t)
+	defer cleanup()
+
+	if _, err := db.Exec(`CREATE TABLE cb1b10_hits (
+		id BIGINT,
+		userid BIGINT,
+		regionid BIGINT,
+		eventdate BIGINT,
+		advengineid BIGINT,
+		isnotbounce BIGINT,
+		resolutionwidth BIGINT,
+		searchphrase TEXT
+	) ENGINE = column`); err != nil {
+		t.Fatalf("CREATE TABLE cb1b10_hits: %v", err)
+	}
+
+	// Build > 8,192 distinct outer candidate UserIDs (9,000) to verify the
+	// budgeted ExprInList path beats the old 8,192 [MIN, MAX] cliff, plus
+	// composite (userid, eventdate) matches (q092), self-CTE AVG spikes (q076),
+	// and scalar subquery GROUP BY / ORDER BY shapes (q054, q084).
+	ndjsonPath := filepath.Join(t.TempDir(), "cb1b10_hits.ndjson")
+	var sb strings.Builder
+	id := 1
+	// 9,000 distinct advengineid=1 rows (userid=1..9000, regionid=1..90, eventdate=20130701..20130703)
+	for u := 1; u <= 9000; u++ {
+		reg := (u % 90) + 1
+		evd := 20130701 + (u % 3)
+		rw := 1000 + (u%5)*200
+		fmt.Fprintf(&sb, "{\"id\":%d,\"userid\":%d,\"regionid\":%d,\"eventdate\":%d,\"advengineid\":1,\"isnotbounce\":0,\"resolutionwidth\":%d,\"searchphrase\":\"p_%d\"}\n",
+			id, u, reg, evd, rw, u%200)
+		id++
+	}
+	// Matching organic rows (advengineid=0, isnotbounce=1) for a sparse subset
+	// of users (userid = 100, 500, 8500) on matching eventdate, plus non-matching
+	// eventdate for userid=200 (tests composite (userid, eventdate) exactness!).
+	for _, u := range []int{100, 500, 8500} {
+		reg := (u % 90) + 1
+		evd := 20130701 + (u % 3)
+		fmt.Fprintf(&sb, "{\"id\":%d,\"userid\":%d,\"regionid\":%d,\"eventdate\":%d,\"advengineid\":0,\"isnotbounce\":1,\"resolutionwidth\":1600,\"searchphrase\":\"org_%d\"}\n",
+			id, u, reg, evd, u)
+		id++
+	}
+	// userid=200 has advengineid=0 & isnotbounce=1 on DIFFERENT eventdate -> must NOT match q092!
+	fmt.Fprintf(&sb, "{\"id\":%d,\"userid\":200,\"regionid\":%d,\"eventdate\":20130799,\"advengineid\":0,\"isnotbounce\":1,\"resolutionwidth\":1600,\"searchphrase\":\"org_200\"}\n",
+		id, (200%90)+1)
+	id++
+	// Extra spike rows for q076: userid=99999 in regionid=1 has 25 rows (> 5 * avg ~1.0).
+	for j := 0; j < 25; j++ {
+		fmt.Fprintf(&sb, "{\"id\":%d,\"userid\":99999,\"regionid\":1,\"eventdate\":20130701,\"advengineid\":0,\"isnotbounce\":0,\"resolutionwidth\":1920,\"searchphrase\":\"\"}\n", id)
+		id++
+	}
+	// NULL userid row (verifies NOT EXISTS keeps NULL and EXISTS drops NULL).
+	fmt.Fprintf(&sb, "{\"id\":%d,\"userid\":null,\"regionid\":1,\"eventdate\":20130701,\"advengineid\":1,\"isnotbounce\":0,\"resolutionwidth\":1200,\"searchphrase\":\"null_u\"}\n", id)
+	id++
+
+	if err := os.WriteFile(ndjsonPath, []byte(sb.String()), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	copyDB := OpenDB(mgr, WithAllowCopyFromFile(true))
+	if _, err := copyDB.Exec(fmt.Sprintf(`COPY cb1b10_hits FROM '%s' (FORMAT ndjson, COMPACT true)`, ndjsonPath)); err != nil {
+		_ = copyDB.Close()
+		t.Fatalf("COPY cb1b10_hits: %v", err)
+	}
+	_ = copyDB.Close()
+
+	// --- T1a: > 8,192 candidate keys push as budgeted ExprInList + composite (userid, eventdate) prefilter (q092) ---
+	t.Run("t1_q092_over_8192_exprinlist_and_composite_prefilter", func(t *testing.T) {
+		const q092 = `SELECT h.userid, h.eventdate
+			FROM cb1b10_hits h
+			WHERE h.advengineid <> 0
+			  AND EXISTS (
+				SELECT 1 FROM cb1b10_hits s
+				WHERE s.userid = h.userid
+				  AND s.eventdate = h.eventdate
+				  AND s.isnotbounce = 1
+				  AND s.advengineid = 0
+			  )
+			ORDER BY h.userid`
+		overBefore := cb1b10OuterDomainInListOver8192.Load()
+		preBefore := cb1b10CompositeExistsPrefilters.Load()
+		got := cb1b5ReadAllRows(t, db, q092)
+		want := [][]string{
+			{"100", "20130702"},
+			{"500", "20130703"},
+			{"8500", "20130702"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("q092 (>8192 keys) = %v, want %v", got, want)
+		}
+		if cb1b10OuterDomainInListOver8192.Load() <= overBefore {
+			t.Fatalf("expected budgeted ExprInList pushdown for > 8,192 outer candidate keys")
+		}
+		if cb1b10CompositeExistsPrefilters.Load() <= preBefore {
+			t.Fatalf("expected composite k>=2 EXISTS native single-column IN prefilter")
+		}
+
+		// Tight budget forces spill/fallback without OOM and preserves exact parity.
+		tightDB := OpenDB(mgr, WithMaxMemoryBytes(1<<20))
+		defer func() { _ = tightDB.Close() }()
+		gotTight := cb1b5ReadAllRows(t, tightDB, q092)
+		if !reflect.DeepEqual(gotTight, want) {
+			t.Fatalf("q092 tight budget mismatch: got %v, want %v", gotTight, want)
+		}
+	})
+
+	// --- T1b: Derived-table > 8,192 outer candidate keys (q058) + a.dy - 1 composite NOT EXISTS (q027) ---
+	t.Run("t1_q058_derived_over_8192_and_q027_dy_minus_1", func(t *testing.T) {
+		const q058 = `SELECT u.userid
+			FROM (
+				SELECT userid FROM cb1b10_hits WHERE advengineid <> 0 GROUP BY userid
+			) u
+			WHERE EXISTS (
+				SELECT 1 FROM cb1b10_hits h WHERE h.userid = u.userid AND h.advengineid = 0 AND h.isnotbounce = 1
+			)
+			ORDER BY u.userid`
+		overBefore := cb1b10OuterDomainInListOver8192.Load()
+		got58 := cb1b5ReadAllRows(t, db, q058)
+		want58 := [][]string{{"100"}, {"200"}, {"500"}, {"8500"}}
+		if !reflect.DeepEqual(got58, want58) {
+			t.Fatalf("q058 (>8192 keys) = %v, want %v", got58, want58)
+		}
+		if cb1b10OuterDomainInListOver8192.Load() <= overBefore {
+			t.Fatalf("expected derived-table > 8,192 outer candidate keys to push budgeted ExprInList")
+		}
+
+		// q027 with expression correlation (d2.dy = d1.dy - 1) under tight budget.
+		const q027Minus1 = `WITH d AS (
+				SELECT userid, eventdate AS dy FROM cb1b10_hits WHERE userid IN (100, 200, 500) OR userid IS NULL GROUP BY userid, eventdate
+			)
+			SELECT d1.userid, d1.dy
+			FROM d d1
+			WHERE d1.dy = 20130702
+			  AND NOT EXISTS (
+				SELECT 1 FROM d d2 WHERE d2.userid = d1.userid AND d2.dy = d1.dy - 1
+			  )
+			ORDER BY d1.userid`
+		want27 := cb1b5ReadAllRows(t, db, q027Minus1)
+		tightDB := OpenDB(mgr, WithMaxMemoryBytes(512<<10))
+		defer func() { _ = tightDB.Close() }()
+		got27 := cb1b5ReadAllRows(t, tightDB, q027Minus1)
+		if !reflect.DeepEqual(got27, want27) {
+			t.Fatalf("q027 (dy - 1) mismatch: got %v, want %v", got27, want27)
+		}
+	})
+
+	// --- T3: q076 self-referenced CTE correlated AVG streaming via GroupRowSink + queryspill.Store ---
+	t.Run("t3_q076_self_cte_scalar_agg_streaming_tight_budget", func(t *testing.T) {
+		const q076 = `WITH ur AS (
+				SELECT regionid, userid, COUNT(*) AS c
+				FROM cb1b10_hits
+				GROUP BY regionid, userid
+			)
+			SELECT u1.regionid, u1.userid, u1.c
+			FROM ur u1
+			WHERE u1.c > 5 * (SELECT AVG(u2.c) FROM ur u2 WHERE u2.regionid = u1.regionid)
+			ORDER BY u1.c DESC, u1.regionid ASC, u1.userid ASC
+			LIMIT 10`
+		want := cb1b5ReadAllRows(t, db, q076)
+		if len(want) != 1 || want[0][0] != "1" || want[0][1] != "99999" || want[0][2] != "25" {
+			t.Fatalf("q076 reference unexpected: %v", want)
+		}
+
+		// Execute cb1b10TryEvalSelfCTEScalarAgg under tight 512 KiB budget
+		// (where materializing 9,000+ rows of ur in RAM would exceed budget).
+		stmt := cb1b5ParseSelect(t, q076)
+		opts := query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 512 << 10,
+		}
+		ec := &extendedExecCtx{
+			ctx:    context.Background(),
+			mgr:    mgr,
+			opts:   opts,
+			budget: newMemBudget(opts),
+			ctes:   make(map[string]*memTable),
+		}
+		streamBefore := cb1b10SelfCTEScalarAggStreamOps.Load()
+		tbl, handled, err := ec.cb1b10TryEvalSelfCTEScalarAgg(stmt, nil, false, nil)
+		if err != nil {
+			t.Fatalf("cb1b10TryEvalSelfCTEScalarAgg err: %v", err)
+		}
+		if !handled {
+			t.Fatalf("expected cb1b10TryEvalSelfCTEScalarAgg handled=true for q076")
+		}
+		if cb1b10SelfCTEScalarAggStreamOps.Load() <= streamBefore {
+			t.Fatalf("expected cb1b10SelfCTEScalarAggStreamOps to increment")
+		}
+		got := make([][]string, len(tbl.rows))
+		for i, r := range tbl.rows {
+			got[i] = make([]string, len(r))
+			for j, v := range r {
+				if v.IsNullOrMissing() {
+					got[i][j] = "<NULL>"
+				} else {
+					got[i][j] = fmt.Sprintf("%v", v.I64)
+				}
+			}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("q076 streamed mismatch: got %v, want %v", got, want)
+		}
+	})
+
+	// --- T4: Uncorrelated scalar subquery pre-folding in SELECT, GROUP BY, ORDER BY, and self-alias ---
+	t.Run("t4_q084_q054_native_scalar_subquery_prefold", func(t *testing.T) {
+		newEC := func() *extendedExecCtx {
+			return &extendedExecCtx{
+				ctx:    context.Background(),
+				mgr:    mgr,
+				opts:   query.QueryOptions{NullSemantics: query.NullSemanticsSQL},
+				budget: newMemBudget(query.QueryOptions{}),
+				ctes:   make(map[string]*memTable),
+			}
+		}
+		cases := []struct {
+			name       string
+			sql        string
+			wantNative bool
+		}{
+			{
+				name: "q084_cast_count_div_scalar_in_select_and_orderby_with_self_alias",
+				sql: `SELECT regionid AS regionid, COUNT(*) AS cnt,
+						CAST(COUNT(*) AS DOUBLE PRECISION) / (SELECT COUNT(*) FROM cb1b10_hits) AS share
+					FROM cb1b10_hits
+					GROUP BY regionid
+					ORDER BY CAST(COUNT(*) AS DOUBLE PRECISION) / (SELECT COUNT(*) FROM cb1b10_hits) DESC, regionid ASC
+					LIMIT 5`,
+				wantNative: true,
+			},
+			{
+				name: "q054_case_avg_scalar_in_select_and_groupby",
+				sql: `SELECT CASE WHEN resolutionwidth > (SELECT AVG(resolutionwidth) FROM cb1b10_hits WHERE resolutionwidth > 0) THEN 1 ELSE 0 END AS wide,
+						COUNT(*) AS cnt
+					FROM cb1b10_hits
+					WHERE resolutionwidth > 0
+					GROUP BY CASE WHEN resolutionwidth > (SELECT AVG(resolutionwidth) FROM cb1b10_hits WHERE resolutionwidth > 0) THEN 1 ELSE 0 END
+					ORDER BY wide`,
+				wantNative: true,
+			},
+			{
+				name: "q054_unreferenced_colliding_alias_allowed",
+				sql: `SELECT regionid,
+						SUM(CASE WHEN resolutionwidth > (SELECT AVG(resolutionwidth) FROM cb1b10_hits) THEN 1 ELSE 0 END) AS advengineid
+					FROM cb1b10_hits
+					GROUP BY regionid
+					ORDER BY regionid
+					LIMIT 5`,
+				wantNative: true,
+			},
+			{
+				name: "colliding_alias_referenced_in_groupby_declined",
+				sql: `SELECT regionid,
+						SUM(CASE WHEN resolutionwidth > (SELECT AVG(resolutionwidth) FROM cb1b10_hits) THEN 1 ELSE 0 END) AS advengineid
+					FROM cb1b10_hits
+					GROUP BY advengineid
+					ORDER BY advengineid`,
+				wantNative: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				stmt := cb1b5ParseSelect(t, tc.sql)
+				ec := newEC()
+				tbl, _, _, _, handled, err := ec.tryExecNativeDecorrelatedWhere(stmt, nil)
+				if err != nil {
+					t.Fatalf("tryExecNativeDecorrelatedWhere(%s): %v", tc.name, err)
+				}
+				if handled != tc.wantNative {
+					t.Fatalf("%s: handled=%v, want %v", tc.name, handled, tc.wantNative)
+				}
+				if handled {
+					// Compare against extended evaluator parity (with native decorrelate bypassed via outer!=nil? compare via db.Query).
+					got := cb1b5ReadAllRows(t, db, tc.sql)
+					if len(got) != len(tbl.rows) || len(got) == 0 {
+						t.Fatalf("%s: row count mismatch db=%d native=%d", tc.name, len(got), len(tbl.rows))
+					}
+				}
+			})
 		}
 	})
 

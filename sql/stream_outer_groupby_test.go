@@ -1418,12 +1418,12 @@ func TestCB1B12_Q010_TerminalBranchSpill(t *testing.T) {
 	cb1b4ExecMust(t, db, `CREATE TABLE q10_hits (ClientIP INT NOT NULL, UserID INT NOT NULL) ENGINE = column`)
 	cb1b4ExecMust(t, db, `CREATE TABLE q10_info (ClientIP INT NOT NULL, label TEXT NOT NULL) ENGINE = column`)
 
-	// 4,500 distinct ClientIPs in terminal branch `p` under 256 KiB budget forces
-	// terminal-branch queryspill.Store spillover + Top-K batch reduction.
+	// 7,000 distinct ClientIPs in terminal branch `p` under 512 KiB budget
+	// (256 KiB termBudget) forces typed int64 queryspill.Store spillover + Top-K.
 	var vals []string
-	for ip := 1; ip <= 4500; ip++ {
+	for ip := 1; ip <= 7000; ip++ {
 		vals = append(vals, fmt.Sprintf("(%d, %d)", ip, ip*10))
-		if ip%1500 == 0 {
+		if ip%2000 == 0 {
 			vals = append(vals, fmt.Sprintf("(%d, %d)", ip, ip*10+1))
 		}
 	}
@@ -1434,7 +1434,7 @@ func TestCB1B12_Q010_TerminalBranchSpill(t *testing.T) {
 		}
 		cb1b4ExecMust(t, db, `INSERT INTO q10_hits VALUES `+strings.Join(vals[i:end], ", "))
 	}
-	cb1b4ExecMust(t, db, `INSERT INTO q10_info VALUES (1500, 'top1'), (3000, 'top2'), (4500, 'top3'), (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four'), (5, 'five'), (6, 'six'), (7, 'seven')`)
+	cb1b4ExecMust(t, db, `INSERT INTO q10_info VALUES (2000, 'top1'), (4000, 'top2'), (6000, 'top3'), (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four'), (5, 'five'), (6, 'six'), (7, 'seven')`)
 
 	const tightMem = int64(512 << 10)
 	const largeMem = int64(64 << 20)
@@ -1468,9 +1468,13 @@ func TestCB1B12_Q010_TerminalBranchSpill(t *testing.T) {
 	}
 	beforePair := streamCTEPairHits.Load()
 	beforeSpills := streamOuterStage2SpillEvents.Load()
+	beforeTyped := streamOuterTypedInt64Hits.Load()
 	got := cb1b4QueryRows(t, tightDB, sqlText)
 	if streamCTEPairHits.Load() <= beforePair {
 		t.Fatalf("expected streamCTEPairHits to increment for q010 terminal spill")
+	}
+	if streamOuterTypedInt64Hits.Load() <= beforeTyped {
+		t.Fatalf("expected end-to-end q010 to activate typed int64 fast path (INT64 planner metadata)")
 	}
 	if streamOuterStage2SpillEvents.Load() <= beforeSpills {
 		t.Fatalf("expected terminal-branch queryspill.Store spillover for q010 under 256 KiB")
@@ -1535,5 +1539,280 @@ func TestCB1B12_GroupRowSink_AllocTrim(t *testing.T) {
 	}
 	if !valueTuplesEqual(dst, want) {
 		t.Fatalf("evalInto mismatch: got %v, want %v", dst, want)
+	}
+}
+
+func TestCB1B15_AdaptiveSpillChunkCap(t *testing.T) {
+	if got := computeStreamOuterSpillChunkCap(256<<10, 8); got != 4<<10 {
+		t.Fatalf("tiny budget chunkCap: got %d, want %d", got, 4<<10)
+	}
+	if got := computeStreamOuterSpillChunkCap(16<<20, 16); got != 64<<10 {
+		t.Fatalf("medium budget chunkCap: got %d, want %d", got, 64<<10)
+	}
+	if got := computeStreamOuterSpillChunkCap(64<<20, 16); got != 256<<10 {
+		t.Fatalf("production budget chunkCap: got %d, want %d", got, 256<<10)
+	}
+	if got := computeStreamOuterSpillChunkCap(512<<20, 16); got != 256<<10 {
+		t.Fatalf("large budget chunkCap: got %d, want %d", got, 256<<10)
+	}
+	if got := computeStreamOuterSpillChunkCap(16<<10, 16); got != 256 {
+		t.Fatalf("clamped tiny budget chunkCap: got %d, want 256", got)
+	}
+}
+
+func TestCB1B15_TypedInt64Stage2_ParitySpillAndFallback(t *testing.T) {
+	defer assertNoLeakedCB1B8SpillDirs(t)
+
+	// Build a single-int64-key spec with COUNT(*), SUM, AVG, MIN, MAX.
+	src := newMemTable([]string{"ClientIP", "hits"})
+	src.scalarTypes = []string{"INT", "BIGINT"}
+	stmt := &SelectStmt{
+		From:    TableRef{Name: "m"},
+		GroupBy: []Expr{&IdentExpr{Parts: []string{"ClientIP"}}},
+		Select: []SelectItem{
+			{Expr: &IdentExpr{Parts: []string{"ClientIP"}}, Alias: "ClientIP"},
+			{Expr: &FuncExpr{Name: "COUNT", Star: true}, Alias: "cnt"},
+			{Expr: &FuncExpr{Name: "SUM", Args: []Expr{&IdentExpr{Parts: []string{"hits"}}}}, Alias: "sum_h"},
+			{Expr: &FuncExpr{Name: "AVG", Args: []Expr{&IdentExpr{Parts: []string{"hits"}}}}, Alias: "avg_h"},
+			{Expr: &FuncExpr{Name: "MIN", Args: []Expr{&IdentExpr{Parts: []string{"hits"}}}}, Alias: "min_h"},
+			{Expr: &FuncExpr{Name: "MAX", Args: []Expr{&IdentExpr{Parts: []string{"hits"}}}}, Alias: "max_h"},
+		},
+	}
+	spec, ok := compileStreamGroupStage(&streamGroupStageSpec{stmt: stmt}, src, nil)
+	if !ok {
+		t.Fatal("compileStreamGroupStage failed")
+	}
+
+	collect := func(budget int64, typed bool, rows [][]query.Value) map[int64][]query.Value {
+		t.Helper()
+		out := make(map[int64][]query.Value)
+		agg, ok := newStreamStage2Aggregator(context.Background(), spec, nil, budget, nil, func(r []query.Value) error {
+			cp := make([]query.Value, len(r))
+			copy(cp, r)
+			key := cp[0].I64
+			if cp[0].Kind != query.KindInt64 {
+				key = -999999999 // sentinel for NULL key
+			}
+			out[key] = cp
+			return nil
+		})
+		if !ok {
+			t.Fatal("newStreamStage2Aggregator failed")
+		}
+		defer agg.close()
+		if !typed {
+			agg.typedActive = false
+			agg.typedIdx = nil
+		}
+		for _, r := range rows {
+			if err := agg.add(r); err != nil {
+				t.Fatalf("agg.add failed: %v", err)
+			}
+		}
+		if err := agg.finish(); err != nil {
+			t.Fatalf("agg.finish failed: %v", err)
+		}
+		return out
+	}
+
+	// 1. Spilled parity across 3,000 keys (forces tag=2/3 compact binary spill + replay) under 32 KiB.
+	var rows [][]query.Value
+	for i := 0; i < 6000; i++ {
+		k := int64(i % 3000)
+		h := int64((i%17 + 1) * (i%3 + 1))
+		if i%97 == 0 {
+			rows = append(rows, []query.Value{query.Int64Value(k), query.NullValue()})
+		} else {
+			rows = append(rows, []query.Value{query.Int64Value(k), query.Int64Value(h)})
+		}
+	}
+	beforeTyped := streamOuterTypedInt64Hits.Load()
+	beforeSpills := streamOuterStage2SpillEvents.Load()
+	want := collect(64<<20, false, rows)
+	gotSpill := collect(32<<10, true, rows)
+	if streamOuterTypedInt64Hits.Load() <= beforeTyped {
+		t.Fatal("expected streamOuterTypedInt64Hits to increment")
+	}
+	if streamOuterStage2SpillEvents.Load() <= beforeSpills {
+		t.Fatal("expected typed spill event under 32 KiB")
+	}
+	if len(gotSpill) != len(want) {
+		t.Fatalf("group count mismatch: got %d, want %d", len(gotSpill), len(want))
+	}
+	for k, w := range want {
+		g, ok := gotSpill[k]
+		if !ok || !valueTuplesEqual(g, w) {
+			t.Fatalf("key %d mismatch: got %v, want %v", k, g, w)
+		}
+	}
+
+	// 2. Dynamic fallback parity: NULL key + int64 SUM overflow (MaxInt64 + 10).
+	edgeRows := [][]query.Value{
+		{query.Int64Value(1), query.Int64Value(math.MaxInt64 - 5)},
+		{query.Int64Value(1), query.Int64Value(10)},
+		{query.NullValue(), query.Int64Value(7)},
+		{query.NullValue(), query.Int64Value(3)},
+		{query.Int64Value(2), query.Int64Value(-5)},
+		{query.Int64Value(2), query.Int64Value(12)},
+	}
+	wantEdge := collect(64<<20, false, edgeRows)
+	gotEdgeInMem := collect(64<<20, true, edgeRows)
+	for k, w := range wantEdge {
+		if g, ok := gotEdgeInMem[k]; !ok || !valueTuplesEqual(g, w) {
+			t.Fatalf("edge in-mem key %d mismatch: got %v, want %v", k, g, w)
+		}
+	}
+
+	// 3. Parallel typed partition replay parity under 8 MiB budget.
+	agg, ok := newStreamStage2Aggregator(context.Background(), spec, nil, 8<<20, nil, func([]query.Value) error { return nil })
+	if !ok {
+		t.Fatal("newStreamStage2Aggregator failed")
+	}
+	defer agg.close()
+	if agg.chunkCap != 64<<10 {
+		t.Fatalf("expected 64 KiB chunkCap at 8 MiB, got %d", agg.chunkCap)
+	}
+	parOut := make(map[int64][]query.Value)
+	agg.emit = func(r []query.Value) error {
+		cp := make([]query.Value, len(r))
+		copy(cp, r)
+		parOut[cp[0].I64] = cp
+		return nil
+	}
+	if err := agg.spillToDiskLocked(); err != nil {
+		t.Fatalf("spillToDiskLocked failed: %v", err)
+	}
+	for _, r := range rows {
+		if err := agg.add(r); err != nil {
+			t.Fatalf("parallel agg.add failed: %v", err)
+		}
+	}
+	if err := agg.finish(); err != nil {
+		t.Fatalf("parallel agg.finish failed: %v", err)
+	}
+	if len(parOut) != len(want) {
+		t.Fatalf("parallel group count mismatch: got %d, want %d", len(parOut), len(want))
+	}
+	for k, w := range want {
+		if g, ok := parOut[k]; !ok || !valueTuplesEqual(g, w) {
+			t.Fatalf("parallel key %d mismatch: got %v, want %v", k, g, w)
+		}
+	}
+
+	// 4. Regression (Codex P1 PRRT_kwDOWSOVKs7LTN3n): equivalent numeric keys
+	//    Int64Value(1), Float64Value(1), Uint64Value(1) must route to the same
+	//    spill partition after spill and merge into a single group.
+	numAgg, ok := newStreamStage2Aggregator(context.Background(), spec, nil, 64<<10, nil, nil)
+	if !ok {
+		t.Fatal("newStreamStage2Aggregator failed")
+	}
+	defer numAgg.close()
+	numOut := make(map[int64][]query.Value)
+	numAgg.emit = func(r []query.Value) error {
+		cp := make([]query.Value, len(r))
+		copy(cp, r)
+		numOut[cp[0].I64] = cp
+		return nil
+	}
+	if err := numAgg.spillToDiskLocked(); err != nil {
+		t.Fatalf("numAgg spillToDiskLocked failed: %v", err)
+	}
+	for _, r := range [][]query.Value{
+		{query.Int64Value(1), query.Int64Value(10)},
+		{query.Float64Value(1.0), query.Int64Value(20)},
+		{query.Uint64Value(1), query.Int64Value(30)},
+		{query.DateTimeValue(1), query.Int64Value(40)},
+	} {
+		if err := numAgg.add(r); err != nil {
+			t.Fatalf("numAgg.add failed: %v", err)
+		}
+	}
+	if err := numAgg.finish(); err != nil {
+		t.Fatalf("numAgg.finish failed: %v", err)
+	}
+	if len(numOut) != 1 || numOut[1][1].I64 != 4 || numOut[1][2].I64 != 100 {
+		t.Fatalf("equivalent numeric/datetime key merge failed: got %v (want 1 group with cnt=4 sum=100)", numOut)
+	}
+
+	// 5. Regression (treedb-autoreview PRRT_kwDOWSOVKs7LTP6X): planner emits INT64
+	//    for BIGINT columns via sqlTypeToMemScalarString; verify isInt64ScalarTypeName
+	//    accepts it AND end-to-end q010 activates streamOuterTypedInt64Hits.
+	if !isInt64ScalarTypeName("INT64") || !isInt64ScalarTypeName("INT32") || !isInt64ScalarTypeName("INT16") {
+		t.Fatal("expected isInt64ScalarTypeName to accept planner-emitted INT64/INT32/INT16")
+	}
+
+	// 6. Regression (treedb-autoreview PRRT_kwDOWSOVKs7LTP6d): MicroTimestampValue tags
+	//    must route through the lossless generic path (both key and MIN/MAX args).
+	microAgg, ok := newStreamStage2Aggregator(context.Background(), spec, nil, 64<<20, nil, nil)
+	if !ok {
+		t.Fatal("newStreamStage2Aggregator failed")
+	}
+	defer microAgg.close()
+	var microGot []query.Value
+	microAgg.emit = func(r []query.Value) error {
+		microGot = append([]query.Value(nil), r...)
+		return nil
+	}
+	tsVal := query.MicroTimestampValue(1700000000123456)
+	if err := microAgg.add([]query.Value{tsVal, tsVal}); err != nil {
+		t.Fatalf("microAgg.add failed: %v", err)
+	}
+	if err := microAgg.finish(); err != nil {
+		t.Fatalf("microAgg.finish failed: %v", err)
+	}
+	if len(microGot) == 0 || !microGot[0].IsMicroTimestamp() || !microGot[4].IsMicroTimestamp() {
+		t.Fatalf("MicroTimestampValue tag lost in typed fast path: got %+v", microGot)
+	}
+}
+
+func BenchmarkCB1B15_TypedInt64VsGeneric_200K(b *testing.B) {
+	src := newMemTable([]string{"ClientIP", "hits"})
+	src.scalarTypes = []string{"INT", "BIGINT"}
+	stmt := &SelectStmt{
+		From:    TableRef{Name: "m"},
+		GroupBy: []Expr{&IdentExpr{Parts: []string{"ClientIP"}}},
+		Select: []SelectItem{
+			{Expr: &IdentExpr{Parts: []string{"ClientIP"}}, Alias: "ClientIP"},
+			{Expr: &FuncExpr{Name: "COUNT", Star: true}, Alias: "users"},
+			{Expr: &FuncExpr{Name: "SUM", Args: []Expr{&IdentExpr{Parts: []string{"hits"}}}}, Alias: "total_hits"},
+		},
+	}
+	spec, ok := compileStreamGroupStage(&streamGroupStageSpec{stmt: stmt}, src, nil)
+	if !ok {
+		b.Fatal("compileStreamGroupStage failed")
+	}
+	rows := make([][]query.Value, 200000)
+	for i := range rows {
+		rows[i] = []query.Value{query.Int64Value(int64(i % 20000)), query.Int64Value(int64(i%10 + 1))}
+	}
+	for _, tc := range []struct {
+		name  string
+		typed bool
+	}{
+		{"generic", false},
+		{"typed_int64", true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for it := 0; it < b.N; it++ {
+				agg, ok := newStreamStage2Aggregator(context.Background(), spec, nil, 64<<20, nil, func([]query.Value) error { return nil })
+				if !ok {
+					b.Fatal("newStreamStage2Aggregator failed")
+				}
+				if !tc.typed {
+					agg.typedActive = false
+					agg.typedIdx = nil
+				}
+				for _, r := range rows {
+					if err := agg.add(r); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := agg.finish(); err != nil {
+					b.Fatal(err)
+				}
+				agg.close()
+			}
+		})
 	}
 }

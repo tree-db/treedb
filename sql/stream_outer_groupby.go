@@ -19,18 +19,41 @@ import (
 )
 
 const (
-	streamOuterSpillMaxDepth = 4
-	streamOuterSpillRecRaw   = 0
-	streamOuterSpillRecPart  = 1
-	streamOuterSpillChunkCap = 4 << 10
-	streamOuterSynthCTEName  = "__cb1b3_sog_grp"
-	streamOuterSetOpCTEName  = "__cb1b3_sog_setop"
+	streamOuterSpillMaxDepth      = 4
+	streamOuterSpillRecRaw        = 0
+	streamOuterSpillRecPart       = 1
+	streamOuterSpillRecTypedRaw   = 2
+	streamOuterSpillRecTypedPart  = 3
+	streamOuterSpillChunkCap      = 4 << 10
+	streamOuterSpillChunkCapMed   = 64 << 10
+	streamOuterSpillChunkCapLarge = 256 << 10
+	streamOuterSynthCTEName       = "__cb1b3_sog_grp"
+	streamOuterSetOpCTEName       = "__cb1b3_sog_setop"
 )
+
+func computeStreamOuterSpillChunkCap(budget int64, numParts int) int {
+	chunkCap := streamOuterSpillChunkCap
+	if budget >= 64<<20 {
+		chunkCap = streamOuterSpillChunkCapLarge
+	} else if budget >= 8<<20 {
+		chunkCap = streamOuterSpillChunkCapMed
+	}
+	if budget > 0 && numParts > 0 {
+		if c := int(budget / (int64(numParts) * 4)); c < chunkCap {
+			if c < 256 {
+				c = 256
+			}
+			chunkCap = c
+		}
+	}
+	return chunkCap
+}
 
 var (
 	streamOuterGroupByHits       atomic.Int64
 	streamOuterStage2SpillEvents atomic.Int64
 	streamOuterStage2SpillChunks atomic.Int64
+	streamOuterTypedInt64Hits    atomic.Int64
 
 	// Optional nil-default dispatch hooks invoked by extendedExecCtx.evalSelectWithModeHint.
 	// CB1B-10 (#2567) binds tryEvalSelfCTEScalarAggHook; CB1B-9 (#2566) binds the
@@ -1981,6 +2004,219 @@ type streamStage2Entry struct {
 	accs []windowAggAcc
 }
 
+type typedInt64AggOp uint8
+
+const (
+	typedAggCountStar typedInt64AggOp = iota + 1
+	typedAggCount
+	typedAggSum
+	typedAggAvg
+	typedAggMin
+	typedAggMax
+)
+
+type typedInt64AggState struct {
+	count int64
+	val   int64
+}
+
+func (st *typedInt64AggState) add(op typedInt64AggOp, v int64) (overflow bool) {
+	switch op {
+	case typedAggCountStar, typedAggCount:
+		st.count++
+	case typedAggSum, typedAggAvg:
+		sum := st.val + v
+		if (v > 0 && st.val > math.MaxInt64-v) || (v < 0 && st.val < math.MinInt64-v) {
+			return true
+		}
+		st.val = sum
+		st.count++
+	case typedAggMin:
+		if st.count == 0 || v < st.val {
+			st.val = v
+		}
+		st.count++
+	case typedAggMax:
+		if st.count == 0 || v > st.val {
+			st.val = v
+		}
+		st.count++
+	}
+	return false
+}
+
+func (st *typedInt64AggState) merge(op typedInt64AggOp, src typedInt64AggState) (overflow bool) {
+	if src.count == 0 {
+		return false
+	}
+	switch op {
+	case typedAggCountStar, typedAggCount:
+		st.count += src.count
+	case typedAggSum, typedAggAvg:
+		sum := st.val + src.val
+		if (src.val > 0 && st.val > math.MaxInt64-src.val) || (src.val < 0 && st.val < math.MinInt64-src.val) {
+			return true
+		}
+		st.val = sum
+		st.count += src.count
+	case typedAggMin:
+		if st.count == 0 || src.val < st.val {
+			st.val = src.val
+		}
+		st.count += src.count
+	case typedAggMax:
+		if st.count == 0 || src.val > st.val {
+			st.val = src.val
+		}
+		st.count += src.count
+	}
+	return false
+}
+
+func (st typedInt64AggState) result(op typedInt64AggOp) query.Value {
+	switch op {
+	case typedAggCountStar, typedAggCount:
+		return query.Int64Value(st.count)
+	case typedAggSum:
+		if st.count == 0 {
+			return query.NullValue()
+		}
+		return query.Int64Value(st.val)
+	case typedAggAvg:
+		if st.count == 0 {
+			return query.NullValue()
+		}
+		return query.Float64Value(float64(st.val) / float64(st.count))
+	case typedAggMin, typedAggMax:
+		if st.count == 0 {
+			return query.NullValue()
+		}
+		return query.Int64Value(st.val)
+	}
+	return query.NullValue()
+}
+
+func typedInt64Hash(k int64) uint64 {
+	x := uint64(k)
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	return x ^ (x >> 31)
+}
+
+func isInt64ScalarTypeName(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "int", "integer", "bigint", "smallint", "tinyint", "int2", "int4", "int8", "int16", "int32", "int64", "serial", "bigserial", "smallserial":
+		return true
+	}
+	return false
+}
+
+func isEligibleTypedInt64ScalarType(s string) bool {
+	if strings.TrimSpace(s) == "" {
+		return true
+	}
+	return isInt64ScalarTypeName(s)
+}
+
+func canUseTypedInt64Stage2(spec *streamGroupStageSpec) (keySlot int, ops []typedInt64AggOp, argSlots []int, ok bool) {
+	if spec == nil || spec.hasDistinct || spec.compiledFilter != nil {
+		return 0, nil, nil, false
+	}
+	if len(spec.compiledKeys) != 1 || !spec.compiledKeys[0].slotOnly {
+		return 0, nil, nil, false
+	}
+	if len(spec.aggs) == 0 || len(spec.aggs) > 8 {
+		return 0, nil, nil, false
+	}
+	ks := spec.compiledKeys[0].slotIdx
+	if spec.srcSchema == nil || ks < 0 || ks >= len(spec.srcSchema.columns) {
+		return 0, nil, nil, false
+	}
+	if spec.srcSchema.isJSONB(ks) || spec.srcSchema.isDecodedJSON(ks) || spec.srcSchema.isPGArray(ks) {
+		return 0, nil, nil, false
+	}
+	if ks < len(spec.srcSchema.scalarTypes) && !isEligibleTypedInt64ScalarType(spec.srcSchema.scalarTypes[ks]) {
+		return 0, nil, nil, false
+	}
+	ops = make([]typedInt64AggOp, len(spec.aggs))
+	argSlots = make([]int, len(spec.aggs))
+	for i, ag := range spec.aggs {
+		if ag.star {
+			ops[i] = typedAggCountStar
+			argSlots[i] = -1
+			continue
+		}
+		if i >= len(spec.compiledArgs) || spec.compiledArgs[i] == nil || !spec.compiledArgs[i].slotOnly {
+			return 0, nil, nil, false
+		}
+		as := spec.compiledArgs[i].slotIdx
+		if as < 0 || as >= len(spec.srcSchema.columns) {
+			return 0, nil, nil, false
+		}
+		if spec.srcSchema.isJSONB(as) || spec.srcSchema.isDecodedJSON(as) || spec.srcSchema.isPGArray(as) {
+			return 0, nil, nil, false
+		}
+		if as < len(spec.srcSchema.scalarTypes) && !isEligibleTypedInt64ScalarType(spec.srcSchema.scalarTypes[as]) {
+			return 0, nil, nil, false
+		}
+		argSlots[i] = as
+		switch ag.op {
+		case "COUNT":
+			ops[i] = typedAggCount
+		case "SUM":
+			ops[i] = typedAggSum
+		case "AVG":
+			ops[i] = typedAggAvg
+		case "MIN":
+			ops[i] = typedAggMin
+		case "MAX":
+			ops[i] = typedAggMax
+		default:
+			return 0, nil, nil, false
+		}
+	}
+	return ks, ops, argSlots, true
+}
+
+func appendTypedRawRecord(dst []byte, key int64, ops []typedInt64AggOp, argSlots []int, row []query.Value) []byte {
+	dst = append(dst, streamOuterSpillRecTypedRaw)
+	var tmp [8]byte
+	binary.LittleEndian.PutUint64(tmp[:], uint64(key))
+	dst = append(dst, tmp[:]...)
+	var nullMask byte
+	for i, op := range ops {
+		if op == typedAggCountStar {
+			continue
+		}
+		if row[argSlots[i]].IsNullOrMissing() {
+			nullMask |= 1 << uint(i)
+		}
+	}
+	dst = append(dst, nullMask)
+	for i, op := range ops {
+		if op == typedAggCountStar || (nullMask&(1<<uint(i))) != 0 {
+			continue
+		}
+		binary.LittleEndian.PutUint64(tmp[:], uint64(row[argSlots[i]].I64))
+		dst = append(dst, tmp[:]...)
+	}
+	return dst
+}
+
+func appendTypedPartialRecord(dst []byte, key int64, aggs []typedInt64AggState) []byte {
+	dst = append(dst, streamOuterSpillRecTypedPart)
+	var tmp [8]byte
+	binary.LittleEndian.PutUint64(tmp[:], uint64(key))
+	dst = append(dst, tmp[:]...)
+	for _, st := range aggs {
+		binary.LittleEndian.PutUint64(tmp[:], uint64(st.count))
+		dst = append(dst, tmp[:]...)
+		binary.LittleEndian.PutUint64(tmp[:], uint64(st.val))
+		dst = append(dst, tmp[:]...)
+	}
+	return dst
+}
+
 type streamStage2Aggregator struct {
 	ctx          context.Context
 	spec         *streamGroupStageSpec
@@ -1994,20 +2230,30 @@ type streamStage2Aggregator struct {
 	havingExpr   *compiledMemExpr
 	projExprs    []*compiledMemExpr
 
-	inMem    bool
-	curMem   int64
-	buckets  map[uint64][]*streamStage2Entry
-	groups   []*streamStage2Entry
-	keyBuf   []query.Value
-	argBuf   []query.Value
-	spill    *queryspill.Store
-	numParts int
-	chunkCap int
-	spillCur atomic.Int64
-	spillPk  atomic.Int64
-	partBufs [][]byte
-	partRecs []int
-	partMem  int64
+	inMem        bool
+	curMem       int64
+	buckets      map[uint64][]*streamStage2Entry
+	groups       []*streamStage2Entry
+	keyBuf       []query.Value
+	argBuf       []query.Value
+	spillScratch []byte
+	spill        *queryspill.Store
+	numParts     int
+	chunkCap     int
+	spillCur     atomic.Int64
+	spillPk      atomic.Int64
+	partBufs     [][]byte
+	partRecs     []int
+	partMem      int64
+
+	// Typed zero-alloc single-int64-key fast path (CB1B-15 #2581).
+	typedActive   bool
+	typedKeySlot  int
+	typedOps      []typedInt64AggOp
+	typedArgSlots []int
+	typedIdx      map[int64]int
+	typedKeys     []int64
+	typedAggs     []typedInt64AggState
 }
 
 func newStreamStage2Aggregator(
@@ -2044,30 +2290,32 @@ func newStreamStage2Aggregator(
 	if budget > 0 && budget < 1<<20 {
 		numParts = 8
 	}
-	chunkCap := streamOuterSpillChunkCap
-	if budget > 0 {
-		if c := int(budget / (int64(numParts) * 4)); c < chunkCap {
-			if c < 256 {
-				c = 256
-			}
-			chunkCap = c
-		}
+	chunkCap := computeStreamOuterSpillChunkCap(budget, numParts)
+	ks, tOps, tArgSlots, tOK := canUseTypedInt64Stage2(spec)
+	agg := &streamStage2Aggregator{
+		ctx:           ctx,
+		spec:          spec,
+		budget:        budget,
+		sharedBudget:  sharedBudget,
+		emit:          emit,
+		havingExpr:    having,
+		projExprs:     proj,
+		inMem:         true,
+		buckets:       make(map[uint64][]*streamStage2Entry),
+		keyBuf:        make([]query.Value, len(spec.compiledKeys)),
+		argBuf:        make([]query.Value, len(spec.aggs)),
+		numParts:      numParts,
+		chunkCap:      chunkCap,
+		typedActive:   tOK,
+		typedKeySlot:  ks,
+		typedOps:      tOps,
+		typedArgSlots: tArgSlots,
 	}
-	return &streamStage2Aggregator{
-		ctx:          ctx,
-		spec:         spec,
-		budget:       budget,
-		sharedBudget: sharedBudget,
-		emit:         emit,
-		havingExpr:   having,
-		projExprs:    proj,
-		inMem:        true,
-		buckets:      make(map[uint64][]*streamStage2Entry),
-		keyBuf:       make([]query.Value, len(spec.compiledKeys)),
-		argBuf:       make([]query.Value, len(spec.aggs)),
-		numParts:     numParts,
-		chunkCap:     chunkCap,
-	}, true
+	if tOK {
+		agg.typedIdx = make(map[int64]int)
+		streamOuterTypedInt64Hits.Add(1)
+	}
+	return agg, true
 }
 
 func (s *streamStage2Aggregator) canFitMem(curMem, delta int64) bool {
@@ -2140,6 +2388,56 @@ func (s *streamStage2Aggregator) entryBaseBytes(keys []query.Value) int64 {
 	return b
 }
 
+func (s *streamStage2Aggregator) typedEntryBytes() int64 {
+	return 24 + int64(len(s.typedOps))*int64(unsafe.Sizeof(typedInt64AggState{}))
+}
+
+func (s *streamStage2Aggregator) promoteTypedToGenericLocked() {
+	if !s.typedActive {
+		return
+	}
+	nAggs := len(s.typedOps)
+	if len(s.typedKeys) > 0 {
+		s.buckets = make(map[uint64][]*streamStage2Entry, len(s.typedKeys))
+		s.groups = make([]*streamStage2Entry, 0, len(s.typedKeys))
+		oldMem := s.curMem
+		var newMem int64
+		for gi, k := range s.typedKeys {
+			base := gi * nAggs
+			accs := make([]windowAggAcc, nAggs)
+			for i, ag := range s.spec.aggs {
+				st := s.typedAggs[base+i]
+				accs[i] = windowAggAcc{op: ag.op, star: ag.star, count: st.count}
+				if ag.op == "SUM" || ag.op == "AVG" {
+					accs[i].sumInt = st.val
+				} else if ag.op == "MIN" && st.count > 0 {
+					accs[i].hasMin = true
+					accs[i].minVal = query.Int64Value(st.val)
+				} else if ag.op == "MAX" && st.count > 0 {
+					accs[i].hasMax = true
+					accs[i].maxVal = query.Int64Value(st.val)
+				}
+			}
+			kv := []query.Value{query.Int64Value(k)}
+			e := &streamStage2Entry{keys: kv, accs: accs}
+			s.groups = append(s.groups, e)
+			h := query.HashValueTuple(kv)
+			s.buckets[h] = append(s.buckets[h], e)
+			newMem += s.entryBaseBytes(kv)
+		}
+		if d := newMem - oldMem; d > 0 {
+			s.chargeShared(d)
+		} else if d < 0 {
+			s.releaseShared(-d)
+		}
+		s.curMem = newMem
+	}
+	s.typedIdx = nil
+	s.typedKeys = nil
+	s.typedAggs = nil
+	s.typedActive = false
+}
+
 func (s *streamStage2Aggregator) spillToDiskLocked() error {
 	store := queryspill.New(
 		s.numParts,
@@ -2155,18 +2453,36 @@ func (s *streamStage2Aggregator) spillToDiskLocked() error {
 	s.partRecs = make([]int, s.numParts)
 	streamOuterStage2SpillEvents.Add(1)
 
+	if s.typedActive {
+		nAggs := len(s.typedOps)
+		for gi, k := range s.typedKeys {
+			p := int(mixStage2Hash(typedInt64Hash(k), 0) % uint64(s.numParts))
+			s.spillScratch = appendTypedPartialRecord(s.spillScratch[:0], k, s.typedAggs[gi*nAggs:(gi+1)*nAggs])
+			if err := s.appendSpillRecord(p, s.spillScratch); err != nil {
+				return err
+			}
+		}
+		s.inMem = false
+		s.typedIdx = nil
+		s.typedKeys = nil
+		s.typedAggs = nil
+		if s.curMem > 0 {
+			s.releaseShared(s.curMem)
+			s.curMem = 0
+		}
+		return nil
+	}
+
 	// Flush existing partial states (tag=1).
-	var rec []byte
 	for _, g := range s.groups {
 		h := query.HashValueTuple(g.keys)
 		p := int(mixStage2Hash(h, 0) % uint64(s.numParts))
-		rec = rec[:0]
 		var err error
-		rec, err = appendStage2PartialRecord(rec, g.keys, g.accs)
+		s.spillScratch, err = appendStage2PartialRecord(s.spillScratch[:0], g.keys, g.accs)
 		if err != nil {
 			return err
 		}
-		if err := s.appendSpillRecord(p, rec); err != nil {
+		if err := s.appendSpillRecord(p, s.spillScratch); err != nil {
 			return err
 		}
 	}
@@ -2224,7 +2540,167 @@ func (s *streamStage2Aggregator) appendSpillRecord(p int, rec []byte) error {
 	return nil
 }
 
+func canonicalTypedKeyPart(kv query.Value, depth, numParts int) int {
+	if kv.IsNullOrMissing() {
+		return 0
+	}
+	switch kv.Kind {
+	case query.KindInt64, query.KindDateTime:
+		return int(mixStage2Hash(typedInt64Hash(kv.I64), depth) % uint64(numParts))
+	case query.KindUint64:
+		if kv.U64 <= math.MaxInt64 {
+			return int(mixStage2Hash(typedInt64Hash(int64(kv.U64)), depth) % uint64(numParts))
+		}
+	case query.KindFloat64:
+		f := kv.F64
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f) &&
+			f >= float64(math.MinInt64) && f < 9223372036854775808.0 {
+			return int(mixStage2Hash(typedInt64Hash(int64(f)), depth) % uint64(numParts))
+		}
+	}
+	return int(mixStage2Hash(query.HashValue(kv), depth) % uint64(numParts))
+}
+
+func (s *streamStage2Aggregator) promoteOrSpillLocked(row []query.Value) (bool, error) {
+	if len(s.typedKeys) > 0 {
+		// Budget for BOTH tables during in-place conversion (typed stays live
+		// until promoteTypedToGenericLocked releases it).
+		singleEntryBytes := s.entryBaseBytes([]query.Value{query.Int64Value(0)})
+		expanded := int64(len(s.typedKeys)) * singleEntryBytes
+		if expanded > 0 && !s.canFitMem(s.curMem, expanded) {
+			if s.budget > 0 {
+				if err := s.spillToDiskLocked(); err != nil {
+					return true, err
+				}
+				return s.addTypedInt64(row)
+			}
+			return true, query.ErrMemoryLimitExceeded
+		}
+	}
+	s.promoteTypedToGenericLocked()
+	return false, nil
+}
+
+func (s *streamStage2Aggregator) addTypedInt64(row []query.Value) (bool, error) {
+	kv := row[s.typedKeySlot]
+	if kv.Kind != query.KindInt64 || kv.IsMicroTimestamp() {
+		if s.inMem {
+			return s.promoteOrSpillLocked(row)
+		}
+		// Route equivalent numeric keys (e.g. Float64(1), Uint64(1)) to the
+		// exact same partition as Int64(1); preserve MicroTimestamp tags via tag=0.
+		s.keyBuf[0] = kv
+		for i, ag := range s.spec.aggs {
+			if ag.star {
+				s.argBuf[i] = query.NullValue()
+			} else {
+				s.argBuf[i] = row[s.typedArgSlots[i]]
+			}
+		}
+		p := canonicalTypedKeyPart(kv, 0, s.numParts)
+		var err error
+		s.spillScratch, err = appendStage2RawRecord(s.spillScratch[:0], s.keyBuf, s.argBuf)
+		if err != nil {
+			return true, err
+		}
+		return true, s.appendSpillRecord(p, s.spillScratch)
+	}
+	key := kv.I64
+	nAggs := len(s.typedOps)
+	for i, op := range s.typedOps {
+		if op == typedAggCountStar {
+			continue
+		}
+		av := row[s.typedArgSlots[i]]
+		if !av.IsNullOrMissing() && (av.Kind != query.KindInt64 || av.IsMicroTimestamp()) {
+			if s.inMem {
+				return s.promoteOrSpillLocked(row)
+			}
+			// Route generic tag=0 fallback record to the SAME typedInt64Hash partition.
+			s.keyBuf[0] = kv
+			for j, ag := range s.spec.aggs {
+				if ag.star {
+					s.argBuf[j] = query.NullValue()
+				} else {
+					s.argBuf[j] = row[s.typedArgSlots[j]]
+				}
+			}
+			p := int(mixStage2Hash(typedInt64Hash(key), 0) % uint64(s.numParts))
+			var err error
+			s.spillScratch, err = appendStage2RawRecord(s.spillScratch[:0], s.keyBuf, s.argBuf)
+			if err != nil {
+				return true, err
+			}
+			return true, s.appendSpillRecord(p, s.spillScratch)
+		}
+	}
+
+	if !s.inMem {
+		p := int(mixStage2Hash(typedInt64Hash(key), 0) % uint64(s.numParts))
+		s.spillScratch = appendTypedRawRecord(s.spillScratch[:0], key, s.typedOps, s.typedArgSlots, row)
+		return true, s.appendSpillRecord(p, s.spillScratch)
+	}
+
+	gi, exists := s.typedIdx[key]
+	if !exists {
+		need := s.typedEntryBytes()
+		if !s.canFitMem(s.curMem, need) {
+			if s.budget > 0 && len(s.typedKeys) > 0 {
+				if err := s.spillToDiskLocked(); err != nil {
+					return true, err
+				}
+				p := int(mixStage2Hash(typedInt64Hash(key), 0) % uint64(s.numParts))
+				s.spillScratch = appendTypedRawRecord(s.spillScratch[:0], key, s.typedOps, s.typedArgSlots, row)
+				return true, s.appendSpillRecord(p, s.spillScratch)
+			}
+			return true, query.ErrMemoryLimitExceeded
+		}
+		gi = len(s.typedKeys)
+		s.typedIdx[key] = gi
+		s.typedKeys = append(s.typedKeys, key)
+		for i := 0; i < nAggs; i++ {
+			s.typedAggs = append(s.typedAggs, typedInt64AggState{})
+		}
+		s.curMem += need
+		s.chargeShared(need)
+	}
+	base := gi * nAggs
+	// Pre-check int64 SUM/AVG overflow BEFORE mutating any typed agg so
+	// promoting or spilling to the generic big.Int path never double-applies earlier aggs.
+	for i, op := range s.typedOps {
+		if op != typedAggSum && op != typedAggAvg {
+			continue
+		}
+		av := row[s.typedArgSlots[i]]
+		if av.IsNullOrMissing() {
+			continue
+		}
+		cur := s.typedAggs[base+i].val
+		v := av.I64
+		if (v > 0 && cur > math.MaxInt64-v) || (v < 0 && cur < math.MinInt64-v) {
+			return s.promoteOrSpillLocked(row)
+		}
+	}
+	for i, op := range s.typedOps {
+		if op == typedAggCountStar {
+			s.typedAggs[base+i].count++
+			continue
+		}
+		av := row[s.typedArgSlots[i]]
+		if av.IsNullOrMissing() {
+			continue
+		}
+		_ = s.typedAggs[base+i].add(op, av.I64)
+	}
+	return true, nil
+}
+
 func (s *streamStage2Aggregator) add(row []query.Value) error {
+	if s.typedActive {
+		if handled, err := s.addTypedInt64(row); handled || err != nil {
+			return err
+		}
+	}
 	if s.spec.compiledFilter != nil {
 		ok, err := s.spec.compiledFilter.evalBool(row)
 		if err != nil {
@@ -2335,11 +2811,48 @@ func (s *streamStage2Aggregator) add(row []query.Value) error {
 func (s *streamStage2Aggregator) spillRawCurrent() error {
 	h := query.HashValueTuple(s.keyBuf)
 	p := int(mixStage2Hash(h, 0) % uint64(s.numParts))
-	rec, err := appendStage2RawRecord(nil, s.keyBuf, s.argBuf)
+	var err error
+	s.spillScratch, err = appendStage2RawRecord(s.spillScratch[:0], s.keyBuf, s.argBuf)
 	if err != nil {
 		return err
 	}
-	return s.appendSpillRecord(p, rec)
+	return s.appendSpillRecord(p, s.spillScratch)
+}
+
+func (s *streamStage2Aggregator) emitTypedEntry(key int64, aggs []typedInt64AggState) error {
+	nAggs := len(s.typedOps)
+	if len(s.emitGrpRow) != 1+nAggs {
+		s.emitGrpRow = make([]query.Value, 1+nAggs)
+	}
+	grpRow := s.emitGrpRow
+	grpRow[0] = query.Int64Value(key)
+	for i, op := range s.typedOps {
+		grpRow[1+i] = aggs[i].result(op)
+	}
+	if s.havingExpr != nil {
+		ok, err := s.havingExpr.evalBool(grpRow)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+	}
+	if s.emitGroup != nil {
+		return s.emitGroup(grpRow)
+	}
+	if len(s.emitOutRow) != len(s.projExprs) {
+		s.emitOutRow = make([]query.Value, len(s.projExprs))
+	}
+	outRow := s.emitOutRow
+	for i, pe := range s.projExprs {
+		v, err := pe.eval(grpRow)
+		if err != nil {
+			return err
+		}
+		outRow[i] = v
+	}
+	return s.emit(outRow)
 }
 
 func (s *streamStage2Aggregator) emitEntry(g *streamStage2Entry) error {
@@ -2701,6 +3214,20 @@ func newSpillableTerminalBranch(
 
 func (s *streamStage2Aggregator) finish() error {
 	if s.inMem {
+		if s.typedActive {
+			nAggs := len(s.typedOps)
+			for i, k := range s.typedKeys {
+				if i&1023 == 0 {
+					if err := s.ctx.Err(); err != nil {
+						return err
+					}
+				}
+				if err := s.emitTypedEntry(k, s.typedAggs[i*nAggs:(i+1)*nAggs]); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		if len(s.groups) == 0 && len(s.spec.compiledKeys) == 0 {
 			accs := make([]windowAggAcc, len(s.spec.aggs))
 			for i, ag := range s.spec.aggs {
@@ -2734,6 +3261,7 @@ func (s *streamStage2Aggregator) finish() error {
 	}
 	s.partBufs = nil
 	s.partRecs = nil
+	s.spillScratch = nil
 	if s.partMem > 0 {
 		s.spillCur.Add(-s.partMem)
 		s.releaseShared(s.partMem)
@@ -2746,15 +3274,166 @@ func (s *streamStage2Aggregator) finish() error {
 		return err
 	}
 
+	var nonEmpty []int
 	for p := 0; p < s.numParts; p++ {
-		if s.spill.PartitionRecCount(p) == 0 {
-			continue
+		if s.spill.PartitionRecCount(p) > 0 {
+			nonEmpty = append(nonEmpty, p)
+		}
+	}
+	for _, p := range nonEmpty {
+		if s.typedActive {
+			ks, ag, memUsed, fb, err := s.replayTypedPartitionOnly(s.spill, p, s.budget, true)
+			if err != nil {
+				if memUsed > 0 {
+					s.releaseShared(memUsed)
+				}
+				return err
+			}
+			if !fb {
+				s.spill.ReleasePartition(p)
+				nAggs := len(s.typedOps)
+				for gi, k := range ks {
+					if gi&1023 == 0 {
+						if err := s.ctx.Err(); err != nil {
+							if memUsed > 0 {
+								s.releaseShared(memUsed)
+							}
+							return err
+						}
+					}
+					if err := s.emitTypedEntry(k, ag[gi*nAggs:(gi+1)*nAggs]); err != nil {
+						if memUsed > 0 {
+							s.releaseShared(memUsed)
+						}
+						return err
+					}
+				}
+				if memUsed > 0 {
+					s.releaseShared(memUsed)
+				}
+				continue
+			}
+			if memUsed > 0 {
+				s.releaseShared(memUsed)
+			}
 		}
 		if err := s.replayPartition(s.spill, p, 0); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+var errTypedReplayFallback = errors.New("typed replay fallback")
+
+// replayTypedPartitionOnly decodes fixed-width typed int64 spill records (tag 2/3)
+// with zero per-row heap allocations. Returns fallback=true if a generic tag (0/1),
+// int64 overflow, or budget ceiling is encountered so the caller replays via the
+// full recursive generic/sub-splitting replayPartition path.
+func (s *streamStage2Aggregator) replayTypedPartitionOnly(
+	store *queryspill.Store,
+	partIdx int,
+	memCap int64,
+	trackShared bool,
+) ([]int64, []typedInt64AggState, int64, bool, error) {
+	if err := s.ctx.Err(); err != nil {
+		return nil, nil, 0, false, err
+	}
+	nAggs := len(s.typedOps)
+	entryBytes := s.typedEntryBytes()
+	tIdx := make(map[int64]int)
+	var tKeys []int64
+	var tAggs []typedInt64AggState
+	var memUsed int64
+	var readScratch []byte
+	err := store.ForEachChunk(s.ctx, partIdx, &readScratch, func(chunk []byte, recs int) error {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		pos := 0
+		for r := 0; r < recs; r++ {
+			if pos >= len(chunk) {
+				return fmt.Errorf("queryspill: truncated typed stage2 record")
+			}
+			tag := chunk[pos]
+			pos++
+			if tag != streamOuterSpillRecTypedRaw && tag != streamOuterSpillRecTypedPart {
+				return errTypedReplayFallback
+			}
+			if pos+8 > len(chunk) {
+				return fmt.Errorf("queryspill: truncated typed stage2 key")
+			}
+			key := int64(binary.LittleEndian.Uint64(chunk[pos : pos+8]))
+			pos += 8
+			gi, exists := tIdx[key]
+			if !exists {
+				fits := memCap <= 0 || memUsed+entryBytes <= memCap
+				if fits && trackShared {
+					fits = s.canFitMem(memUsed, entryBytes)
+				}
+				if !fits {
+					return errTypedReplayFallback
+				}
+				gi = len(tKeys)
+				tIdx[key] = gi
+				tKeys = append(tKeys, key)
+				for i := 0; i < nAggs; i++ {
+					tAggs = append(tAggs, typedInt64AggState{})
+				}
+				memUsed += entryBytes
+				if trackShared {
+					s.chargeShared(entryBytes)
+				}
+			}
+			base := gi * nAggs
+			if tag == streamOuterSpillRecTypedRaw {
+				if pos >= len(chunk) {
+					return fmt.Errorf("queryspill: truncated typed stage2 null mask")
+				}
+				nullMask := chunk[pos]
+				pos++
+				for ai, op := range s.typedOps {
+					if op == typedAggCountStar {
+						tAggs[base+ai].count++
+						continue
+					}
+					if (nullMask & (1 << uint(ai))) != 0 {
+						continue
+					}
+					if pos+8 > len(chunk) {
+						return fmt.Errorf("queryspill: truncated typed stage2 value")
+					}
+					v := int64(binary.LittleEndian.Uint64(chunk[pos : pos+8]))
+					pos += 8
+					if tAggs[base+ai].add(op, v) {
+						return errTypedReplayFallback
+					}
+				}
+			} else {
+				for ai, op := range s.typedOps {
+					if pos+16 > len(chunk) {
+						return fmt.Errorf("queryspill: truncated typed stage2 partial")
+					}
+					st := typedInt64AggState{
+						count: int64(binary.LittleEndian.Uint64(chunk[pos : pos+8])),
+						val:   int64(binary.LittleEndian.Uint64(chunk[pos+8 : pos+16])),
+					}
+					pos += 16
+					if tAggs[base+ai].merge(op, st) {
+						return errTypedReplayFallback
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, errTypedReplayFallback) {
+		return nil, nil, memUsed, true, nil
+	}
+	if err != nil {
+		return nil, nil, memUsed, false, err
+	}
+	return tKeys, tAggs, memUsed, false, nil
 }
 
 func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partIdx int, depth int) error {
@@ -2816,6 +3495,13 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 		return nil
 	}
 
+	splitPartForKeys := func(ks []query.Value) int {
+		if s.typedActive && nKeys == 1 {
+			return canonicalTypedKeyPart(ks[0], depth+1, subParts)
+		}
+		return int(mixStage2Hash(query.HashValueTuple(ks), depth+1) % uint64(subParts))
+	}
+
 	startSubSplit := func() error {
 		subParts = s.numParts
 		subStore = queryspill.New(
@@ -2832,8 +3518,7 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 		streamOuterStage2SpillEvents.Add(1)
 		var rec []byte
 		for _, g := range groups {
-			h := query.HashValueTuple(g.keys)
-			sp := int(mixStage2Hash(h, depth+1) % uint64(subParts))
+			sp := splitPartForKeys(g.keys)
 			rec = rec[:0]
 			var err error
 			rec, err = appendStage2PartialRecord(rec, g.keys, g.accs)
@@ -2869,19 +3554,20 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 			recStart := pos
 			tag := chunk[pos]
 			pos++
-			keys := make([]query.Value, nKeys)
-			for ki := 0; ki < nKeys; ki++ {
-				v, n, err := query.DecodeStage2Value(chunk[pos:])
-				if err != nil {
-					return err
-				}
-				keys[ki] = v
-				pos += n
-			}
+			var keys []query.Value
 			var rawArgs []query.Value
 			var partAccs []windowAggAcc
 			switch tag {
 			case streamOuterSpillRecRaw:
+				keys = make([]query.Value, nKeys)
+				for ki := 0; ki < nKeys; ki++ {
+					v, n, err := query.DecodeStage2Value(chunk[pos:])
+					if err != nil {
+						return err
+					}
+					keys[ki] = v
+					pos += n
+				}
 				rawArgs = make([]query.Value, nAggs)
 				for ai := 0; ai < nAggs; ai++ {
 					v, n, err := query.DecodeStage2Value(chunk[pos:])
@@ -2892,6 +3578,15 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 					pos += n
 				}
 			case streamOuterSpillRecPart:
+				keys = make([]query.Value, nKeys)
+				for ki := 0; ki < nKeys; ki++ {
+					v, n, err := query.DecodeStage2Value(chunk[pos:])
+					if err != nil {
+						return err
+					}
+					keys[ki] = v
+					pos += n
+				}
 				partAccs = make([]windowAggAcc, nAggs)
 				for ai := 0; ai < nAggs; ai++ {
 					acc, n, err := decodeStage2AggAcc(chunk[pos:], s.spec.aggs[ai].op, s.spec.aggs[ai].star)
@@ -2901,14 +3596,63 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 					partAccs[ai] = acc
 					pos += n
 				}
+			case streamOuterSpillRecTypedRaw:
+				if pos+9 > len(chunk) || nKeys != 1 {
+					return fmt.Errorf("queryspill: truncated typed raw stage2 record")
+				}
+				k := int64(binary.LittleEndian.Uint64(chunk[pos : pos+8]))
+				pos += 8
+				nullMask := chunk[pos]
+				pos++
+				keys = []query.Value{query.Int64Value(k)}
+				rawArgs = make([]query.Value, nAggs)
+				for ai, ag := range s.spec.aggs {
+					if ag.star || (nullMask&(1<<uint(ai))) != 0 {
+						rawArgs[ai] = query.NullValue()
+						continue
+					}
+					if pos+8 > len(chunk) {
+						return fmt.Errorf("queryspill: truncated typed raw stage2 value")
+					}
+					v := int64(binary.LittleEndian.Uint64(chunk[pos : pos+8]))
+					pos += 8
+					rawArgs[ai] = query.Int64Value(v)
+				}
+				tag = streamOuterSpillRecRaw
+			case streamOuterSpillRecTypedPart:
+				if pos+8 > len(chunk) || nKeys != 1 {
+					return fmt.Errorf("queryspill: truncated typed partial stage2 record")
+				}
+				k := int64(binary.LittleEndian.Uint64(chunk[pos : pos+8]))
+				pos += 8
+				keys = []query.Value{query.Int64Value(k)}
+				partAccs = make([]windowAggAcc, nAggs)
+				for ai, ag := range s.spec.aggs {
+					if pos+16 > len(chunk) {
+						return fmt.Errorf("queryspill: truncated typed partial stage2 value")
+					}
+					cnt := int64(binary.LittleEndian.Uint64(chunk[pos : pos+8]))
+					val := int64(binary.LittleEndian.Uint64(chunk[pos+8 : pos+16]))
+					pos += 16
+					acc := windowAggAcc{op: ag.op, star: ag.star, count: cnt}
+					if ag.op == "SUM" || ag.op == "AVG" {
+						acc.sumInt = val
+					} else if ag.op == "MIN" && cnt > 0 {
+						acc.hasMin = true
+						acc.minVal = query.Int64Value(val)
+					} else if ag.op == "MAX" && cnt > 0 {
+						acc.hasMax = true
+						acc.maxVal = query.Int64Value(val)
+					}
+					partAccs[ai] = acc
+				}
+				tag = streamOuterSpillRecPart
 			default:
 				return fmt.Errorf("queryspill: unknown stage2 record tag %d", tag)
 			}
 
 			if splitting {
-				h := query.HashValueTuple(keys)
-				sp := int(mixStage2Hash(h, depth+1) % uint64(subParts))
-				if err := flushSubBuf(sp, chunk[recStart:pos]); err != nil {
+				if err := flushSubBuf(splitPartForKeys(keys), chunk[recStart:pos]); err != nil {
 					return err
 				}
 				continue
@@ -2937,8 +3681,7 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 					if err := startSubSplit(); err != nil {
 						return err
 					}
-					sp := int(mixStage2Hash(h, depth+1) % uint64(subParts))
-					if err := flushSubBuf(sp, chunk[recStart:pos]); err != nil {
+					if err := flushSubBuf(splitPartForKeys(keys), chunk[recStart:pos]); err != nil {
 						return err
 					}
 					continue
@@ -2967,8 +3710,7 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 						if err := startSubSplit(); err != nil {
 							return err
 						}
-						sp := int(mixStage2Hash(h, depth+1) % uint64(subParts))
-						if err := flushSubBuf(sp, chunk[recStart:pos]); err != nil {
+						if err := flushSubBuf(splitPartForKeys(keys), chunk[recStart:pos]); err != nil {
 							return err
 						}
 						continue
@@ -3000,8 +3742,7 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 						if err := startSubSplit(); err != nil {
 							return err
 						}
-						sp := int(mixStage2Hash(h, depth+1) % uint64(subParts))
-						if err := flushSubBuf(sp, chunk[recStart:pos]); err != nil {
+						if err := flushSubBuf(splitPartForKeys(keys), chunk[recStart:pos]); err != nil {
 							return err
 						}
 						continue

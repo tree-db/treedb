@@ -1159,4 +1159,29 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 			t.Fatalf("expected ErrUnsupportedSQL for correlated NOT EXISTS with LIMIT 0, got %v", err)
 		}
 	})
+
+	// Codex P1: semijoin IN pushdown must not collapse nested paths like
+	// p.payload.id onto an unrelated top-level column "id".
+	t.Run("nested_path_semijoin_pushdown_not_misbound", func(t *testing.T) {
+		cb1b6ExecMust(t, refDB, `CREATE TABLE cb1b6_nested_docs (id BIGINT NOT NULL, payload JSONB)`)
+		cb1b6ExecMust(t, refDB, `INSERT INTO cb1b6_nested_docs (_id, id, payload) VALUES ('1', 99, '{"id":1}'), ('2', 1, '{"id":99}')`)
+
+		qLeftNested := `WITH c AS (SELECT 1 AS id)
+			SELECT p.id
+			FROM cb1b6_nested_docs p
+			INNER JOIN c ON p.payload.id = c.id`
+		gotLeft := cb1b6QueryRows(t, tightDB, qLeftNested)
+		if len(gotLeft) != 1 || gotLeft[0][0] != int64(99) {
+			t.Fatalf("nested left path join: got %v, want [[99]]", gotLeft)
+		}
+
+		qRightNested := `WITH c AS (SELECT id, payload FROM cb1b6_nested_docs WHERE id = 99)
+			SELECT p.id
+			FROM cb1b6_nested_docs p
+			INNER JOIN c ON p.id = c.payload.id`
+		gotRight := cb1b6QueryRows(t, tightDB, qRightNested)
+		if len(gotRight) != 1 || gotRight[0][0] != int64(1) {
+			t.Fatalf("nested right path join: got %v, want [[1]]", gotRight)
+		}
+	})
 }

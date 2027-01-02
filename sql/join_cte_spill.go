@@ -3316,6 +3316,39 @@ func joinMatchesIdentPref(id *IdentExpr, alias, table string) bool {
 	return false
 }
 
+// joinFlatColumnName extracts the top-level column name from id only when id
+// refers directly to a flat column of (alias, table) without nested JSON/struct
+// field segments (for example, p.payload.id is rejected instead of collapsing
+// to "id").
+func joinFlatColumnName(id *IdentExpr, alias, table string) (string, bool) {
+	if id == nil || len(id.Parts) == 0 {
+		return "", false
+	}
+	switch len(id.Parts) {
+	case 1:
+		return id.Parts[0], id.Parts[0] != ""
+	case 2:
+		if sourceMatchesQualifier(id.Parts[0], alias, table) {
+			return id.Parts[1], id.Parts[1] != ""
+		}
+		return "", false
+	case 3:
+		allowTableQual := alias == "" || alias == table || (strings.Contains(table, ".") && alias == bareTableQualifier(table))
+		if !allowTableQual || table == "" {
+			return "", false
+		}
+		if strings.Contains(table, ".") && id.Parts[0]+"."+id.Parts[1] == table {
+			return id.Parts[2], id.Parts[2] != ""
+		}
+		if !strings.Contains(table, ".") && strings.EqualFold(id.Parts[0], "public") && id.Parts[1] == table {
+			return id.Parts[2], id.Parts[2] != ""
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
 // --- Entry Point Called from evalSelectWithModeHint ---
 
 func (ec *extendedExecCtx) tryExecSpillOrPushdownJoinSelect(
@@ -3838,7 +3871,11 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 		} else {
 			pID, bID = p.rightID, p.leftID
 		}
-		pColName := pID.Parts[len(pID.Parts)-1]
+		pColName, okFlat := joinFlatColumnName(pID, physAlias, physTable)
+		if !okFlat {
+			rollbackBuildBudget()
+			return nil, false, nil
+		}
 		f, okCol := lookupPhysCol(pColName)
 		if !okCol || !addPhysCol(f.Name) {
 			rollbackBuildBudget()
@@ -6913,9 +6950,10 @@ func (ec *extendedExecCtx) buildSmallSideSemiJoinPushdown(stmt *SelectStmt, from
 	if rightAlias == "" {
 		rightAlias = j.Table
 	}
+	cteView := cteTbl.cloneWithAlias(rightAlias, j.Table)
 	isL := func(id *IdentExpr) bool { return joinMatchesIdentPref(id, fromAlias, stmt.From.Name) }
 	isR := func(id *IdentExpr) bool { return joinMatchesIdentPref(id, rightAlias, j.Table) }
-	rHas := func(id *IdentExpr) bool { _, sub, ok := cteTbl.resolveIdent(id); return ok && sub == "" }
+	rHas := func(id *IdentExpr) bool { _, sub, ok := cteView.resolveIdent(id); return ok && sub == "" }
 
 	col, err := ec.mgr.OpenCollection(stmt.From.Name)
 	if err != nil {
@@ -6941,10 +6979,12 @@ func (ec *extendedExecCtx) buildSmallSideSemiJoinPushdown(stmt *SelectStmt, from
 	// Build IN predicates for all eligible equijoin columns with <= 8,192 distinct non-null keys.
 	var preds []Expr
 	for _, p := range pairs {
-		leftCol := p.leftID.Parts[len(p.leftID.Parts)-1]
-		rightCol := p.rightID.Parts[len(p.rightID.Parts)-1]
-		rightSlot, ok := cteTbl.colIndex[rightCol]
-		if !ok || rightSlot < 0 {
+		leftCol, okLeft := joinFlatColumnName(p.leftID, fromAlias, stmt.From.Name)
+		if !okLeft {
+			continue
+		}
+		rightSlot, rightSub, okRight := cteView.resolveIdent(p.rightID)
+		if !okRight || rightSub != "" || rightSlot < 0 {
 			continue
 		}
 		var wantKind query.ValueKind

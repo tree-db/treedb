@@ -15,6 +15,102 @@ func splitJoinConjuncts(e Expr, out []Expr) []Expr {
 	return append(out, e)
 }
 
+// joinEquiKeyPair identifies one leftCol = rightCol equality conjunct extracted
+// from a JOIN ON clause, oriented so leftID belongs to the left input and
+// rightID belongs to the right input.
+type joinEquiKeyPair struct {
+	leftID  *IdentExpr
+	rightID *IdentExpr
+}
+
+// extractJoinEquiKeyPairs extracts all column = column equality conjuncts
+// spanning left and right from j (handling both simple LeftField/RightField
+// joins and general AND-conjunction OnExpr clauses). Returned pairs are
+// oriented (left, right), preserve ON order, and are deduplicated by path pair.
+func extractJoinEquiKeyPairs(
+	j *JoinClause,
+	isLeftPref, isRightPref func(*IdentExpr) bool,
+	leftHas, rightHas func(*IdentExpr) bool,
+) []joinEquiKeyPair {
+	if j == nil || j.IsCross {
+		return nil
+	}
+	side := func(id *IdentExpr) int {
+		if id == nil || len(id.Parts) == 0 {
+			return 0
+		}
+		var l, r bool
+		if isLeftPref != nil {
+			l = isLeftPref(id)
+		}
+		if isRightPref != nil {
+			r = isRightPref(id)
+		}
+		if l != r {
+			if l {
+				return 1
+			}
+			return 2
+		}
+		if l && r {
+			return 0
+		}
+		if leftHas != nil && rightHas != nil {
+			inL := leftHas(id)
+			inR := rightHas(id)
+			switch {
+			case inL && !inR:
+				return 1
+			case inR && !inL:
+				return 2
+			}
+		}
+		return 0
+	}
+
+	var pairs []joinEquiKeyPair
+	var seen map[string]struct{}
+	addPair := func(li, ri *IdentExpr) {
+		if li == nil || ri == nil || li.Path() == "" || ri.Path() == "" {
+			return
+		}
+		ls, rs := side(li), side(ri)
+		if ls == 2 && rs == 1 {
+			li, ri = ri, li
+		} else if ls != 1 || rs != 2 {
+			return
+		}
+		key := li.Path() + "\x00" + ri.Path()
+		if seen == nil {
+			seen = make(map[string]struct{}, 4)
+		}
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		pairs = append(pairs, joinEquiKeyPair{leftID: li, rightID: ri})
+	}
+
+	if j.OnExpr == nil {
+		li, ri := j.equalityKeys()
+		addPair(li, ri)
+		return pairs
+	}
+	for _, c := range splitJoinConjuncts(j.OnExpr, nil) {
+		be, ok := c.(*BinaryExpr)
+		if !ok || be.Op != query.OpEq {
+			continue
+		}
+		li, lok := be.Left.(*IdentExpr)
+		ri, rok := be.Right.(*IdentExpr)
+		if !lok || !rok {
+			continue
+		}
+		addPair(li, ri)
+	}
+	return pairs
+}
+
 // execMemJoinOnExpr executes an INNER/LEFT/RIGHT/FULL join whose ON clause is a
 // general boolean expression. When one AND-conjunct is a column = column
 // equality spanning both inputs it is used as a hash key to prune candidate

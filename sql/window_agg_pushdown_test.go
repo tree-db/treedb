@@ -1072,3 +1072,21 @@ func TestWindowAggPushdown_ReviewFixes_P1_P2(t *testing.T) {
 		}
 	})
 }
+
+func TestWindowAggPushdown_ExactQuotedOrderByAlias(t *testing.T) {
+	db, cleanup := openRNTopKTestDB(t)
+	defer cleanup()
+
+	execRNMust(t, db, `CREATE TABLE wap_case (k INT)`)
+	execRNMust(t, db, `INSERT INTO wap_case VALUES (1), (1), (1), (10), (20)`)
+
+	q := `SELECT k AS "Key", COUNT(*) AS "key", ROW_NUMBER() OVER (ORDER BY k ASC) AS rn
+		FROM wap_case
+		GROUP BY k
+		ORDER BY "Key" DESC`
+	got := execRowNumberQueryRows(t, db, q)
+	// Sorting by "Key" (k) DESC yields [20, 10, 1], NOT [1, 20, 10] (COUNT(*) DESC).
+	if len(got) != 3 || got[0][0] != int64(20) || got[1][0] != int64(10) || got[2][0] != int64(1) {
+		t.Fatalf(`ORDER BY "Key" DESC mismatch: got %v, want first column [20, 10, 1]`, got)
+	}
+}

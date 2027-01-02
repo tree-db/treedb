@@ -248,12 +248,15 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 		}
 	}
 
-	// Build explicit SELECT alias map (lowercase -> exact declared casing) for
-	// ORDER BY alias preservation across mixed-case identifiers.
+	// Build explicit SELECT alias maps:
+	// - explicitSelAliases (lowercase -> exact) for conservative HAVING bail-out.
+	// - exactSelAliasCounts (exact -> count) so ORDER BY never collides "Key" vs "key".
 	explicitSelAliases := make(map[string]string, len(stmt.Select))
+	exactSelAliasCounts := make(map[string]int, len(stmt.Select))
 	for _, item := range stmt.Select {
 		if item.Alias != "" {
 			explicitSelAliases[strings.ToLower(item.Alias)] = item.Alias
+			exactSelAliasCounts[item.Alias]++
 		}
 	}
 
@@ -525,11 +528,13 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 			continue
 		}
 		if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 {
-			if exactAlias, found := explicitSelAliases[strings.ToLower(id.Parts[0])]; found {
-				// Preserve bare ORDER BY references to explicit SELECT aliases
-				// using the exact declared casing.
-				outerOrderBy[i].Expr = &IdentExpr{Parts: []string{exactAlias}}
+			if cnt := exactSelAliasCounts[id.Parts[0]]; cnt == 1 {
+				// Preserve unambiguous exact explicit SELECT aliases without
+				// case-folding collisions (e.g. "Key" vs "key").
+				outerOrderBy[i].Expr = &IdentExpr{Parts: []string{id.Parts[0]}}
 				continue
+			} else if cnt > 1 {
+				return nil, false, nil
 			}
 		}
 		ro, ok := rewritePostGroup(ob.Expr)

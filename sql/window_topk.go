@@ -377,13 +377,15 @@ func countCTERefsInSelect(stmt *SelectStmt, name string) int {
 
 // rnIdentMatchesWithMode reports whether e resolves via outerSchema.resolveIdentParts
 // directly to the exact window slot rnIdx with no JSON sub-path. When allowBare
-// is false (JOIN queries), unqualified identifiers are rejected fail-closed.
+// is false (JOIN queries), require a direct two-part alias.col reference so
+// neither unqualified names nor 3+-part paths (e.g. public.r.rn) can alias a
+// joined source column.
 func rnIdentMatchesWithMode(e Expr, outerSchema *memTable, rnIdx int, allowBare bool) bool {
 	id, ok := e.(*IdentExpr)
 	if !ok || outerSchema == nil || rnIdx < 0 {
 		return false
 	}
-	if len(id.Parts) == 1 && !allowBare {
+	if !allowBare && len(id.Parts) != 2 {
 		return false
 	}
 	slot, subParts, found := outerSchema.resolveIdentParts(id)

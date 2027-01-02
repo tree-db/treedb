@@ -599,6 +599,24 @@ func TestRowNumberTopK_LateralJoinBarrier(t *testing.T) {
 			}
 		})
 	}
+
+	// 3-part path public.r.rn in a JOIN must not be matched as the CTE rank slot.
+	threePartQ := `WITH ranked AS (
+		SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn
+		FROM rn_lat
+	)
+	SELECT r.id
+	FROM ranked r
+	INNER JOIN rn_lat public ON public.id = r.id
+	WHERE public.r.rn <= 1`
+	tpParsed, err := Parse(threePartQ)
+	if err != nil {
+		t.Fatalf("Parse three-part query: %v", err)
+	}
+	tpStmt := tpParsed.(*SelectStmt)
+	if _, matched := matchSingleRowNumberCTE(tpStmt, len(tpStmt.With)-1, nil); matched {
+		t.Fatalf("matchSingleRowNumberCTE unexpectedly matched 3-part public.r.rn in JOIN")
+	}
 }
 
 func TestRowNumberTopK_BoundedMemoryParityAndTieBreak(t *testing.T) {

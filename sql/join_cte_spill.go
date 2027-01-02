@@ -1375,10 +1375,6 @@ func selectHasWindowExprs(stmt *SelectStmt) bool {
 	return exprContainsWindow(stmt.Where) || exprContainsWindow(stmt.Having)
 }
 
-func exprHasAnySubquery(e Expr) bool {
-	return exprHasSubquery(e) || exprHasInSubquery(e)
-}
-
 func selectHasSubqueryExprs(stmt *SelectStmt) bool {
 	if stmt == nil {
 		return false

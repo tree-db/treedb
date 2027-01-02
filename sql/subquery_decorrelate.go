@@ -3228,6 +3228,9 @@ func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, out
 		origName  string
 	)
 	if stmt.From.Subquery != nil && stmt.From.Name == "" {
+		if stmt.From.Alias == "" {
+			return nil, false, nil
+		}
 		// Only intercept derived tables whose WHERE has a correlated EXISTS/NOT EXISTS.
 		if !exprHasExists(stmt.Where) {
 			return nil, false, nil
@@ -3706,16 +3709,25 @@ func (ec *extendedExecCtx) cb1b5TryDecorrelateWithOuterDomain(
 	}
 
 	origCtx := ec.ctx
-	if len(domain.byCol) > 0 {
-		ec.ctx = cb1b5WithOuterDomain(origCtx, domain)
+	runWithDomain := func(fn func()) {
+		if len(domain.byCol) > 0 {
+			ec.ctx = cb1b5WithOuterDomain(origCtx, domain)
+			defer func() { ec.ctx = origCtx }()
+		}
+		fn()
 	}
-	defer func() { ec.ctx = origCtx }()
 
 	// Pass 4: Decorrelate sibling correlated scalar agg (q031) and EXISTS (q092).
 	for i, conj := range workConjs {
 		if bin, ok := conj.(*BinaryExpr); ok && bin.Op == query.OpEq {
 			if sub, okL := bin.Left.(*SubqueryExpr); okL && !exprHasSubquery(bin.Right) && cb1b5IsCorrScalarAgg(sub) {
-				dec, dErr := ec.decorrelateScalarAggSubquery(sub, curScope)
+				var (
+					dec  Expr
+					dErr error
+				)
+				runWithDomain(func() {
+					dec, dErr = ec.decorrelateScalarAggSubquery(sub, curScope)
+				})
 				if dErr != nil {
 					if errors.Is(dErr, ErrUnsupportedSQL) {
 						return nil, nil, false, false, nil
@@ -3732,7 +3744,13 @@ func (ec *extendedExecCtx) cb1b5TryDecorrelateWithOuterDomain(
 				continue
 			}
 			if sub, okR := bin.Right.(*SubqueryExpr); okR && !exprHasSubquery(bin.Left) && cb1b5IsCorrScalarAgg(sub) {
-				dec, dErr := ec.decorrelateScalarAggSubquery(sub, curScope)
+				var (
+					dec  Expr
+					dErr error
+				)
+				runWithDomain(func() {
+					dec, dErr = ec.decorrelateScalarAggSubquery(sub, curScope)
+				})
 				if dErr != nil {
 					if errors.Is(dErr, ErrUnsupportedSQL) {
 						return nil, nil, false, false, nil
@@ -3750,6 +3768,7 @@ func (ec *extendedExecCtx) cb1b5TryDecorrelateWithOuterDomain(
 			}
 		}
 		if ex, ok := conj.(*ExistsExpr); ok {
+			_, _, _, isCorrExists := ec.cb1b5ExtractPureExistsCorrelation(ex, curScope)
 			if io, ic, oc, okCorr := ec.cb1b5ExtractPureExistsCorrelation(ex, curScope); okCorr {
 				// Under a spill-eligible budget with selective pure outer filters,
 				// check if a queryspill-backed semi/anti-join avoids materializing
@@ -3826,7 +3845,17 @@ func (ec *extendedExecCtx) cb1b5TryDecorrelateWithOuterDomain(
 					}
 				}
 			}
-			resolved, rErr := ec.resolveExistsSubqueryWithMode(ex, curScope, true, outerUUIDCol)
+			var (
+				resolved Expr
+				rErr     error
+			)
+			if isCorrExists {
+				runWithDomain(func() {
+					resolved, rErr = ec.resolveExistsSubqueryWithMode(ex, curScope, true, outerUUIDCol)
+				})
+			} else {
+				resolved, rErr = ec.resolveExistsSubqueryWithMode(ex, curScope, true, outerUUIDCol)
+			}
 			if rErr != nil {
 				if errors.Is(rErr, ErrUnsupportedSQL) {
 					return nil, nil, false, false, nil

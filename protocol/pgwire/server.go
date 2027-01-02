@@ -1712,6 +1712,12 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 		chargedMaxMem int64
 		flushed       bool
 	)
+	requestedMaxMem := c.srv.cfg.MaxMemoryBytes
+	if raw, ok := c.session["max_memory_bytes"]; ok && !strings.EqualFold(strings.TrimSpace(raw), "default") {
+		if parsed, pErr := parseSessionMemoryBytes(raw); pErr == nil && parsed > 0 {
+			requestedMaxMem = parsed
+		}
+	}
 	for {
 		if rel, err, ok = c.srv.admission.tryAcquire(ctx); !ok && err == nil {
 			if !flushed {
@@ -1725,13 +1731,14 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 		if err != nil || rel == nil {
 			return rel, err, nil
 		}
-		waitCh := c.srv.admission.pressureWaitCh()
-		grantedMaxMem, chargedMaxMem, ok = c.srv.admission.tryReserveQueryBudget(c.srv.cfg.MaxMemoryBytes)
+		waitCh := c.srv.admission.poolWaitCh()
+		grantedMaxMem, chargedMaxMem, ok = c.srv.admission.tryReserveQueryBudget(requestedMaxMem)
 		if ok {
 			break
 		}
 		// Shared query memory pool is currently exhausted; release the permit
-		// and wait until another query releases its reservation (or ctx cancels).
+		// and wait on poolWaitCh (never woken by our own permit release) until
+		// another query releases its reservation or ctx cancels.
 		rel()
 		if !flushed {
 			if wErr := c.flushBufferedReplies(); wErr != nil {
@@ -4255,16 +4262,29 @@ func (c *connHandler) lookupSessionParam(param string) (string, bool) {
 		}
 		return "off", true
 	case "max_memory_bytes":
+		if granted := c.admittedQueryMaxMem.Load(); granted > 0 {
+			if v, ok := c.session[param]; ok && !strings.EqualFold(strings.TrimSpace(v), "default") {
+				if parsed, pErr := parseSessionMemoryBytes(v); pErr == nil && parsed > 0 && parsed <= granted {
+					return v, true
+				}
+			}
+			return strconv.FormatInt(granted, 10), true
+		}
 		if v, ok := c.session[param]; ok && !strings.EqualFold(strings.TrimSpace(v), "default") {
 			return v, true
-		}
-		if granted := c.admittedQueryMaxMem.Load(); granted > 0 && c.srv != nil && granted < c.srv.cfg.MaxMemoryBytes {
-			return strconv.FormatInt(granted, 10), true
 		}
 		return "", false
 	}
 	v, ok := c.session[param]
 	return v, ok
+}
+
+func parseSessionMemoryBytes(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, strconv.ErrSyntax
+	}
+	return strconv.ParseInt(s, 10, 64)
 }
 
 func (c *connHandler) findSessionKey(key string) (actualKey, val string, found bool) {

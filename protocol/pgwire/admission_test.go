@@ -2225,10 +2225,15 @@ func TestPGWire_ProcessSharedQueryBudget_ScalesUnder4ParallelWorkers(t *testing.
 		t.Fatalf("expected non-starved staggered worker budgets >= 2 GiB, got b2=%d b3=%d b4=%d", b2, b3, b4)
 	}
 
-	// Explicit session SET max_memory_bytes always takes precedence.
+	// Explicit session SET max_memory_bytes below grant takes precedence;
+	// explicit session SET above grant cannot exceed the admitted reservation.
 	c1.session["max_memory_bytes"] = "1048576"
 	if v, ok := c1.lookupSessionParam("max_memory_bytes"); !ok || v != "1048576" {
-		t.Fatalf("explicit session override got (%q, %v), want (\"1048576\", true)", v, ok)
+		t.Fatalf("explicit session override below grant got (%q, %v), want (\"1048576\", true)", v, ok)
+	}
+	c1.session["max_memory_bytes"] = strconv.FormatInt(baseMaxMem*2, 10)
+	if v, ok := c1.lookupSessionParam("max_memory_bytes"); !ok || v != strconv.FormatInt(baseMaxMem, 10) {
+		t.Fatalf("explicit session override above grant got (%q, %v), want clamped %d", v, ok, baseMaxMem)
 	}
 	delete(c1.session, "max_memory_bytes")
 
@@ -2298,13 +2303,14 @@ func TestPGWire_ProcessSharedQueryBudget_ScalesUnder4ParallelWorkers(t *testing.
 	}
 	// Release t1 -> t2 wakes and receives the full 4 GiB pool (ignoring DEFAULT override).
 	tRel1()
-	cancelWait()
 	select {
 	case got := <-t2Done:
+		cancelWait()
 		if got != 4*GiB {
 			t.Fatalf("t2 budget after wait = %d, want %d (DEFAULT ignored)", got, 4*GiB)
 		}
 	case <-time.After(2 * time.Second):
+		cancelWait()
 		t.Fatal("t2 did not wake after t1 released pool")
 	}
 }

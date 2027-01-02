@@ -327,6 +327,7 @@ type queryAdmissionGate struct {
 	poolMu                 sync.Mutex
 	reservedBytes          int64
 	reservedCount          int64
+	poolNotify             chan struct{}
 	pressureReclaimer      *smallHostPressureReclaimer
 	oomPressureSeq         atomic.Uint64
 	oomHandledSeq          atomic.Uint64
@@ -367,6 +368,7 @@ func newQueryAdmissionGateWithPool(limit int, sharedPoolBytes int64) *queryAdmis
 	return &queryAdmissionGate{
 		sem:               make(chan struct{}, limit),
 		sharedPoolBytes:   sharedPoolBytes,
+		poolNotify:        make(chan struct{}),
 		pressureReclaimer: newSmallHostPressureReclaimer(),
 		pressureNotify:    make(chan struct{}),
 	}
@@ -433,8 +435,23 @@ func (g *queryAdmissionGate) releaseQueryBudget(charged int64) {
 	if g.reservedCount == 0 {
 		g.reservedBytes = 0
 	}
+	ch := g.poolNotify
+	g.poolNotify = make(chan struct{})
 	g.poolMu.Unlock()
-	g.notifyPressureChange()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+func (g *queryAdmissionGate) poolWaitCh() <-chan struct{} {
+	g.poolMu.Lock()
+	ch := g.poolNotify
+	if ch == nil {
+		ch = make(chan struct{})
+		g.poolNotify = ch
+	}
+	g.poolMu.Unlock()
+	return ch
 }
 
 // effectiveMaxMemoryBytes reports the budget a newly admitted query would

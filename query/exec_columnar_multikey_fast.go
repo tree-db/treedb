@@ -1476,14 +1476,6 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 		}
 	}
 
-	if cb1b11SC != nil {
-		for slot := range cb1b11SC.preProjUsed {
-			if preProjReferenced != nil {
-				preProjReferenced[slot] = true
-			}
-		}
-	}
-
 	// Ensure any unreferenced PreProject expressions are infallible so we never
 	// suppress a runtime evaluation error.
 	for _, pp := range cp.preProject {
@@ -7492,11 +7484,11 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	var dictReqs map[string]collections.ProjectedDictRequirement
 	if cp.filterExpr != nil {
 		fastFilter, hasFastFilter = compileColumnarFastFilter(cp.filterExpr)
-		if hasFastFilter && maxScan > 0 && !cb1b11ForceDisable.Load() && cp.opts.NullSemantics == NullSemanticsSQL {
+		if hasFastFilter && maxScan > 0 && cp.opts.NullSemantics == NullSemanticsSQL {
 			// Under MaxScanDocs > 0, validate schema compatibility of fastFilter up front
 			// so mixed-type predicates (e.g. double_col = 1) demote cleanly to residualConds
-			// before charging rows against maxScan.
-			if sc, sok := newCB1B11SchemaCtx(cp); sok {
+			// (or decline if PreProject is active) before charging rows against maxScan.
+			if sc, sok := newCB1B11SchemaCtxAllowPreProj(cp, true); sok {
 				for i := range fastFilter {
 					if !sc.fastPredMatchesSchema(&fastFilter[i]) {
 						hasFastFilter = false
@@ -7885,7 +7877,10 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				}
 				matched = matched[:w]
 			} else {
-				dst := ws.selRows[:0]
+				dst, serr := ws.vcols.eval.ensureSelRows(batch.Rows, maxMem, &curMem, &peakMem)
+				if serr != nil {
+					return serr
+				}
 				for r := 0; r < batch.Rows; r++ {
 					keep := true
 					for _, rc := range residualConds {
@@ -7903,7 +7898,6 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 					}
 				}
 				matched = dst
-				ws.selRows = matched[:0]
 				useMatched = true
 			}
 			rowCount = len(matched)

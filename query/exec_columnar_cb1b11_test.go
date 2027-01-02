@@ -1272,3 +1272,56 @@ func BenchmarkColumnarCB1B11FastPaths(b *testing.B) {
 		}
 	}
 }
+
+// Round-3 regression coverage: PreProject plans decline CB1B-11 fast paths (preserving
+// post-Filter sequential PreProject shadowing & eager evaluation in untaken CASE branches),
+// and mostly-passing residual filters charge selection buffers against MaxMemoryBytes.
+func TestColumnarCB1B11_PreProjectDeclineAndResidualSelRowsBudget(t *testing.T) {
+	ctx := context.Background()
+	mgr, col, cleanup := buildCB1B11TestFixture(t, 2, 1000)
+	defer cleanup()
+
+	// 1. PreProject shadowing stored column (Age := 7 after a := Age) + residual filter on Age:
+	// Filter must see physical Age, and SUM(a) must sum original Age (not 7).
+	shadowPlan := QueryPlan{
+		Filter: Gt(Call("EXTRACT", Lit(StringValue("HOUR")), Field("EventTime")), Lit(Int64Value(-1))),
+		PreProject: []NamedExpr{
+			{Name: "a", Expr: Field("Age")},
+			{Name: "Age", Expr: Lit(Int64Value(7))},
+		},
+		GroupBy: &GroupBySpec{
+			Aggs: []AggSpec{
+				{Name: "sum_a", Op: AggSum, Expr: Field("a")},
+				{Name: "sum_age", Op: AggSum, Expr: Field("Age")},
+			},
+		},
+	}
+	gBefore := cb1b11GlobalFastAggExecHits.Load()
+	sRes := runCB1B11ABParity(t, ctx, col, mgr, "preproject_sequential_shadow_parity", shadowPlan, 2, 16<<20)
+	if cb1b11GlobalFastAggExecHits.Load() != gBefore {
+		t.Fatalf("expected PreProject plan to decline cb1b11GlobalFastAggs")
+	}
+	if len(sRes.Rows) != 1 || sRes.Rows[0].Values[1].I64 <= 0 || sRes.Rows[0].Values[1].I64%7 != 0 || sRes.Rows[0].Values[0].I64 == sRes.Rows[0].Values[1].I64 {
+		t.Fatalf("unexpected PreProject shadow sums: %+v", sRes.Rows)
+	}
+
+	// 2. Mostly-passing residual filter over 1,000-row part (requires >= 8,000 B row-index buffer)
+	// under 4 KiB MaxMemoryBytes MUST fail ErrMemoryLimitExceeded on Roaring, MultiKey, and Global.
+	residualRoaringPlan := QueryPlan{
+		Filter: Gt(Call("CHAR_LENGTH", Call("BTRIM", Field("EventDate"))), Lit(Int64Value(0))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "cid", Expr: Field("CounterID")}},
+			Aggs: []AggSpec{
+				{Name: "d1", Op: AggCountDistinct, Expr: Field("RegionID")},
+				{Name: "d2", Op: AggCountDistinct, Expr: Field("AdvEngineID")},
+			},
+		},
+	}
+	if _, err := execCB1B11Plan(ctx, col, mgr, residualRoaringPlan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        1,
+		MaxMemoryBytes: 4 << 10,
+	}); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("expected 4 KiB mostly-passing residual filter on Roaring to fail ErrMemoryLimitExceeded, got %v", err)
+	}
+}

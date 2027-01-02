@@ -187,7 +187,7 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 		return roaringCountDistinctPlan{}, false
 	}
 	allowCB1B11 := !cb1b11ForceDisable.Load() && cp.opts.NullSemantics == NullSemanticsSQL
-	if !allowCB1B11 && len(cp.preProject) != 0 {
+	if len(cp.preProject) != 0 {
 		return roaringCountDistinctPlan{}, false
 	}
 	if len(cp.groupKeys) > 8 {
@@ -547,17 +547,6 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 
 	if len(plan.distinctCols) == 0 {
 		return roaringCountDistinctPlan{}, false
-	}
-	if len(cp.preProject) > 0 {
-		if sc == nil {
-			return roaringCountDistinctPlan{}, false
-		}
-		for _, pp := range cp.preProject {
-			if !sc.preProjUsed[pp.slotIdx] && !isInfallibleTopNExpr(pp.expr) {
-				return roaringCountDistinctPlan{}, false
-			}
-		}
-		needsCB1B11 = true
 	}
 	plan.virtualCols = virtualCols
 
@@ -2071,12 +2060,9 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 				}
 				matched = matched[:w]
 			} else {
-				var dst []int
-				if ws != nil {
-					if ws.selRows == nil && !tinyBudget {
-						ws.selRows = acquireSelRowsSlab(selRowsBudget)
-					}
-					dst = ws.selRows[:0]
+				dst, serr := workerVCols[workerID].eval.ensureSelRows(batch.Rows, maxMem, &usedMem, &peakMem)
+				if serr != nil {
+					return serr
 				}
 				vis := batch.Visible
 				for r := 0; r < batch.Rows; r++ {
@@ -2099,9 +2085,6 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 					}
 				}
 				matched = dst
-				if ws != nil {
-					ws.selRows = matched[:0]
-				}
 				batchHasFilter = true
 			}
 		}

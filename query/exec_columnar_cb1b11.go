@@ -282,12 +282,20 @@ type cb1b11SchemaCtx struct {
 	colNullable []bool
 	colTypes    []collections.ColumnStoreValueType
 	semantics   NullSemantics
-	preProj     map[int]*CompiledExpr
-	preProjUsed map[int]bool
 }
 
 func newCB1B11SchemaCtx(cp *CompiledPlan) (*cb1b11SchemaCtx, bool) {
+	// Require physical-only plans (len(cp.preProject) == 0): SQL queries never
+	// populate PreProject, and declining PreProject plans preserves exact post-
+	// Filter sequential PreProject assignment & eager error semantics in fallback.
+	return newCB1B11SchemaCtxAllowPreProj(cp, false)
+}
+
+func newCB1B11SchemaCtxAllowPreProj(cp *CompiledPlan, allowPreProj bool) (*cb1b11SchemaCtx, bool) {
 	if cp == nil || cp.col == nil || len(cp.columnarFields) == 0 {
+		return nil, false
+	}
+	if !allowPreProj && len(cp.preProject) != 0 {
 		return nil, false
 	}
 	cachedLayout, err := cp.col.CachedTypedStorageLayout()
@@ -316,15 +324,6 @@ func newCB1B11SchemaCtx(cp *CompiledPlan) (*cb1b11SchemaCtx, bool) {
 			types[s] = f.ValueType
 		}
 	}
-	var ppMap map[int]*CompiledExpr
-	var ppUsed map[int]bool
-	if len(cp.preProject) > 0 {
-		ppMap = make(map[int]*CompiledExpr, len(cp.preProject))
-		ppUsed = make(map[int]bool, len(cp.preProject))
-		for _, pp := range cp.preProject {
-			ppMap[pp.slotIdx] = pp.expr
-		}
-	}
 	return &cb1b11SchemaCtx{
 		numPhysCols: n,
 		colValid:    valid,
@@ -332,8 +331,6 @@ func newCB1B11SchemaCtx(cp *CompiledPlan) (*cb1b11SchemaCtx, bool) {
 		colNullable: nullable,
 		colTypes:    types,
 		semantics:   cp.opts.NullSemantics,
-		preProj:     ppMap,
-		preProjUsed: ppUsed,
 	}, true
 }
 
@@ -492,14 +489,6 @@ func (sc *cb1b11SchemaCtx) filterCompatibleZonePreds(
 func (sc *cb1b11SchemaCtx) resolveExpr(e *CompiledExpr, depth int) (*CompiledExpr, bool) {
 	if e == nil || depth > 8 {
 		return nil, false
-	}
-	if len(sc.preProj) > 0 && e.kind == ExprFieldRef && len(e.subPath) == 0 {
-		if pp, ok := sc.preProj[e.slotIdx]; ok {
-			if sc.preProjUsed != nil {
-				sc.preProjUsed[e.slotIdx] = true
-			}
-			return sc.resolveExpr(pp, depth+1)
-		}
 	}
 	return e, true
 }
@@ -1528,8 +1517,30 @@ type cb1b11DictPredMemo struct {
 }
 
 type cb1b11EvalWorker struct {
-	intMemos  []cb1b11DictIntMemo
-	predMemos []cb1b11DictPredMemo
+	intMemos     []cb1b11DictIntMemo
+	predMemos    []cb1b11DictPredMemo
+	selRows      []int
+	selRowsBytes int64
+}
+
+func (w *cb1b11EvalWorker) ensureSelRows(needCap int, maxMem int64, usedMem, peakMem *atomic.Int64) ([]int, error) {
+	if cap(w.selRows) >= needCap {
+		return w.selRows[:0], nil
+	}
+	newCap := max(needCap, cap(w.selRows)*2)
+	const intBytes = int64(8)
+	newBytes := int64(newCap) * intBytes
+	delta := newBytes - w.selRowsBytes
+	if delta > 0 && usedMem != nil && !pairHashChargeMem(usedMem, peakMem, maxMem, delta) {
+		return nil, ErrMemoryLimitExceeded
+	}
+	w.selRows = make([]int, 0, newCap)
+	actualBytes := int64(cap(w.selRows)) * intBytes
+	if usedMem != nil && actualBytes != w.selRowsBytes+delta {
+		usedMem.Add(actualBytes - (w.selRowsBytes + delta))
+	}
+	w.selRowsBytes = actualBytes
+	return w.selRows[:0], nil
 }
 
 func (w *cb1b11EvalWorker) release(usedMem *atomic.Int64) {
@@ -1555,6 +1566,11 @@ func (w *cb1b11EvalWorker) release(usedMem *atomic.Int64) {
 		w.predMemos[i].canCache = false
 	}
 	w.predMemos = w.predMemos[:0]
+	if w.selRowsBytes > 0 && usedMem != nil {
+		usedMem.Add(-w.selRowsBytes)
+		w.selRowsBytes = 0
+	}
+	w.selRows = nil
 }
 
 func (w *cb1b11EvalWorker) getOrBuildDictExtractMemo(
@@ -2727,11 +2743,6 @@ func (cp *CompiledPlan) tryExecColumnarGlobalFastAggs(
 	if !needsCB1B11 {
 		return nil, false, nil
 	}
-	for _, pp := range cp.preProject {
-		if !sc.preProjUsed[pp.slotIdx] && !isInfallibleTopNExpr(pp.expr) {
-			return nil, false, nil
-		}
-	}
 
 	if workers < 1 {
 		workers = 1
@@ -2783,7 +2794,6 @@ func (cp *CompiledPlan) tryExecColumnarGlobalFastAggs(
 		aggsBytes int64
 		hasRows   bool
 		partLUTs  columnarPartLUTCache
-		selRows   []int
 		mu        sync.Mutex
 	}
 	const (
@@ -2812,10 +2822,6 @@ func (cp *CompiledPlan) tryExecColumnarGlobalFastAggs(
 				wStates[i].aggsBytes = 0
 			}
 			wStates[i].aggs = nil
-			if wStates[i].selRows != nil {
-				releaseSelRowsSlab(wStates[i].selRows)
-				wStates[i].selRows = nil
-			}
 		}
 		if wStatesBytes > 0 {
 			usedMem.Add(-wStatesBytes)
@@ -2867,9 +2873,6 @@ func (cp *CompiledPlan) tryExecColumnarGlobalFastAggs(
 				matched = preMatched
 				useMatched = true
 			} else {
-				if ws.selRows == nil {
-					ws.selRows = acquireSelRowsSlab(0)
-				}
 				luts, order, allTrue, impossible, valid := ws.partLUTs.evalActiveLUTs(batch, fastFilter, NullSemanticsSQL)
 				if berr := ws.partLUTs.takeBudgetErr(); berr != nil {
 					return berr
@@ -2881,8 +2884,11 @@ func (cp *CompiledPlan) tryExecColumnarGlobalFastAggs(
 					return nil
 				}
 				if !allTrue {
-					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, ws.selRows[:0])
-					ws.selRows = matched[:0]
+					selBuf, serr := ws.eval.ensureSelRows(batch.Rows, maxMem, &usedMem, &peakMem)
+					if serr != nil {
+						return serr
+					}
+					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selBuf)
 					useMatched = true
 				}
 			}

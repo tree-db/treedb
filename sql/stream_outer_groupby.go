@@ -3262,6 +3262,7 @@ func (s *streamStage2Aggregator) finish() error {
 	}
 	s.partBufs = nil
 	s.partRecs = nil
+	s.spillScratch = nil
 	if s.partMem > 0 {
 		s.spillCur.Add(-s.partMem)
 		s.releaseShared(s.partMem)
@@ -3320,9 +3321,17 @@ func (s *streamStage2Aggregator) finish() error {
 					nonEmpty = nonEmpty[waveStart:]
 					break
 				}
+				// Reserve half of waveCap for concurrent spill reader buffers and
+				// downstream emit headroom so worker state + reader buffers never
+				// exceed the configured query/stage budget.
 				wave := nonEmpty[waveStart : waveStart+waveWorkers]
-				waveStart += waveWorkers
-				workerBudget := waveCap / int64(len(wave))
+				waveBase := waveStart
+				stateBudget := waveCap / 2
+				workerBudget := stateBudget / int64(len(wave))
+				if workerBudget < 512<<10 {
+					nonEmpty = nonEmpty[waveStart:]
+					break
+				}
 				waveReserve := int64(len(wave)) * workerBudget
 				s.chargeShared(waveReserve)
 				results := make([]typedPartRes, len(wave))
@@ -3358,28 +3367,80 @@ func (s *streamStage2Aggregator) finish() error {
 						s.releaseShared(delta)
 					}
 				}
+				dropFrom := func(start int) {
+					for j := start; j < len(results); j++ {
+						if results[j].err == nil && !results[j].fallback && results[j].memUsed > 0 {
+							releaseRetained(results[j].memUsed)
+						}
+						results[j] = typedPartRes{}
+					}
+				}
+				nextStart := waveBase + len(wave)
 				for i, p := range wave {
 					r := results[i]
 					if r.err != nil {
-						// Retry buffer-budget exhaustion serially; propagate real errors.
+						// Drop all unconsumed speculative results before serial retry or error return.
+						dropFrom(i)
+						releaseRetained(retainedCharge)
 						if errors.Is(r.err, query.ErrMemoryLimitExceeded) && s.ctx.Err() == nil {
-							results[i] = typedPartRes{}
-							if err := s.replayPartition(s.spill, p, 0); err != nil {
-								releaseRetained(retainedCharge)
+							// Retry typed-first with full stage budget, then generic only if needed.
+							ks, ag, mu, fb, err := s.replayTypedPartitionOnly(s.spill, p, s.budget, true)
+							if err != nil {
+								if mu > 0 {
+									s.releaseShared(mu)
+								}
 								return err
 							}
-							continue
+							if !fb {
+								s.spill.ReleasePartition(p)
+								for gi, k := range ks {
+									if gi&1023 == 0 {
+										if err := s.ctx.Err(); err != nil {
+											if mu > 0 {
+												s.releaseShared(mu)
+											}
+											return err
+										}
+									}
+									if err := s.emitTypedEntry(k, ag[gi*nAggs:(gi+1)*nAggs]); err != nil {
+										if mu > 0 {
+											s.releaseShared(mu)
+										}
+										return err
+									}
+								}
+								if mu > 0 {
+									s.releaseShared(mu)
+								}
+							} else {
+								if mu > 0 {
+									s.releaseShared(mu)
+								}
+								if err := s.replayPartition(s.spill, p, 0); err != nil {
+									return err
+								}
+							}
+							nextStart = waveBase + i + 1
+							break
 						}
-						releaseRetained(retainedCharge)
 						return r.err
 					}
 					if r.fallback {
-						results[i] = typedPartRes{}
+						// Drop all unconsumed speculative results before serial typed/generic fallback.
+						dropFrom(i)
+						releaseRetained(retainedCharge)
 						if err := s.replayPartition(s.spill, p, 0); err != nil {
-							releaseRetained(retainedCharge)
 							return err
 						}
-						continue
+						nextStart = waveBase + i + 1
+						break
+					}
+					// If emitting this partition faces tight shared headroom, discard
+					// unconsumed speculative results j > i before entering emit callbacks.
+					if i+1 < len(wave) && s.sharedBudget != nil && s.sharedBudget.limit > 0 &&
+						s.sharedBudget.limit-s.sharedBudget.used < workerBudget {
+						dropFrom(i + 1)
+						nextStart = waveBase + i + 1
 					}
 					s.spill.ReleasePartition(p)
 					for gi, k := range r.keys {
@@ -3396,8 +3457,12 @@ func (s *streamStage2Aggregator) finish() error {
 					}
 					results[i] = typedPartRes{}
 					releaseRetained(r.memUsed)
+					if nextStart == waveBase+i+1 {
+						break
+					}
 				}
 				releaseRetained(retainedCharge)
+				waveStart = nextStart
 				if waveStart >= len(nonEmpty) {
 					return nil
 				}

@@ -1376,6 +1376,38 @@ func TestCB1B12_Q015_WrappedSetOpUnwrap(t *testing.T) {
 		t.Fatalf("expected wrapped setOp with inner LIMIT to decline unwrap")
 	}
 	assertSQLRowsEqual(t, "q015_wrapped_inner_limit_decline", gotLim, memTableToAnyRows(refLim))
+
+	// Regression (Codex PRRT_kwDOWSOVKs7LSldm + treedb-autoreview HIGH):
+	// unaliased qualified column b.bucket_id in branch 1 normalizes to bucket_id
+	// so outer t.bucket_id and set-level ORDER BY bucket_id both resolve cleanly.
+	qQualUnion := `
+		WITH per_user AS (
+			SELECT UserID, COUNT(*) AS views, COUNT(DISTINCT ClientIP) AS ips
+			FROM hits
+			GROUP BY UserID
+		),
+		buckets AS (
+			SELECT CASE WHEN views <= 2 THEN 1 ELSE 2 END AS bucket_id, ips
+			FROM per_user
+		)
+		SELECT t.bucket_id, t.users
+		FROM (
+			SELECT b.bucket_id, COUNT(*) AS users FROM buckets b GROUP BY b.bucket_id
+			UNION ALL
+			SELECT 99 AS bucket_id, COUNT(*) AS users FROM buckets
+		) t
+		ORDER BY t.bucket_id ASC
+	`
+	refQual, err := runWithoutHook(t, mgr, qQualUnion, largeMem)
+	if err != nil {
+		t.Fatalf("q015 qualified union ref failed: %v", err)
+	}
+	beforeHits = streamOuterGroupByHits.Load()
+	gotQual := cb1b4QueryRows(t, tightDB, qQualUnion)
+	if streamOuterGroupByHits.Load() <= beforeHits {
+		t.Fatalf("expected streamOuterGroupByHits to increment for qualified branch-1 UNION ALL")
+	}
+	assertSQLRowsEqual(t, "q015_wrapped_qualified_union_norm", gotQual, memTableToAnyRows(refQual))
 }
 
 func TestCB1B12_Q010_TerminalBranchSpill(t *testing.T) {
@@ -1444,6 +1476,33 @@ func TestCB1B12_Q010_TerminalBranchSpill(t *testing.T) {
 		t.Fatalf("expected terminal-branch queryspill.Store spillover for q010 under 256 KiB")
 	}
 	assertSQLRowsEqual(t, "q010_terminal_branch_spill", got, memTableToAnyRows(refTbl))
+
+	// Regression (treedb-autoreview HIGH PRRT_kwDOWSOVKs7LSnAH): non-sort projection
+	// that errors only on a group excluded by LIMIT must NOT fail terminal Top-K.
+	qFallible := `
+		WITH m AS (
+			SELECT ClientIP, UserID, COUNT(*) AS hits
+			FROM q10_hits
+			GROUP BY ClientIP, UserID
+		),
+		p AS (
+			SELECT ClientIP, COUNT(*) AS users, SUM(hits) AS total_hits,
+			       mod(1, CASE WHEN ClientIP = 4499 THEN 0 ELSE 1 END) AS safe_flag
+			FROM m
+			GROUP BY ClientIP
+			ORDER BY total_hits DESC, ClientIP ASC
+			LIMIT 10
+		)
+		SELECT ClientIP, users, total_hits, safe_flag
+		FROM p
+		ORDER BY total_hits DESC, ClientIP ASC
+	`
+	refFall, err := runWithoutHook(t, mgr, qFallible, largeMem)
+	if err != nil {
+		t.Fatalf("q010 fallible excluded-row ref failed: %v", err)
+	}
+	gotFall := cb1b4QueryRows(t, tightDB, qFallible)
+	assertSQLRowsEqual(t, "q010_terminal_deferred_nonsort_proj", gotFall, memTableToAnyRows(refFall))
 }
 
 func TestCB1B12_GroupRowSink_AllocTrim(t *testing.T) {

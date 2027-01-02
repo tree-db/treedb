@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/big"
 	"reflect"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"unsafe"
@@ -109,6 +110,7 @@ type streamOuterPlan struct {
 	isSetOp         bool
 	setOpWrapSelect []SelectItem
 	setOpWrapAlias  string
+	setOpInnerStmt  *SelectStmt
 	setOpOrderBy    []OrderByItem
 	setOpLimit      Expr
 	setOpOffset     Expr
@@ -515,6 +517,9 @@ func tryEvalStreamingOuterGroupBy(
 	// Combine UNION ALL branches, reconciling column metadata left-to-right to
 	// match evalValuesSetOp (JSONB, decoded JSON, scalar types, and PG arrays).
 	lhsTbl := branchTbls[0]
+	if plan.setOpInnerStmt != nil {
+		lhsTbl = normalizeDerivedMemTable(lhsTbl, plan.setOpInnerStmt)
+	}
 	combined := newMemTable(lhsTbl.columns)
 	combined.databaseName = lhsTbl.databaseName
 	combined.populateCols = lhsTbl.populateCols
@@ -735,6 +740,7 @@ func matchStreamOuterPlan(ec *extendedExecCtx, stmt *SelectStmt) (*streamOuterPl
 		}
 		rawBranches = append([]*SelectStmt{&lhs}, rawBranches...)
 		plan.isSetOp = true
+		plan.setOpInnerStmt = &lhs
 		if len(plan.setOpWrapSelect) == 0 {
 			plan.setOpOrderBy = setOpStmt.setOp.orderBy
 			plan.setOpLimit = setOpStmt.setOp.limit
@@ -2022,9 +2028,15 @@ func newStreamStage2Aggregator(
 	}
 	proj := make([]*compiledMemExpr, len(spec.selectItems))
 	for i, si := range spec.selectItems {
-		cp, err := compileMemExpr(si.Expr, spec.grpTblSchema, params)
-		if err != nil {
-			return nil, false
+		var cp *compiledMemExpr
+		var err error
+		if exprHasMixedJSON(si.Expr, spec.grpTblSchema.isDecodedJSONIdent) {
+			cp = compileMixedJSONNormalizedExpr(si.Expr, spec.grpTblSchema, params)
+		} else {
+			cp, err = compileMemExpr(si.Expr, spec.grpTblSchema, params)
+			if err != nil {
+				return nil, false
+			}
 		}
 		proj[i] = cp
 	}
@@ -2385,11 +2397,12 @@ func newSpillableTerminalBranch(
 	}
 
 	// Check whether we can do bounded Top-K batch reduction during replay (e.g. q010 LIMIT 20).
+	// Evaluate ONLY ORDER BY keys during ranking so non-sort projections (including
+	// fallible expressions on rows excluded by LIMIT/OFFSET and mixed-JSON normalization)
+	// run strictly once in finalize() via ec.evalSelect.
 	hasTopK := false
 	keepK := 0
-	var fullProjCEs []*compiledMemExpr
-	var fullOutCols []string
-	var fullSchema *memTable
+	var sortCEs []*compiledMemExpr
 	if !bc.distinct && len(bc.orderByItems) > 0 && bc.limitExpr != nil {
 		limV, limErr := evalStaticParamExpr(bc.limitExpr, ec.params)
 		off := int64(0)
@@ -2405,8 +2418,7 @@ func newSpillableTerminalBranch(
 		if limErr == nil && limV.Kind == query.KindInt64 && limV.I64 >= 0 && offOK &&
 			limV.I64 <= 10000 && off <= 10000 && limV.I64+off > 0 {
 			nameTbl := newMemTable(nil)
-			cols := make([]string, len(selectList))
-			seen := make(map[string]struct{}, len(selectList))
+			colExprByName := make(map[string]Expr, len(selectList))
 			colsUnique := true
 			for i, si := range selectList {
 				if si.Star {
@@ -2422,58 +2434,53 @@ func newSpillableTerminalBranch(
 					break
 				}
 				low := strings.ToLower(nm)
-				if _, dup := seen[low]; dup {
+				if _, dup := colExprByName[low]; dup {
 					colsUnique = false
 					break
 				}
-				seen[low] = struct{}{}
-				cols[i] = nm
+				colExprByName[low] = si.Expr
 			}
-			orderOK := colsUnique
-			if orderOK {
-				for _, ob := range bc.orderByItems {
+			if colsUnique {
+				ces := make([]*compiledMemExpr, len(bc.orderByItems))
+				ceOK := true
+				for i, ob := range bc.orderByItems {
+					var sortExpr Expr
 					switch ex := ob.Expr.(type) {
 					case *LiteralExpr:
 						if ex.Val.Kind != query.KindInt64 || ex.Val.I64 < 1 || int(ex.Val.I64) > len(selectList) {
-							orderOK = false
+							ceOK = false
+						} else {
+							sortExpr = selectList[int(ex.Val.I64)-1].Expr
 						}
 					case *IdentExpr:
 						if len(ex.Parts) != 1 {
-							orderOK = false
-						} else if _, found := seen[strings.ToLower(ex.Parts[0])]; !found {
-							orderOK = false
+							ceOK = false
+						} else if e, found := colExprByName[strings.ToLower(ex.Parts[0])]; found {
+							sortExpr = e
+						} else {
+							ceOK = false
 						}
 					default:
-						orderOK = false
-					}
-					if !orderOK {
-						break
-					}
-				}
-			}
-			if orderOK {
-				ces := make([]*compiledMemExpr, len(selectList))
-				ceOK := true
-				for i, si := range selectList {
-					ce, cErr := compileMemExpr(si.Expr, bc.grpTblSchema, ec.params)
-					if cErr != nil {
 						ceOK = false
+					}
+					if !ceOK {
 						break
 					}
-					ces[i] = ce
+					if exprHasMixedJSON(sortExpr, bc.grpTblSchema.isDecodedJSONIdent) {
+						ces[i] = compileMixedJSONNormalizedExpr(sortExpr, bc.grpTblSchema, ec.params)
+					} else {
+						ce, cErr := compileMemExpr(sortExpr, bc.grpTblSchema, ec.params)
+						if cErr != nil {
+							ceOK = false
+							break
+						}
+						ces[i] = ce
+					}
 				}
 				if ceOK {
 					hasTopK = true
 					keepK = int(limV.I64 + off)
-					fullProjCEs = ces
-					fullOutCols = cols
-					fullSchema = newMemTable(cols)
-					fullSchema.databaseName = bc.grpTblSchema.databaseName
-					fullSchema.catalogCtx = bc.grpTblSchema.catalogCtx
-					fullSchema.sessionLookup = bc.grpTblSchema.sessionLookup
-					for i, si := range selectList {
-						applyStreamExprColumnMeta(fullSchema, i, si.Expr, ces[i], bc.grpTblSchema)
-					}
+					sortCEs = ces
 				}
 			}
 		}
@@ -2521,84 +2528,51 @@ func newSpillableTerminalBranch(
 	}
 
 	if hasTopK {
-		var pendingRows [][]query.Value
+		type termTopKItem struct {
+			keys   []query.Value
+			grpRow []query.Value
+			bytes  int64
+		}
+		var pending []termTopKItem
 		var pendingBytes int64
 		batchLimit := keepK * 2
 		if batchLimit < 64 {
 			batchLimit = 64
 		}
-		evalPending := func(limExpr, offExpr Expr) (*memTable, error) {
-			tbl := newMemTable(fullOutCols)
-			tbl.inheritColumnMetadata(fullSchema)
-			tbl.databaseName = fullSchema.databaseName
-			tbl.catalogCtx = fullSchema.catalogCtx
-			tbl.sessionLookup = fullSchema.sessionLookup
-			tbl.rows = pendingRows
-			prev, hadPrev := ec.ctes[streamOuterSynthCTEName]
-			if ec.ctes == nil {
-				ec.ctes = make(map[string]*memTable, 1)
-			}
-			ec.ctes[streamOuterSynthCTEName] = tbl
-			defer func() {
-				if hadPrev {
-					ec.ctes[streamOuterSynthCTEName] = prev
-				} else {
-					delete(ec.ctes, streamOuterSynthCTEName)
+		reducePending := func() {
+			sort.SliceStable(pending, func(i, j int) bool {
+				return compareOrderKeysOnly(pending[i].keys, pending[j].keys, bc.orderByItems) < 0
+			})
+			if len(pending) > keepK {
+				var dropped int64
+				for i := keepK; i < len(pending); i++ {
+					dropped += pending[i].bytes
 				}
-			}()
-			return ec.evalSelect(&SelectStmt{
-				From:        TableRef{Name: streamOuterSynthCTEName},
-				Select:      []SelectItem{{Star: true}},
-				OrderBy:     bc.orderByItems,
-				Limit:       limExpr,
-				Offset:      offExpr,
-				HasExtended: true,
-			}, nil)
-		}
-		reducePending := func() error {
-			var beforeEval int64
-			if ec.budget != nil {
-				beforeEval = ec.budget.used
-			}
-			res, err := evalPending(&LiteralExpr{Val: query.Int64Value(int64(keepK))}, nil)
-			if err != nil {
-				return err
-			}
-			if ec.budget != nil {
-				if evalDelta := ec.budget.used - beforeEval; evalDelta > 0 {
-					ec.budget.releaseBytes(evalDelta)
-				}
-				if pendingBytes > 0 {
-					ec.budget.releaseBytes(pendingBytes)
+				pending = pending[:keepK]
+				if dropped > 0 {
+					pendingBytes -= dropped
+					if ec.budget != nil {
+						ec.budget.releaseBytes(dropped)
+					}
 				}
 			}
-			pendingBytes = 0
-			pendingRows = res.rows
-			for _, r := range pendingRows {
-				var rb int64 = 24
-				for _, v := range r {
-					rb += estimateValueBytes(v)
-				}
-				pendingBytes += rb
-			}
-			if pendingBytes > 0 && ec.budget != nil {
-				if err := ec.budget.addBytes(pendingBytes); err != nil {
-					pendingBytes = 0
-					return err
-				}
-			}
-			return nil
 		}
 		agg.emitGroup = func(grpRow []query.Value) error {
-			outRow := make([]query.Value, len(fullProjCEs))
-			var rb int64 = 24
-			for i, ce := range fullProjCEs {
+			keys := make([]query.Value, len(sortCEs))
+			var rb int64 = 48
+			for i, ce := range sortCEs {
 				v, err := ce.eval(grpRow)
 				if err != nil {
 					return err
 				}
 				cv := query.CloneValueOwned(v)
-				outRow[i] = cv
+				keys[i] = cv
+				rb += estimateValueBytes(cv)
+			}
+			cp := make([]query.Value, len(grpRow))
+			for i, v := range grpRow {
+				cv := query.CloneValueOwned(v)
+				cp[i] = cv
 				rb += estimateValueBytes(cv)
 			}
 			if ec.budget != nil {
@@ -2607,18 +2581,54 @@ func newSpillableTerminalBranch(
 				}
 			}
 			pendingBytes += rb
-			pendingRows = append(pendingRows, outRow)
-			if len(pendingRows) >= batchLimit {
-				return reducePending()
+			pending = append(pending, termTopKItem{keys: keys, grpRow: cp, bytes: rb})
+			if len(pending) >= batchLimit {
+				reducePending()
 			}
 			return nil
 		}
 		finalize := func() (*memTable, error) {
-			res, err := evalPending(bc.limitExpr, bc.offsetExpr)
-			if pendingBytes > 0 && ec.budget != nil {
-				ec.budget.releaseBytes(pendingBytes)
-				pendingBytes = 0
+			if len(pending) > 1 {
+				reducePending()
 			}
+			grpRows := make([][]query.Value, len(pending))
+			for i := range pending {
+				grpRows[i] = pending[i].grpRow
+			}
+			pending = nil
+			grpTbl := newMemTable(bc.grpTblCols)
+			grpTbl.inheritColumnMetadata(bc.grpTblSchema)
+			grpTbl.databaseName = bc.grpTblSchema.databaseName
+			grpTbl.catalogCtx = bc.grpTblSchema.catalogCtx
+			grpTbl.sessionLookup = bc.grpTblSchema.sessionLookup
+			grpTbl.rows = grpRows
+			prev, hadPrev := ec.ctes[streamOuterSynthCTEName]
+			if ec.ctes == nil {
+				ec.ctes = make(map[string]*memTable, 1)
+			}
+			ec.ctes[streamOuterSynthCTEName] = grpTbl
+			defer func() {
+				if hadPrev {
+					ec.ctes[streamOuterSynthCTEName] = prev
+				} else {
+					delete(ec.ctes, streamOuterSynthCTEName)
+				}
+				if pendingBytes > 0 && ec.budget != nil {
+					ec.budget.releaseBytes(pendingBytes)
+					pendingBytes = 0
+				}
+			}()
+			res, err := ec.evalSelect(&SelectStmt{
+				From:        TableRef{Name: streamOuterSynthCTEName},
+				Select:      selectList,
+				Having:      nil,
+				Where:       nil, // HAVING already applied in streamStage2Aggregator.emitEntry
+				Distinct:    false,
+				OrderBy:     bc.orderByItems,
+				Limit:       bc.limitExpr,
+				Offset:      bc.offsetExpr,
+				HasExtended: true,
+			}, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -2844,20 +2854,10 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 		return nil
 	}
 
+	// Store.ForEachChunk already reserves read scratch against spillCur and clears
+	// it before returning; do not double-charge spillCur or carry it into child replay.
 	var readScratch []byte
-	var readScratchMem int64
-	defer func() {
-		if readScratchMem > 0 {
-			s.spillCur.Add(-readScratchMem)
-			s.releaseShared(readScratchMem)
-			readScratchMem = 0
-		}
-	}()
 	err := store.ForEachChunk(s.ctx, partIdx, &readScratch, func(chunk []byte, recs int) error {
-		if d := int64(cap(readScratch)) - readScratchMem; d != 0 {
-			readScratchMem += d
-			s.chargeSpillBuf(d)
-		}
 		if err := s.ctx.Err(); err != nil {
 			return err
 		}
@@ -2963,6 +2963,16 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 					}
 				}
 				if growth > 0 && !s.canFitMem(memUsed, growth) {
+					if len(groups) > 1 && depth < streamOuterSpillMaxDepth {
+						if err := startSubSplit(); err != nil {
+							return err
+						}
+						sp := int(mixStage2Hash(h, depth+1) % uint64(subParts))
+						if err := flushSubBuf(sp, chunk[recStart:pos]); err != nil {
+							return err
+						}
+						continue
+					}
 					return query.ErrMemoryLimitExceeded
 				}
 				for ai, ag := range s.spec.aggs {
@@ -2986,6 +2996,16 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 					growth += mergeWindowAggGrowthDelta(&e.accs[ai], &partAccs[ai])
 				}
 				if growth > 0 && !s.canFitMem(memUsed, growth) {
+					if len(groups) > 1 && depth < streamOuterSpillMaxDepth {
+						if err := startSubSplit(); err != nil {
+							return err
+						}
+						sp := int(mixStage2Hash(h, depth+1) % uint64(subParts))
+						if err := flushSubBuf(sp, chunk[recStart:pos]); err != nil {
+							return err
+						}
+						continue
+					}
 					return query.ErrMemoryLimitExceeded
 				}
 				for ai := 0; ai < nAggs; ai++ {

@@ -1001,6 +1001,25 @@ func TestWindowAggPushdown_ReviewFixes_P1_P2(t *testing.T) {
 		}
 	})
 
+	// HIGH (autoreview PRRT_kwDOWSOVKs7LPX06): Rewritten ORDER BY keys must stay
+	// qualified with synthCTEName so they never bind to an output alias named __wg_0.
+	t.Run("orderby_synth_key_not_shadowed_by_output_alias", func(t *testing.T) {
+		rawLoads := cb1b4TrackRawLoads(t)
+		got := cb1b4QueryRows(t, db, `SELECT t.a, COUNT(*) AS __wg_0, ROW_NUMBER() OVER (ORDER BY t.a ASC) AS rn FROM cb1b4_p1 t GROUP BY t.a ORDER BY t.a DESC`)
+		if rawLoads.Load() != 0 {
+			t.Fatalf("expected 0 raw loads, got %d", rawLoads.Load())
+		}
+		// cb1b4_p1 has (a=1, count=2) and (a=2, count=1); ORDER BY t.a DESC puts a=2 first,
+		// whereas misbinding to __wg_0 (count) would put a=1 (count=2) first.
+		want := [][]any{
+			{int64(2), int64(1), int64(2)},
+			{int64(1), int64(2), int64(1)},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("ORDER BY t.a DESC shadowed by __wg_0 alias: got %v, want %v", got, want)
+		}
+	})
+
 	// HIGH (autoreview PRRT_kwDOWSOVKs7LPJJX & PRRT_kwDOWSOVKs7LPJJo):
 	// MaxScanDocs > 0 must bypass tryEvalColumnarWindowTopK, and sessionLookup
 	// must be wired into schemaTbl for current_setting('application_name').

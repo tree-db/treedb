@@ -536,6 +536,23 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 		if !ok {
 			return nil, false, nil
 		}
+		// Qualify rewritten synthetic source sort keys with synthCTEName so
+		// evalSelectWithModeHint never rebinds them to a user output alias
+		// (e.g. SELECT COUNT(*) AS __wg_0 ... ORDER BY t.k).
+		isNativeAlias := func(name string) bool {
+			for _, sl := range nativeSlots {
+				if sl.alias == name {
+					return true
+				}
+			}
+			return false
+		}
+		ro, _, _ = transformExpr(ro, func(cur Expr) (Expr, bool, bool, error) {
+			if id, isID := cur.(*IdentExpr); isID && len(id.Parts) == 1 && isNativeAlias(id.Parts[0]) {
+				return &IdentExpr{Parts: []string{synthCTEName, id.Parts[0]}}, true, false, nil
+			}
+			return cur, false, true, nil
+		})
 		outerOrderBy[i].Expr = ro
 	}
 

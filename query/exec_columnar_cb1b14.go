@@ -295,7 +295,7 @@ func (cp *CompiledPlan) compileCB1B14PartGroupByPlan(allowAllShapes bool) (cb1b1
 				continue
 			}
 			if cSlot, cMode, isFltOut, cok := unwrapCB1B14NumericAggCast(ae, numPhys, colTypeAt, cp.opts.NullSemantics); cok {
-				if isFltOut && (a.op == AggSum || a.op == AggAvg) {
+				if isFltOut && cMode == cb1b14AggCastIdentity && (a.op == AggSum || a.op == AggAvg) {
 					hasFloatSumAvg = true
 				}
 				plan.siblingAggs = append(plan.siblingAggs, distinctSiblingAggSpec{
@@ -453,7 +453,7 @@ func (cp *CompiledPlan) compileCB1B14PartGroupByPlan(allowAllShapes bool) (cb1b1
 		}
 	}
 
-	if cp.opts.MaxScanDocs > 0 && hasFloatSumAvg {
+	if (cp.opts.MaxScanDocs > 0 || cp.canStreamGroupRowsNoDistinct()) && hasFloatSumAvg {
 		return cb1b14PartPlan{}, false
 	}
 	if !allowAllShapes && len(plan.distinctCols) < 2 && (!hasStringMinMax || cp.opts.MaxMemoryBytes <= 0) {
@@ -466,6 +466,7 @@ const (
 	cb1b14CompactStrSetStructBytes = int64(unsafe.Sizeof(cb1b14CompactStrSet{}))
 	cb1b14WideSetPtrBytes          = int64(unsafe.Sizeof((*roaringWideU64Set)(nil)))
 	cb1b14StrSetPtrBytes           = int64(unsafe.Sizeof((*cb1b14CompactStrSet)(nil)))
+	cb1b14TypedAggAccumBytes       = int64(unsafe.Sizeof(typedAggAccum{}))
 )
 
 func newCB1B14SpillStore(numParts, maxOpenWriters int, maxMem int64, curMem, peakMem *atomic.Int64, parentDir string) *queryspill.Store {
@@ -697,24 +698,33 @@ func (c *cb1b14ColDistAccum) ensureGID(gid int, mem *pairDistMemTracker) error {
 		c.v1 = c.v1[:n]
 		return nil
 	}
-	newCap := max(cap(c.states)*2, max(gid+1, 64))
+	oldBytes := c.slicesBytes
+	minCap := gid + 1
+	newCap := max(cap(c.states)*2, max(minCap, 64))
 	newBytes := int64(newCap) * 17 // 1B state + 8B v0 + 8B v1
-	delta := newBytes - c.slicesBytes
-	if delta > 0 {
-		if !mem.reserve(delta) {
+	if !mem.reserve(newBytes) {
+		if newCap == minCap {
 			return ErrMemoryLimitExceeded
 		}
-		c.slicesBytes += delta
+		newCap = minCap
+		newBytes = int64(newCap) * 17
+		if !mem.reserve(newBytes) {
+			return ErrMemoryLimitExceeded
+		}
 	}
-	ns := make([]uint8, gid+1, newCap)
+	ns := make([]uint8, minCap, newCap)
 	copy(ns, c.states)
-	nv0 := make([]uint64, gid+1, newCap)
+	nv0 := make([]uint64, minCap, newCap)
 	copy(nv0, c.v0)
-	nv1 := make([]uint64, gid+1, newCap)
+	nv1 := make([]uint64, minCap, newCap)
 	copy(nv1, c.v1)
 	c.states = ns
 	c.v0 = nv0
 	c.v1 = nv1
+	if oldBytes > 0 {
+		mem.release(oldBytes)
+	}
+	c.slicesBytes = newBytes
 	actual := int64(cap(c.states)) + int64(cap(c.v0))*8 + int64(cap(c.v1))*8
 	if actual > c.slicesBytes {
 		if !mem.reserve(actual - c.slicesBytes) {
@@ -1267,19 +1277,27 @@ func (t *cb1b14PartTable) ensureGroupSlots(gid int) error {
 		need := (gid + 1) * t.schema.numSib
 		if need > len(t.sibAggs) {
 			if need > cap(t.sibAggs) {
+				oldBytes := t.sibAggsBytes
 				newCap := max(cap(t.sibAggs)*2, max(need, 64*t.schema.numSib))
-				newBytes := int64(newCap) * 40
-				delta := newBytes - t.sibAggsBytes
-				if delta > 0 {
-					if !t.mem.reserve(delta) {
+				newBytes := int64(newCap) * cb1b14TypedAggAccumBytes
+				if !t.mem.reserve(newBytes) {
+					if newCap == need {
 						return ErrMemoryLimitExceeded
 					}
-					t.sibAggsBytes += delta
+					newCap = need
+					newBytes = int64(newCap) * cb1b14TypedAggAccumBytes
+					if !t.mem.reserve(newBytes) {
+						return ErrMemoryLimitExceeded
+					}
 				}
 				grown := make([]typedAggAccum, need, newCap)
 				copy(grown, t.sibAggs)
 				t.sibAggs = grown
-				actual := int64(cap(t.sibAggs)) * 40
+				if oldBytes > 0 {
+					t.mem.release(oldBytes)
+				}
+				t.sibAggsBytes = newBytes
+				actual := int64(cap(t.sibAggs)) * cb1b14TypedAggAccumBytes
 				if actual > t.sibAggsBytes {
 					if !t.mem.reserve(actual - t.sibAggsBytes) {
 						return ErrMemoryLimitExceeded

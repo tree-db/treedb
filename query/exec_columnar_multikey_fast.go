@@ -1289,14 +1289,16 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 				wordOff++
 				continue
 			}
-			if cSlot, _, _, cok := unwrapCB1B14NumericAggCast(ae, numCols, mkColTypeAt, cp.opts.NullSemantics); cok {
-				sk := slotKinds[cSlot]
-				if !recordSlot(cSlot, sk) {
-					return nil, false
+			if len(cp.preProject) == 0 && cp.opts.MaxScanDocs <= 0 {
+				if cSlot, _, _, cok := unwrapCB1B14NumericAggCast(ae, numCols, mkColTypeAt, cp.opts.NullSemantics); cok {
+					sk := slotKinds[cSlot]
+					if !recordSlot(cSlot, sk) {
+						return nil, false
+					}
+					aggs[i] = mkAggSpec{kind: mkAggCountCol, slot: cSlot, colKind: sk, wordOff: wordOff, strAggIdx: -1}
+					wordOff++
+					continue
 				}
-				aggs[i] = mkAggSpec{kind: mkAggCountCol, slot: cSlot, colKind: sk, wordOff: wordOff, strAggIdx: -1}
-				wordOff++
-				continue
 			}
 			sc, sok := getCB1B11SC()
 			if !sok {
@@ -1350,7 +1352,7 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 			fk, fslot, fconst := classifyAggFastExpr(ae)
 			var sk mkValKind
 			isVirtualSlot := false
-			if fk == aggFastNone || fslot < 0 || fslot >= numCols {
+			if (fk == aggFastNone || fslot < 0 || fslot >= numCols) && len(cp.preProject) == 0 && cp.opts.MaxScanDocs <= 0 {
 				if cSlot, cMode, isFltOut, cok := unwrapCB1B14NumericAggCast(ae, numCols, mkColTypeAt, cp.opts.NullSemantics); cok {
 					if cMode == cb1b14AggCastIdentity {
 						fk = aggFastField

@@ -511,7 +511,7 @@ keysClassified:
 					ae = ppExpr
 				}
 			}
-			if ae.kind != ExprFieldRef {
+			if ae.kind != ExprFieldRef && preProjBySlot == nil {
 				if cSlot, cMode, _, cok := unwrapCB1B14NumericAggCast(ae, nCols, func(s int) (collections.ColumnStoreValueType, bool) {
 					if s < 0 || s >= nCols || !colValid[s] {
 						return "", false

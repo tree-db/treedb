@@ -599,6 +599,315 @@ func TestColumnarDateMinMax_Q064PartitionedSpillAndSink(t *testing.T) {
 	})
 }
 
+func TestColumnarCB1B14_Round2ReviewRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("FloatSumCumulativeOverflowWithGroupRowSink", func(t *testing.T) {
+		cols := []collections.ColumnStoreColumn{
+			{Name: "GID", Path: "GID", ValueType: collections.ColumnStoreValueInt64, Owner: collections.TypedStorageOwnerColumnPart},
+			{Name: "A", Path: "A", ValueType: collections.ColumnStoreValueInt64, Owner: collections.TypedStorageOwnerColumnPart},
+			{Name: "B", Path: "B", ValueType: collections.ColumnStoreValueInt64, Owner: collections.TypedStorageOwnerColumnPart},
+			{Name: "Val", Path: "Val", ValueType: collections.ColumnStoreValueDouble, Owner: collections.TypedStorageOwnerColumnPart},
+		}
+		mgr, col, cleanup := openRoaringDistinctTestCollection(t, "cb1b14_fltsink", cols)
+		defer cleanup()
+
+		const numGroups = 96
+		ids := make([][]byte, 0, numGroups*2)
+		docs := make([][]byte, 0, numGroups*2)
+		seq := 0
+		for g := 0; g < numGroups; g++ {
+			valStr := "1.25"
+			if g == numGroups-1 {
+				// Individually finite (5e307 < MaxFloat64), so Phase-1 scan accepts each row,
+				// while cumulative absSum (1e308) trips checkFloatTypedAggSafe in reduction.
+				valStr = "5e307"
+			}
+			for r := 0; r < 2; r++ {
+				ids = append(ids, []byte(fmt.Sprintf("d_%04d", seq)))
+				docs = append(docs, []byte(fmt.Sprintf(`{"GID":%d,"A":%d,"B":%d,"Val":%s}`, g, g*10+r, g*20+r, valStr)))
+				seq++
+			}
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+
+		plan := QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "gid", Expr: Field("GID")}},
+				Aggs: []AggSpec{
+					{Name: "da", Op: AggCountDistinct, Expr: Field("A")},
+					{Name: "db", Op: AggCountDistinct, Expr: Field("B")},
+					{Name: "sv", Op: AggSum, Expr: Field("Val")},
+				},
+			},
+		}
+
+		var gotSink []Row
+		sinkCP, err := Compile(col, mgr, plan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        2,
+			MaxMemoryBytes: 512 << 10,
+			GroupRowSink: func(r Row) error {
+				cloned := make([]Value, len(r.Values))
+				for i, v := range r.Values {
+					cloned[i] = CloneValueOwned(v)
+				}
+				gotSink = append(gotSink, Row{Values: cloned})
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("compile sink: %v", err)
+		}
+		if _, err := sinkCP.Execute(ctx); err != nil {
+			t.Fatalf("execute sink: %v", err)
+		}
+
+		cb1b14ForceDisable.Store(true)
+		roaringCountDistinctForceDisable.Store(true)
+		defer func() {
+			cb1b14ForceDisable.Store(false)
+			roaringCountDistinctForceDisable.Store(false)
+		}()
+		refCP, err := Compile(col, mgr, plan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        1,
+			MaxMemoryBytes: 32 << 20,
+		})
+		if err != nil {
+			t.Fatalf("compile ref: %v", err)
+		}
+		want, err := refCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("execute ref: %v", err)
+		}
+		sortRowsDeterministicallyCB1B14(gotSink)
+		sortRowsDeterministicallyCB1B14(want.Rows)
+		assertRoaringRowsEqual(t, "float_sum_cum_overflow_sink", gotSink, want.Rows)
+	})
+
+	t.Run("HavingEvaluatedOnceOnSpillMaterialize", func(t *testing.T) {
+		cols := []collections.ColumnStoreColumn{
+			{Name: "GID", Path: "GID", ValueType: collections.ColumnStoreValueInt64, Owner: collections.TypedStorageOwnerColumnPart},
+			{Name: "A", Path: "A", ValueType: collections.ColumnStoreValueInt64, Owner: collections.TypedStorageOwnerColumnPart},
+			{Name: "B", Path: "B", ValueType: collections.ColumnStoreValueInt64, Owner: collections.TypedStorageOwnerColumnPart},
+		}
+		mgr, col, cleanup := openRoaringDistinctTestCollection(t, "cb1b14_having_once", cols)
+		defer cleanup()
+
+		const numGroups = 1200
+		ids := make([][]byte, numGroups)
+		docs := make([][]byte, numGroups)
+		for g := 0; g < numGroups; g++ {
+			ids[g] = []byte(fmt.Sprintf("h_%04d", g))
+			docs[g] = []byte(fmt.Sprintf(`{"GID":%d,"A":%d,"B":%d}`, g, g+1, g+2))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+
+		// First hex nibble of UUIDv4 is uniformly distributed in ['0'..'9','a'..'f']:
+		// '< "8"' holds with exact probability 0.5 per evaluation. Over 1,200 groups,
+		// 1 evaluation yields E=600 (sigma=17.32), whereas double evaluation yields E=300 (sigma=15.0).
+		plan := QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "gid", Expr: Field("GID")}},
+				Aggs: []AggSpec{
+					{Name: "da", Op: AggCountDistinct, Expr: Field("A")},
+					{Name: "db", Op: AggCountDistinct, Expr: Field("B")},
+				},
+			},
+			Having: Lt(Call("SUBSTR", Call("GEN_RANDOM_UUID"), Lit(Int64Value(1)), Lit(Int64Value(1))), Lit(StringValue("8"))),
+		}
+		hitsBefore := cb1b14PartExecHits.Load()
+		cp, err := Compile(col, mgr, plan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        2,
+			MaxMemoryBytes: 256 << 10,
+		})
+		if err != nil {
+			t.Fatalf("compile having: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("execute having: %v", err)
+		}
+		if cb1b14PartExecHits.Load() <= hitsBefore {
+			t.Fatalf("expected materialized HAVING query to execute via CB1B-14 spill path")
+		}
+		if len(res.Rows) < 450 || len(res.Rows) > 750 {
+			t.Fatalf("expected ~600 groups (single HAVING evaluation, [450..750]), got %d (double evaluation ~300?)", len(res.Rows))
+		}
+	})
+
+	t.Run("MultiKeyFloatCastRespectsMaxScanDocs", func(t *testing.T) {
+		mgr, col, cleanup := buildCB1B14TestFixture(t, 10, 20) // 200 rows across 10 small parts
+		defer cleanup()
+
+		for _, agg := range []AggSpec{
+			{Name: "avg_h", Op: AggAvg, Expr: Call("CAST", Field("WindowClientHeight"), Lit(StringValue("DOUBLE PRECISION")))},
+			{Name: "min_h", Op: AggMin, Expr: Call("CAST", Field("WindowClientHeight"), Lit(StringValue("DOUBLE PRECISION")))},
+			{Name: "cnt_h", Op: AggCount, Expr: Call("CAST", Field("WindowClientHeight"), Lit(StringValue("DOUBLE PRECISION")))},
+		} {
+			plan := QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "cid", Expr: Field("CounterID")}},
+					Aggs: []AggSpec{
+						agg,
+						{Name: "min_s", Op: AggMin, Expr: Field("SearchPhrase")},
+					},
+				},
+			}
+			cp, err := Compile(col, mgr, plan, QueryOptions{
+				NullSemantics:  NullSemanticsSQL,
+				Workers:        2,
+				MaxMemoryBytes: 256 << 10,
+				MaxScanDocs:    50,
+			})
+			if err != nil {
+				t.Fatalf("compile maxScan (%s): %v", agg.Name, err)
+			}
+			if _, err := cp.Execute(ctx); !errors.Is(err, ErrScanLimitExceeded) {
+				t.Fatalf("expected ErrScanLimitExceeded (%s) with MaxScanDocs=50 on 200 rows, got %v", agg.Name, err)
+			}
+		}
+	})
+
+	t.Run("PreProjectShadowedCastAggParity", func(t *testing.T) {
+		mgr, col, cleanup := buildCB1B14TestFixture(t, 4, 100)
+		defer cleanup()
+
+		// PreProject shadows physical column Age with Age + 100; CAST(Field("Age"), ...)
+		// must aggregate the shadowed PreProject value across both Radix and MultiKey shapes.
+		radixShadowPlan := QueryPlan{
+			Filter: Gt(Field("Age"), Lit(Int64Value(0))),
+			PreProject: []NamedExpr{
+				{Name: "Age", Expr: Bin(OpAdd, Field("Age"), Lit(Int64Value(100)))},
+			},
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "cid", Expr: Field("CounterID")}},
+				Aggs: []AggSpec{
+					{Name: "sum_age", Op: AggSum, Expr: Call("CAST", Field("Age"), Lit(StringValue("BIGINT")))},
+					{Name: "cnt_age", Op: AggCount, Expr: Call("CAST", Field("Age"), Lit(StringValue("BIGINT")))},
+				},
+			},
+		}
+		runCB1B14Parity(t, ctx, col, mgr, "preproject_shadow_cast_radix", radixShadowPlan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        2,
+			MaxMemoryBytes: 16 << 20,
+		})
+
+		mkShadowPlan := QueryPlan{
+			Filter: Gt(Field("Age"), Lit(Int64Value(0))),
+			PreProject: []NamedExpr{
+				{Name: "Age", Expr: Lit(NullValue())},
+			},
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{
+					{Name: "cid", Expr: Field("CounterID")},
+					{Name: "reg", Expr: Field("RegionID")},
+					{Name: "ed", Expr: Field("EventDate")},
+					{Name: "et", Expr: Field("EventTime")},
+				},
+				Aggs: []AggSpec{
+					{Name: "cnt_age", Op: AggCount, Expr: Call("CAST", Field("Age"), Lit(StringValue("BIGINT")))},
+					{Name: "avg_age", Op: AggAvg, Expr: Call("CAST", Field("Age"), Lit(StringValue("DOUBLE PRECISION")))},
+				},
+			},
+		}
+		runCB1B14Parity(t, ctx, col, mgr, "preproject_shadow_null_cast_multikey", mkShadowPlan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        2,
+			MaxMemoryBytes: 16 << 20,
+		})
+	})
+
+	t.Run("PairHashIdentityFloatCastSinkCumulativeOverflow", func(t *testing.T) {
+		cols := []collections.ColumnStoreColumn{
+			{Name: "GID", Path: "GID", ValueType: collections.ColumnStoreValueInt64, Owner: collections.TypedStorageOwnerColumnPart},
+			{Name: "Tag", Path: "Tag", ValueType: collections.ColumnStoreValueString, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+			{Name: "Val", Path: "Val", ValueType: collections.ColumnStoreValueDouble, Owner: collections.TypedStorageOwnerColumnPart},
+		}
+		mgr, col, cleanup := openRoaringDistinctTestCollection(t, "cb1b14_ph_fltsink", cols)
+		defer cleanup()
+
+		const numGroups = 96
+		ids := make([][]byte, 0, numGroups*2)
+		docs := make([][]byte, 0, numGroups*2)
+		seq := 0
+		for g := 0; g < numGroups; g++ {
+			valStr := "1.25"
+			if g == numGroups-1 {
+				valStr = "5e307"
+			}
+			for r := 0; r < 2; r++ {
+				ids = append(ids, []byte(fmt.Sprintf("p_%04d", seq)))
+				docs = append(docs, []byte(fmt.Sprintf(`{"GID":%d,"Tag":"t_%d_%d","Val":%s}`, g, g, r, valStr)))
+				seq++
+			}
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+
+		plan := QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "gid", Expr: Field("GID")}},
+				Aggs: []AggSpec{
+					{Name: "dt", Op: AggCountDistinct, Expr: Field("Tag")},
+					{Name: "sv", Op: AggSum, Expr: Call("CAST", Field("Val"), Lit(StringValue("DOUBLE PRECISION")))},
+				},
+			},
+		}
+
+		var gotSink []Row
+		sinkCP, err := Compile(col, mgr, plan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        2,
+			MaxMemoryBytes: 8 << 20,
+			GroupRowSink: func(r Row) error {
+				cloned := make([]Value, len(r.Values))
+				for i, v := range r.Values {
+					cloned[i] = CloneValueOwned(v)
+				}
+				gotSink = append(gotSink, Row{Values: cloned})
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("compile sink: %v", err)
+		}
+		if _, err := sinkCP.Execute(ctx); err != nil {
+			t.Fatalf("execute sink: %v", err)
+		}
+
+		cb1b14ForceDisable.Store(true)
+		roaringCountDistinctForceDisable.Store(true)
+		defer func() {
+			cb1b14ForceDisable.Store(false)
+			roaringCountDistinctForceDisable.Store(false)
+		}()
+		refCP, err := Compile(col, mgr, plan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        1,
+			MaxMemoryBytes: 32 << 20,
+		})
+		if err != nil {
+			t.Fatalf("compile ref: %v", err)
+		}
+		want, err := refCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("execute ref: %v", err)
+		}
+		sortRowsDeterministicallyCB1B14(gotSink)
+		sortRowsDeterministicallyCB1B14(want.Rows)
+		assertRoaringRowsEqual(t, "pairhash_identity_float_cast_sink", gotSink, want.Rows)
+	})
+}
+
 func BenchmarkColumnarCB1B14FastPaths(b *testing.B) {
 	ctx := context.Background()
 	mgr, col, cleanup := buildCB1B14TestFixture(b, 16, 5000) // 80,000 rows, ~40,000 FUniqID groups

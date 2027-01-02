@@ -2848,7 +2848,7 @@ func (cp *CompiledPlan) compilePairHashCountDistinct() (pairHashPlan, bool) {
 				continue
 			}
 			if cSlot, cMode, isFltOut, cok := unwrapCB1B14NumericAggCast(a.expr, len(cp.columnarFields), colTypeAt, cp.opts.NullSemantics); cok {
-				if cp.opts.MaxScanDocs > 0 && isFltOut && (a.op == AggSum || a.op == AggAvg) {
+				if (cp.opts.MaxScanDocs > 0 || (cp.canStreamGroupRowsNoDistinct() && cMode == cb1b14AggCastIdentity)) && isFltOut && (a.op == AggSum || a.op == AggAvg) {
 					return pairHashPlan{}, false
 				}
 				p.siblingAggs = append(p.siblingAggs, distinctSiblingAggSpec{

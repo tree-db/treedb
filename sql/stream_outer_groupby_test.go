@@ -1300,3 +1300,181 @@ func TestQ039_MultiHopDerivedTableChain(t *testing.T) {
 		t.Fatalf("nested derived table with ColumnAliases should decline: handled=%v err=%v", handled, err)
 	}
 }
+
+func TestCB1B12_Q015_WrappedSetOpUnwrap(t *testing.T) {
+	mgr, _, cleanup := setupStreamOuterHitsDB(t, 6000)
+	defer cleanup()
+	defer assertNoLeakedCB1B8SpillDirs(t)
+
+	const tightMem = int64(512 << 10)
+	const largeMem = int64(64 << 20)
+	tightDB := OpenDB(mgr, WithMaxMemoryBytes(tightMem))
+	defer tightDB.Close()
+
+	// Exact q015 shape: wrapped FROM (branch1 UNION ALL branch2) t ORDER BY bucket_id
+	q015Wrapped := `
+		WITH per_user AS (
+			SELECT UserID, COUNT(*) AS views, COUNT(DISTINCT ClientIP) AS ips
+			FROM hits
+			GROUP BY UserID
+		),
+		buckets AS (
+			SELECT CASE WHEN views <= 2 THEN 1 WHEN views <= 5 THEN 2 ELSE 3 END AS bucket_id, ips
+			FROM per_user
+		)
+		SELECT t.bucket_id AS bucket_id, t.users, t.max_ips
+		FROM (
+			SELECT bucket_id, COUNT(*) AS users, MAX(ips) AS max_ips
+			FROM buckets
+			GROUP BY bucket_id
+			UNION ALL
+			SELECT 99 AS bucket_id, COUNT(*) AS users, MAX(ips) AS max_ips
+			FROM buckets
+		) t
+		ORDER BY t.bucket_id ASC
+	`
+	refTbl, err := runWithoutHook(t, mgr, q015Wrapped, largeMem)
+	if err != nil {
+		t.Fatalf("q015 wrapped reference failed: %v", err)
+	}
+	beforeHits := streamOuterGroupByHits.Load()
+	got := cb1b4QueryRows(t, tightDB, q015Wrapped)
+	if streamOuterGroupByHits.Load() <= beforeHits {
+		t.Fatalf("expected streamOuterGroupByHits to increment for wrapped q015 UNION ALL")
+	}
+	assertSQLRowsEqual(t, "q015_wrapped_setop_unwrap", got, memTableToAnyRows(refTbl))
+
+	// Negative: inner setOp with LIMIT must NOT unwrap past outer ORDER BY.
+	qInnerLimit := `
+		WITH per_user AS (
+			SELECT UserID, COUNT(*) AS views, COUNT(DISTINCT ClientIP) AS ips
+			FROM hits
+			GROUP BY UserID
+		),
+		buckets AS (
+			SELECT CASE WHEN views <= 2 THEN 1 ELSE 2 END AS bucket_id, ips
+			FROM per_user
+		)
+		SELECT bucket_id, users
+		FROM (
+			SELECT bucket_id, COUNT(*) AS users FROM buckets GROUP BY bucket_id
+			UNION ALL
+			SELECT 99 AS bucket_id, COUNT(*) AS users FROM buckets
+			LIMIT 1
+		) t
+		ORDER BY bucket_id ASC
+	`
+	refLim, err := runWithoutHook(t, mgr, qInnerLimit, largeMem)
+	if err != nil {
+		t.Fatalf("inner limit ref failed: %v", err)
+	}
+	beforeHits = streamOuterGroupByHits.Load()
+	largeDB := OpenDB(mgr, WithMaxMemoryBytes(largeMem))
+	defer largeDB.Close()
+	gotLim := cb1b4QueryRows(t, largeDB, qInnerLimit)
+	if streamOuterGroupByHits.Load() != beforeHits {
+		t.Fatalf("expected wrapped setOp with inner LIMIT to decline unwrap")
+	}
+	assertSQLRowsEqual(t, "q015_wrapped_inner_limit_decline", gotLim, memTableToAnyRows(refLim))
+}
+
+func TestCB1B12_Q010_TerminalBranchSpill(t *testing.T) {
+	mgr, db, cleanup := cb1b4OpenTestDB(t)
+	defer cleanup()
+	defer assertNoLeakedCB1B8SpillDirs(t)
+
+	cb1b4ExecMust(t, db, `CREATE TABLE q10_hits (ClientIP INT NOT NULL, UserID INT NOT NULL) ENGINE = column`)
+	cb1b4ExecMust(t, db, `CREATE TABLE q10_info (ClientIP INT NOT NULL, label TEXT NOT NULL) ENGINE = column`)
+
+	// 4,500 distinct ClientIPs in terminal branch `p` under 256 KiB budget forces
+	// terminal-branch queryspill.Store spillover + Top-K batch reduction.
+	var vals []string
+	for ip := 1; ip <= 4500; ip++ {
+		vals = append(vals, fmt.Sprintf("(%d, %d)", ip, ip*10))
+		if ip%1500 == 0 {
+			vals = append(vals, fmt.Sprintf("(%d, %d)", ip, ip*10+1))
+		}
+	}
+	for i := 0; i < len(vals); i += 500 {
+		end := i + 500
+		if end > len(vals) {
+			end = len(vals)
+		}
+		cb1b4ExecMust(t, db, `INSERT INTO q10_hits VALUES `+strings.Join(vals[i:end], ", "))
+	}
+	cb1b4ExecMust(t, db, `INSERT INTO q10_info VALUES (1500, 'top1'), (3000, 'top2'), (4500, 'top3'), (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four'), (5, 'five'), (6, 'six'), (7, 'seven')`)
+
+	const tightMem = int64(512 << 10)
+	const largeMem = int64(64 << 20)
+	tightDB := OpenDB(mgr, WithMaxMemoryBytes(tightMem))
+	defer tightDB.Close()
+
+	sqlText := `
+		WITH m AS (
+			SELECT ClientIP, UserID, COUNT(*) AS hits
+			FROM q10_hits
+			GROUP BY ClientIP, UserID
+		),
+		p AS (
+			SELECT ClientIP, COUNT(*) AS users, SUM(hits) AS total_hits
+			FROM m
+			GROUP BY ClientIP
+			ORDER BY total_hits DESC, ClientIP ASC
+			LIMIT 10
+		),
+		info AS (
+			SELECT ClientIP, label FROM q10_info
+		)
+		SELECT p.ClientIP, p.users, p.total_hits, info.label
+		FROM p
+		JOIN info ON p.ClientIP = info.ClientIP
+		ORDER BY p.total_hits DESC, p.ClientIP ASC
+	`
+	refTbl, err := runWithoutHook(t, mgr, sqlText, largeMem)
+	if err != nil {
+		t.Fatalf("q010 terminal spill reference failed: %v", err)
+	}
+	beforePair := streamCTEPairHits.Load()
+	beforeSpills := streamOuterStage2SpillEvents.Load()
+	got := cb1b4QueryRows(t, tightDB, sqlText)
+	if streamCTEPairHits.Load() <= beforePair {
+		t.Fatalf("expected streamCTEPairHits to increment for q010 terminal spill")
+	}
+	if streamOuterStage2SpillEvents.Load() <= beforeSpills {
+		t.Fatalf("expected terminal-branch queryspill.Store spillover for q010 under 256 KiB")
+	}
+	assertSQLRowsEqual(t, "q010_terminal_branch_spill", got, memTableToAnyRows(refTbl))
+}
+
+func TestCB1B12_GroupRowSink_AllocTrim(t *testing.T) {
+	src := newMemTable([]string{"a", "b"})
+	ps := []streamProjStage{{
+		items: []SelectItem{
+			{Expr: &IdentExpr{Parts: []string{"a"}}, Alias: "a"},
+			{Expr: &IdentExpr{Parts: []string{"b"}}, Alias: "b"},
+		},
+	}}
+	compiled, _, ok := compileStreamProjStages(ps, src, nil)
+	if !ok || len(compiled) != 1 {
+		t.Fatalf("compileStreamProjStages failed")
+	}
+	stage := &compiled[0]
+	row := []query.Value{query.Int64Value(42), query.Int64Value(99)}
+	dst := make([]query.Value, 2)
+	want, keepW, err := stage.eval(row)
+	if err != nil || !keepW {
+		t.Fatalf("eval failed: keep=%v err=%v", keepW, err)
+	}
+	allocs := testing.AllocsPerRun(1000, func() {
+		keep, err := stage.evalInto(dst, row)
+		if err != nil || !keep {
+			t.Fatalf("evalInto failed: keep=%v err=%v", keep, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/run for compiledStreamProjStage.evalInto, got %v", allocs)
+	}
+	if !valueTuplesEqual(dst, want) {
+		t.Fatalf("evalInto mismatch: got %v, want %v", dst, want)
+	}
+}

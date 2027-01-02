@@ -3351,6 +3351,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	spillWatermark := (maxMem * 7) / 8
 	tinyBudget := maxMem > 0 && maxMem < 1<<20
 	allowSpill := maxMem >= dictDistinctMinSpillBudget
+	if maxMem > 0 && allowSpill && phase1Workers > 1 {
+		if maxByMem := int(maxMem / (384 << 10)); maxByMem < phase1Workers {
+			phase1Workers = max(maxByMem, 1)
+		}
+	}
 
 	var preFilter *columnarPreFilterSpec
 	useLazyDictLike := hasFastFilter && !sameColDictFilter && !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter)
@@ -3500,6 +3505,10 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		var totalFreed int64
 		for pi := 0; pi < numParts; pi++ {
 			if wp.parts[pi].recCount == 0 {
+				if wp.parts[pi].accounted > 0 || cap(wp.parts[pi].buf) > 0 || len(wp.parts[pi].chunks) > 0 {
+					totalFreed += wp.parts[pi].accounted
+					wp.parts[pi].releaseAll(&curMem)
+				}
 				continue
 			}
 			freed, err := spillWorkerPart(wp, pi)
@@ -3603,7 +3612,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			return wp
 		}
 		var wp *dictDistinctWorkerParts
-		if tinyBudget {
+		if tinyBudget || (maxMem > 0 && maxMem <= 2<<20) {
 			wp = newDictDistinctWorkerParts(numParts)
 		} else {
 			wp = acquireDictDistinctWorkerParts(numParts, maxWarmSlabCap, perWorkerPoolCap)
@@ -3683,7 +3692,15 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		t.accounted = initBytes
 		t.dictReg = dictReg
 		workerCompTbls[w] = t
-		workerCompSets[w] = acquireDictDistinctPairSet(capBudget, maxMem, &curMem, &peakMem, &workerCompSetMem[w])
+		setBudget := capBudget
+		if maxMem > 0 {
+			setBudget = max(capBudget-initBytes, 0)
+			if setBudget == 0 {
+				workerCompSets[w] = &pairFlatSet{}
+				return t, workerCompSets[w], nil
+			}
+		}
+		workerCompSets[w] = acquireDictDistinctPairSet(setBudget, maxMem, &curMem, &peakMem, &workerCompSetMem[w])
 		return t, workerCompSets[w], nil
 	}
 
@@ -4238,16 +4255,6 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		// Path 1: Per-Batch Dict-Code Coalescing + Hash-Disjoint Scatter
 		// =====================================================================
 		if useCoalesce {
-			sc.activeCodes = sc.activeCodes[:0]
-			sc.valNodes = sc.valNodes[:0]
-			sc.activeAggs = sc.activeAggs[:0]
-			sc.activeAggStrArena = sc.activeAggStrArena[:0]
-			sc.nullActiveIdx = -1
-
-			codeMap := sc.codeMap
-			curGen := sc.codeMapGen
-			activeCodes := sc.activeCodes
-			valNodes := sc.valNodes
 			dictCodesU32 := keyCol0.DictCodesU32
 			hasU32 := len(dictCodesU32) == batch.Rows
 			dictCodes := keyCol0.DictCodes
@@ -4267,577 +4274,6 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				return dictCodes[r]
 			}
 			vis := batch.Visible
-
-			// Ultra-fast dense path: 0 sibling aggs, non-null val (e.g. Q13).
-			if numSib == 0 && !valNullable {
-				var (
-					lastPairCode int64
-					lastPairV    int64
-					hasLastPair  bool
-				)
-				recordCodeVal := func(c int64, v int64) {
-					if hasLastPair && c == lastPairCode && v == lastPairV {
-						return
-					}
-					lastPairCode, lastPairV, hasLastPair = c, v, true
-					if uint64(c) >= uDict {
-						if partDedup != nil && !partDedup.disabled && partDedup.seenOrInsert(-1, v, pairHash(-1, v)) {
-							return
-						}
-						if sc.nullActiveIdx < 0 {
-							sc.nullActiveIdx = int32(len(activeCodes))
-							activeCodes = append(activeCodes, dictDistinctActiveCode{
-								code:     -1,
-								valCount: 1,
-								headVal:  -1,
-								firstVal: v,
-							})
-						} else {
-							ac := &activeCodes[sc.nullActiveIdx]
-							if v == ac.firstVal || (ac.headVal >= 0 && valNodes[ac.headVal].val == v) {
-								return
-							}
-							ni := int32(len(valNodes))
-							valNodes = append(valNodes, dictDistinctValNode{val: v, next: ac.headVal})
-							ac.headVal = ni
-							ac.valCount++
-						}
-						return
-					}
-					if dpc != nil && uint64(c) <= math.MaxUint32 && dpc.seenOrRecord(uint32(c), v) {
-						return
-					}
-					if partDedup != nil && !partDedup.disabled {
-						h := uint64(c)*0x9e3779b97f4a7c15 ^ uint64(v)*0xbf58476d1ce4e5b9
-						if partDedup.seenOrInsert(c, v, h^(h>>32)) {
-							return
-						}
-					}
-					slot := &codeMap[c]
-					if slot.gen != curGen {
-						ai := int32(len(activeCodes))
-						slot.gen = curGen
-						slot.entry = ai
-						activeCodes = append(activeCodes, dictDistinctActiveCode{
-							code:     int32(c),
-							valCount: 1,
-							headVal:  -1,
-							firstVal: v,
-						})
-					} else {
-						ac := &activeCodes[slot.entry]
-						if v == ac.firstVal || (ac.headVal >= 0 && valNodes[ac.headVal].val == v) {
-							return
-						}
-						ni := int32(len(valNodes))
-						valNodes = append(valNodes, dictDistinctValNode{val: v, next: ac.headVal})
-						ac.headVal = ni
-						ac.valCount++
-					}
-				}
-
-				useDPC := dpc != nil && uDict <= math.MaxUint32
-				if useSameColDictPushdown && !keyNullable && vis == nil {
-					switch filterMode {
-					case dictFilterSingleExcl:
-						excl := filterCode
-						for start := 0; start < n; start += 4096 {
-							end := min(start+4096, n)
-							for r := start; r < end; r++ {
-								c := getCode(r)
-								if c == excl || uint64(c) >= uDict {
-									continue
-								}
-								v := vs[r]
-								if hasLastPair && c == lastPairCode && v == lastPairV {
-									continue
-								}
-								lastPairCode, lastPairV, hasLastPair = c, v, true
-								if useDPC && dpc.seenOrRecord(uint32(c), v) {
-									continue
-								}
-								if partDedup != nil && !partDedup.disabled {
-									h := uint64(c)*0x9e3779b97f4a7c15 ^ uint64(v)*0xbf58476d1ce4e5b9
-									if partDedup.seenOrInsert(c, v, h^(h>>32)) {
-										continue
-									}
-								}
-								slot := &codeMap[c]
-								if slot.gen != curGen {
-									ai := int32(len(activeCodes))
-									slot.gen = curGen
-									slot.entry = ai
-									activeCodes = append(activeCodes, dictDistinctActiveCode{
-										code:     int32(c),
-										valCount: 1,
-										headVal:  -1,
-										firstVal: v,
-									})
-								} else {
-									ac := &activeCodes[slot.entry]
-									if v == ac.firstVal || (ac.headVal >= 0 && valNodes[ac.headVal].val == v) {
-										continue
-									}
-									ni := int32(len(valNodes))
-									valNodes = append(valNodes, dictDistinctValNode{val: v, next: ac.headVal})
-									ac.headVal = ni
-									ac.valCount++
-								}
-							}
-							if err := ctx.Err(); err != nil {
-								return err
-							}
-						}
-					case dictFilterLUTMode:
-						for start := 0; start < n; start += 4096 {
-							end := min(start+4096, n)
-							for r := start; r < end; r++ {
-								c := getCode(r)
-								if uint64(c) >= uDict || filterLUT[c] == 0 {
-									continue
-								}
-								v := vs[r]
-								if hasLastPair && c == lastPairCode && v == lastPairV {
-									continue
-								}
-								lastPairCode, lastPairV, hasLastPair = c, v, true
-								if useDPC && dpc.seenOrRecord(uint32(c), v) {
-									continue
-								}
-								if partDedup != nil && !partDedup.disabled {
-									h := uint64(c)*0x9e3779b97f4a7c15 ^ uint64(v)*0xbf58476d1ce4e5b9
-									if partDedup.seenOrInsert(c, v, h^(h>>32)) {
-										continue
-									}
-								}
-								slot := &codeMap[c]
-								if slot.gen != curGen {
-									ai := int32(len(activeCodes))
-									slot.gen = curGen
-									slot.entry = ai
-									activeCodes = append(activeCodes, dictDistinctActiveCode{
-										code:     int32(c),
-										valCount: 1,
-										headVal:  -1,
-										firstVal: v,
-									})
-								} else {
-									ac := &activeCodes[slot.entry]
-									if v == ac.firstVal || (ac.headVal >= 0 && valNodes[ac.headVal].val == v) {
-										continue
-									}
-									ni := int32(len(valNodes))
-									valNodes = append(valNodes, dictDistinctValNode{val: v, next: ac.headVal})
-									ac.headVal = ni
-									ac.valCount++
-								}
-							}
-							if err := ctx.Err(); err != nil {
-								return err
-							}
-						}
-					case dictFilterAll:
-						for start := 0; start < n; start += 4096 {
-							end := min(start+4096, n)
-							for r := start; r < end; r++ {
-								c := getCode(r)
-								if uint64(c) >= uDict {
-									continue
-								}
-								v := vs[r]
-								if hasLastPair && c == lastPairCode && v == lastPairV {
-									continue
-								}
-								lastPairCode, lastPairV, hasLastPair = c, v, true
-								if useDPC && dpc.seenOrRecord(uint32(c), v) {
-									continue
-								}
-								if partDedup != nil && !partDedup.disabled {
-									h := uint64(c)*0x9e3779b97f4a7c15 ^ uint64(v)*0xbf58476d1ce4e5b9
-									if partDedup.seenOrInsert(c, v, h^(h>>32)) {
-										continue
-									}
-								}
-								slot := &codeMap[c]
-								if slot.gen != curGen {
-									ai := int32(len(activeCodes))
-									slot.gen = curGen
-									slot.entry = ai
-									activeCodes = append(activeCodes, dictDistinctActiveCode{
-										code:     int32(c),
-										valCount: 1,
-										headVal:  -1,
-										firstVal: v,
-									})
-								} else {
-									ac := &activeCodes[slot.entry]
-									if v == ac.firstVal || (ac.headVal >= 0 && valNodes[ac.headVal].val == v) {
-										continue
-									}
-									ni := int32(len(valNodes))
-									valNodes = append(valNodes, dictDistinctValNode{val: v, next: ac.headVal})
-									ac.headVal = ni
-									ac.valCount++
-								}
-							}
-							if err := ctx.Err(); err != nil {
-								return err
-							}
-						}
-					case dictFilterSingleIncl:
-						incl := filterCode
-						for start := 0; start < n; start += 4096 {
-							end := min(start+4096, n)
-							for r := start; r < end; r++ {
-								c := getCode(r)
-								if c != incl {
-									continue
-								}
-								recordCodeVal(c, vs[r])
-							}
-							if err := ctx.Err(); err != nil {
-								return err
-							}
-						}
-					}
-				} else if !useSameColDictPushdown && !batchHasFilter && !keyNullable && vis == nil {
-					for start := 0; start < n; start += 4096 {
-						end := min(start+4096, n)
-						for r := start; r < end; r++ {
-							recordCodeVal(getCode(r), vs[r])
-						}
-						if err := ctx.Err(); err != nil {
-							return err
-						}
-					}
-				} else if useSameColDictPushdown {
-					switch filterMode {
-					case dictFilterSingleExcl:
-						excl := filterCode
-						for r := 0; r < n; r++ {
-							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
-								continue
-							}
-							c := getCode(r)
-							if c == excl || uint64(c) >= uDict {
-								continue
-							}
-							recordCodeVal(c, vs[r])
-							if r&1023 == 1023 {
-								if err := ctx.Err(); err != nil {
-									return err
-								}
-							}
-						}
-					case dictFilterSingleIncl:
-						incl := filterCode
-						for r := 0; r < n; r++ {
-							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
-								continue
-							}
-							c := getCode(r)
-							if c != incl {
-								continue
-							}
-							recordCodeVal(c, vs[r])
-							if r&1023 == 1023 {
-								if err := ctx.Err(); err != nil {
-									return err
-								}
-							}
-						}
-					case dictFilterAll:
-						for r := 0; r < n; r++ {
-							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
-								continue
-							}
-							c := getCode(r)
-							if uint64(c) >= uDict {
-								continue
-							}
-							recordCodeVal(c, vs[r])
-							if r&1023 == 1023 {
-								if err := ctx.Err(); err != nil {
-									return err
-								}
-							}
-						}
-					default: // dictFilterLUTMode
-						for r := 0; r < n; r++ {
-							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
-								continue
-							}
-							c := getCode(r)
-							if uint64(c) >= uDict || filterLUT[c] == 0 {
-								continue
-							}
-							recordCodeVal(c, vs[r])
-							if r&1023 == 1023 {
-								if err := ctx.Err(); err != nil {
-									return err
-								}
-							}
-						}
-					}
-				} else if batchHasFilter {
-					for i, r := range matched {
-						if keyNullable && columnarRowIsNullOrMissing(keyCol0, r) {
-							recordCodeVal(-1, vs[r])
-						} else {
-							recordCodeVal(getCode(r), vs[r])
-						}
-						if i&1023 == 1023 {
-							if err := ctx.Err(); err != nil {
-								return err
-							}
-						}
-					}
-				} else {
-					for r := 0; r < n; r++ {
-						if vis != nil && !vis[r] {
-							continue
-						}
-						if keyNullable && columnarRowIsNullOrMissing(keyCol0, r) {
-							recordCodeVal(-1, vs[r])
-						} else {
-							recordCodeVal(getCode(r), vs[r])
-						}
-						if r&1023 == 1023 {
-							if err := ctx.Err(); err != nil {
-								return err
-							}
-						}
-					}
-				}
-			} else {
-				// General coalescing path: supports sibling aggregates (e.g. Q22)
-				// and/or nullable distinct values and/or nullable group keys.
-				processRow := func(r int) error {
-					var ai int32
-					var rowCode uint64 = math.MaxUint64
-					kNull := keyNullable && columnarRowIsNullOrMissing(keyCol0, r)
-					if !kNull {
-						c := getCode(r)
-						if uint64(c) >= uDict {
-							kNull = true
-						} else {
-							rowCode = uint64(c)
-							slot := &codeMap[c]
-							if slot.gen != curGen {
-								ai = int32(len(activeCodes))
-								slot.gen = curGen
-								slot.entry = ai
-								activeCodes = append(activeCodes, dictDistinctActiveCode{
-									code:    int32(c),
-									headVal: -1,
-								})
-								if numSib > 0 {
-									sc.appendZeroAggs(numSib)
-								}
-							} else {
-								ai = slot.entry
-							}
-						}
-					}
-					if kNull {
-						if sc.nullActiveIdx < 0 {
-							ai = int32(len(activeCodes))
-							sc.nullActiveIdx = ai
-							activeCodes = append(activeCodes, dictDistinctActiveCode{
-								code:    -1,
-								headVal: -1,
-							})
-							if numSib > 0 {
-								sc.appendZeroAggs(numSib)
-							}
-						} else {
-							ai = sc.nullActiveIdx
-						}
-					}
-					if numSib > 0 {
-						base := int(ai) * numSib
-						oldArenaCap := cap(sc.activeAggStrArena)
-						safe, uerr := updateTypedAggsRow(
-							batch, p.siblingAggs, lockedSibKinds,
-							sc.activeAggs[base:base+numSib], &sc.activeAggStrArena,
-							r, sem, maxMem, &curMem, &peakMem,
-						)
-						if newArenaCap := cap(sc.activeAggStrArena); newArenaCap > oldArenaCap {
-							sc.accounted += int64(newArenaCap - oldArenaCap)
-						}
-						if uerr != nil {
-							return uerr
-						}
-						if !safe {
-							fallbackHit.Store(true)
-							return errUnnestEarlyStop
-						}
-					}
-					if !(valNullable && columnarRowIsNullOrMissing(vCol, r)) {
-						v := vs[r]
-						if dpc != nil && rowCode < uDict && rowCode <= math.MaxUint32 {
-							if dpc.seenOrRecord(uint32(rowCode), v) {
-								return nil
-							}
-						}
-						if partDedup != nil && !partDedup.disabled {
-							dedupKey := int64(-1)
-							if rowCode < uDict {
-								dedupKey = int64(rowCode)
-							}
-							h := uint64(dedupKey)*0x9e3779b97f4a7c15 ^ uint64(v)*0xbf58476d1ce4e5b9
-							if partDedup.seenOrInsert(dedupKey, v, h^(h>>32)) {
-								return nil
-							}
-						}
-						ac := &activeCodes[ai]
-						if ac.valCount == 0 {
-							ac.firstVal = v
-							ac.valCount = 1
-						} else if v != ac.firstVal && (ac.headVal < 0 || valNodes[ac.headVal].val != v) {
-							ni := int32(len(valNodes))
-							valNodes = append(valNodes, dictDistinctValNode{val: v, next: ac.headVal})
-							ac.headVal = ni
-							ac.valCount++
-						}
-					}
-					return nil
-				}
-
-				if useSameColDictPushdown {
-					switch filterMode {
-					case dictFilterSingleExcl:
-						excl := filterCode
-						for r := 0; r < n; r++ {
-							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
-								continue
-							}
-							c := getCode(r)
-							if c == excl || uint64(c) >= uDict {
-								continue
-							}
-							if err := processRow(r); err != nil {
-								return err
-							}
-							if r&1023 == 1023 {
-								if err := ctx.Err(); err != nil {
-									return err
-								}
-							}
-						}
-					case dictFilterSingleIncl:
-						incl := filterCode
-						for r := 0; r < n; r++ {
-							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
-								continue
-							}
-							if getCode(r) != incl {
-								continue
-							}
-							if err := processRow(r); err != nil {
-								return err
-							}
-							if r&1023 == 1023 {
-								if err := ctx.Err(); err != nil {
-									return err
-								}
-							}
-						}
-					case dictFilterAll:
-						for r := 0; r < n; r++ {
-							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
-								continue
-							}
-							if uint64(getCode(r)) >= uDict {
-								continue
-							}
-							if err := processRow(r); err != nil {
-								return err
-							}
-							if r&1023 == 1023 {
-								if err := ctx.Err(); err != nil {
-									return err
-								}
-							}
-						}
-					default: // dictFilterLUTMode
-						for r := 0; r < n; r++ {
-							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
-								continue
-							}
-							c := getCode(r)
-							if uint64(c) >= uDict || filterLUT[c] == 0 {
-								continue
-							}
-							if err := processRow(r); err != nil {
-								return err
-							}
-							if r&1023 == 1023 {
-								if err := ctx.Err(); err != nil {
-									return err
-								}
-							}
-						}
-					}
-				} else if batchHasFilter {
-					for i, r := range matched {
-						if err := processRow(r); err != nil {
-							return err
-						}
-						if i&1023 == 1023 {
-							if err := ctx.Err(); err != nil {
-								return err
-							}
-						}
-					}
-				} else {
-					for r := 0; r < n; r++ {
-						if vis != nil && !vis[r] {
-							continue
-						}
-						if err := processRow(r); err != nil {
-							return err
-						}
-						if r&1023 == 1023 {
-							if err := ctx.Err(); err != nil {
-								return err
-							}
-						}
-					}
-				}
-			}
-
-			sc.activeCodes = activeCodes
-			sc.valNodes = valNodes
-			if curB := sc.approxBytes(); curB > sc.accounted {
-				need := curB - sc.accounted
-				if !tryReserveAtomicMem(&curMem, &peakMem, need, maxMem) {
-					okReserved := false
-					if allowSpill {
-						for attempt := 0; attempt < 4 && !okReserved; attempt++ {
-							if _, serr := spillWorkerParts(wp); serr != nil {
-								return serr
-							}
-							if serr := spillIdlePeersAndDrop(workerID); serr != nil {
-								return serr
-							}
-							if tryReserveAtomicMem(&curMem, &peakMem, need, maxMem) {
-								okReserved = true
-								break
-							}
-							runtime.Gosched()
-						}
-					}
-					if !okReserved {
-						return ErrMemoryLimitExceeded
-					}
-				}
-				sc.accounted = curB
-			}
-
-			if len(activeCodes) == 0 {
-				return nil
-			}
 
 			preHashes := keyCol0.DictHashes
 			hasPreHashes := len(preHashes) >= dictLen
@@ -4877,108 +4313,711 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				}
 			}
 
-			for ai := range activeCodes {
-				if ai&1023 == 1023 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
+			totalUnits := n
+			if batchHasFilter && !useSameColDictPushdown {
+				totalUnits = len(matched)
+			}
+			unitStep := totalUnits
+			if allowSpill && maxMem > 0 && maxMem < 4<<20 && unitStep > 512 {
+				unitStep = 512
+			}
+			if unitStep < 1 {
+				unitStep = 1
+			}
+
+			for winStart := 0; winStart < totalUnits; winStart += unitStep {
+				winEnd := min(winStart+unitStep, totalUnits)
+				if winStart > 0 && !sc.nextCodeMap(dictLen, maxMem, &curMem, &peakMem) {
+					return ErrMemoryLimitExceeded
 				}
-				ac := &activeCodes[ai]
-				var (
-					kh        uint64
-					kb        []byte
-					refCode   uint64
-					strLen    uint32
-					isNullKey bool
-					isRefKey  bool
-				)
-				if ac.code < 0 {
-					isNullKey = true
-					kh = bytesKeyNullHash
+
+				sc.activeCodes = sc.activeCodes[:0]
+				sc.valNodes = sc.valNodes[:0]
+				sc.activeAggs = sc.activeAggs[:0]
+				sc.activeAggStrArena = sc.activeAggStrArena[:0]
+				sc.nullActiveIdx = -1
+
+				codeMap := sc.codeMap
+				curGen := sc.codeMapGen
+				activeCodes := sc.activeCodes
+				valNodes := sc.valNodes
+
+				// Ultra-fast dense path: 0 sibling aggs, non-null val (e.g. Q13).
+				if numSib == 0 && !valNullable {
+					var (
+						lastPairCode int64
+						lastPairV    int64
+						hasLastPair  bool
+					)
+					recordCodeVal := func(c int64, v int64) {
+						if hasLastPair && c == lastPairCode && v == lastPairV {
+							return
+						}
+						lastPairCode, lastPairV, hasLastPair = c, v, true
+						if uint64(c) >= uDict {
+							if partDedup != nil && !partDedup.disabled && partDedup.seenOrInsert(-1, v, pairHash(-1, v)) {
+								return
+							}
+							if sc.nullActiveIdx < 0 {
+								sc.nullActiveIdx = int32(len(activeCodes))
+								activeCodes = append(activeCodes, dictDistinctActiveCode{
+									code:     -1,
+									valCount: 1,
+									headVal:  -1,
+									firstVal: v,
+								})
+							} else {
+								ac := &activeCodes[sc.nullActiveIdx]
+								if v == ac.firstVal || (ac.headVal >= 0 && valNodes[ac.headVal].val == v) {
+									return
+								}
+								ni := int32(len(valNodes))
+								valNodes = append(valNodes, dictDistinctValNode{val: v, next: ac.headVal})
+								ac.headVal = ni
+								ac.valCount++
+							}
+							return
+						}
+						if dpc != nil && uint64(c) <= math.MaxUint32 && dpc.seenOrRecord(uint32(c), v) {
+							return
+						}
+						if partDedup != nil && !partDedup.disabled {
+							h := uint64(c)*0x9e3779b97f4a7c15 ^ uint64(v)*0xbf58476d1ce4e5b9
+							if partDedup.seenOrInsert(c, v, h^(h>>32)) {
+								return
+							}
+						}
+						slot := &codeMap[c]
+						if slot.gen != curGen {
+							ai := int32(len(activeCodes))
+							slot.gen = curGen
+							slot.entry = ai
+							activeCodes = append(activeCodes, dictDistinctActiveCode{
+								code:     int32(c),
+								valCount: 1,
+								headVal:  -1,
+								firstVal: v,
+							})
+						} else {
+							ac := &activeCodes[slot.entry]
+							if v == ac.firstVal || (ac.headVal >= 0 && valNodes[ac.headVal].val == v) {
+								return
+							}
+							ni := int32(len(valNodes))
+							valNodes = append(valNodes, dictDistinctValNode{val: v, next: ac.headVal})
+							ac.headVal = ni
+							ac.valCount++
+						}
+					}
+
+					useDPC := dpc != nil && uDict <= math.MaxUint32
+					if useSameColDictPushdown && !keyNullable && vis == nil {
+						switch filterMode {
+						case dictFilterSingleExcl:
+							excl := filterCode
+							for start := winStart; start < winEnd; start += 4096 {
+								end := min(start+4096, winEnd)
+								for r := start; r < end; r++ {
+									c := getCode(r)
+									if c == excl || uint64(c) >= uDict {
+										continue
+									}
+									v := vs[r]
+									if hasLastPair && c == lastPairCode && v == lastPairV {
+										continue
+									}
+									lastPairCode, lastPairV, hasLastPair = c, v, true
+									if useDPC && dpc.seenOrRecord(uint32(c), v) {
+										continue
+									}
+									if partDedup != nil && !partDedup.disabled {
+										h := uint64(c)*0x9e3779b97f4a7c15 ^ uint64(v)*0xbf58476d1ce4e5b9
+										if partDedup.seenOrInsert(c, v, h^(h>>32)) {
+											continue
+										}
+									}
+									slot := &codeMap[c]
+									if slot.gen != curGen {
+										ai := int32(len(activeCodes))
+										slot.gen = curGen
+										slot.entry = ai
+										activeCodes = append(activeCodes, dictDistinctActiveCode{
+											code:     int32(c),
+											valCount: 1,
+											headVal:  -1,
+											firstVal: v,
+										})
+									} else {
+										ac := &activeCodes[slot.entry]
+										if v == ac.firstVal || (ac.headVal >= 0 && valNodes[ac.headVal].val == v) {
+											continue
+										}
+										ni := int32(len(valNodes))
+										valNodes = append(valNodes, dictDistinctValNode{val: v, next: ac.headVal})
+										ac.headVal = ni
+										ac.valCount++
+									}
+								}
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+						case dictFilterLUTMode:
+							for start := winStart; start < winEnd; start += 4096 {
+								end := min(start+4096, winEnd)
+								for r := start; r < end; r++ {
+									c := getCode(r)
+									if uint64(c) >= uDict || filterLUT[c] == 0 {
+										continue
+									}
+									v := vs[r]
+									if hasLastPair && c == lastPairCode && v == lastPairV {
+										continue
+									}
+									lastPairCode, lastPairV, hasLastPair = c, v, true
+									if useDPC && dpc.seenOrRecord(uint32(c), v) {
+										continue
+									}
+									if partDedup != nil && !partDedup.disabled {
+										h := uint64(c)*0x9e3779b97f4a7c15 ^ uint64(v)*0xbf58476d1ce4e5b9
+										if partDedup.seenOrInsert(c, v, h^(h>>32)) {
+											continue
+										}
+									}
+									slot := &codeMap[c]
+									if slot.gen != curGen {
+										ai := int32(len(activeCodes))
+										slot.gen = curGen
+										slot.entry = ai
+										activeCodes = append(activeCodes, dictDistinctActiveCode{
+											code:     int32(c),
+											valCount: 1,
+											headVal:  -1,
+											firstVal: v,
+										})
+									} else {
+										ac := &activeCodes[slot.entry]
+										if v == ac.firstVal || (ac.headVal >= 0 && valNodes[ac.headVal].val == v) {
+											continue
+										}
+										ni := int32(len(valNodes))
+										valNodes = append(valNodes, dictDistinctValNode{val: v, next: ac.headVal})
+										ac.headVal = ni
+										ac.valCount++
+									}
+								}
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+						case dictFilterAll:
+							for start := winStart; start < winEnd; start += 4096 {
+								end := min(start+4096, winEnd)
+								for r := start; r < end; r++ {
+									c := getCode(r)
+									if uint64(c) >= uDict {
+										continue
+									}
+									v := vs[r]
+									if hasLastPair && c == lastPairCode && v == lastPairV {
+										continue
+									}
+									lastPairCode, lastPairV, hasLastPair = c, v, true
+									if useDPC && dpc.seenOrRecord(uint32(c), v) {
+										continue
+									}
+									if partDedup != nil && !partDedup.disabled {
+										h := uint64(c)*0x9e3779b97f4a7c15 ^ uint64(v)*0xbf58476d1ce4e5b9
+										if partDedup.seenOrInsert(c, v, h^(h>>32)) {
+											continue
+										}
+									}
+									slot := &codeMap[c]
+									if slot.gen != curGen {
+										ai := int32(len(activeCodes))
+										slot.gen = curGen
+										slot.entry = ai
+										activeCodes = append(activeCodes, dictDistinctActiveCode{
+											code:     int32(c),
+											valCount: 1,
+											headVal:  -1,
+											firstVal: v,
+										})
+									} else {
+										ac := &activeCodes[slot.entry]
+										if v == ac.firstVal || (ac.headVal >= 0 && valNodes[ac.headVal].val == v) {
+											continue
+										}
+										ni := int32(len(valNodes))
+										valNodes = append(valNodes, dictDistinctValNode{val: v, next: ac.headVal})
+										ac.headVal = ni
+										ac.valCount++
+									}
+								}
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+						case dictFilterSingleIncl:
+							incl := filterCode
+							for start := winStart; start < winEnd; start += 4096 {
+								end := min(start+4096, winEnd)
+								for r := start; r < end; r++ {
+									c := getCode(r)
+									if c != incl {
+										continue
+									}
+									recordCodeVal(c, vs[r])
+								}
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+						}
+					} else if !useSameColDictPushdown && !batchHasFilter && !keyNullable && vis == nil {
+						for start := winStart; start < winEnd; start += 4096 {
+							end := min(start+4096, winEnd)
+							for r := start; r < end; r++ {
+								recordCodeVal(getCode(r), vs[r])
+							}
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+					} else if useSameColDictPushdown {
+						switch filterMode {
+						case dictFilterSingleExcl:
+							excl := filterCode
+							for r := winStart; r < winEnd; r++ {
+								if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+									continue
+								}
+								c := getCode(r)
+								if c == excl || uint64(c) >= uDict {
+									continue
+								}
+								recordCodeVal(c, vs[r])
+								if r&1023 == 1023 {
+									if err := ctx.Err(); err != nil {
+										return err
+									}
+								}
+							}
+						case dictFilterSingleIncl:
+							incl := filterCode
+							for r := winStart; r < winEnd; r++ {
+								if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+									continue
+								}
+								c := getCode(r)
+								if c != incl {
+									continue
+								}
+								recordCodeVal(c, vs[r])
+								if r&1023 == 1023 {
+									if err := ctx.Err(); err != nil {
+										return err
+									}
+								}
+							}
+						case dictFilterAll:
+							for r := winStart; r < winEnd; r++ {
+								if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+									continue
+								}
+								c := getCode(r)
+								if uint64(c) >= uDict {
+									continue
+								}
+								recordCodeVal(c, vs[r])
+								if r&1023 == 1023 {
+									if err := ctx.Err(); err != nil {
+										return err
+									}
+								}
+							}
+						default: // dictFilterLUTMode
+							for r := winStart; r < winEnd; r++ {
+								if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+									continue
+								}
+								c := getCode(r)
+								if uint64(c) >= uDict || filterLUT[c] == 0 {
+									continue
+								}
+								recordCodeVal(c, vs[r])
+								if r&1023 == 1023 {
+									if err := ctx.Err(); err != nil {
+										return err
+									}
+								}
+							}
+						}
+					} else if batchHasFilter {
+						for i := winStart; i < winEnd; i++ {
+							r := matched[i]
+							if keyNullable && columnarRowIsNullOrMissing(keyCol0, r) {
+								recordCodeVal(-1, vs[r])
+							} else {
+								recordCodeVal(getCode(r), vs[r])
+							}
+							if i&1023 == 1023 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+						}
+					} else {
+						for r := winStart; r < winEnd; r++ {
+							if vis != nil && !vis[r] {
+								continue
+							}
+							if keyNullable && columnarRowIsNullOrMissing(keyCol0, r) {
+								recordCodeVal(-1, vs[r])
+							} else {
+								recordCodeVal(getCode(r), vs[r])
+							}
+							if r&1023 == 1023 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+						}
+					}
 				} else {
-					ci := int(ac.code)
-					if hasFlat {
-						sStart := dictOffsets[ci]
-						sEnd := dictOffsets[ci+1]
-						kb = dictArena[sStart:sEnd]
-						strLen = sEnd - sStart
-					} else if dictBytes != nil {
-						kb = dictBytes[ci]
-						strLen = uint32(len(kb))
-					} else {
-						kb = stringAsReadOnlyBytes(dictStrs[ci])
-						strLen = uint32(len(kb))
-					}
-					if uint64(len(kb)) > uint64(dictDistinctMaxInlineKeyLen) {
-						fallbackHit.Store(true)
-						return errUnnestEarlyStop
-					}
-					if useBatchDictRef {
-						isRefKey = true
-						if strLen == 0 {
-							refCode = radixDictRefEmptyPacked
-						} else {
-							refCode = batchRefBase | uint64(uint32(ci))
+					// General coalescing path: supports sibling aggregates (e.g. Q22)
+					// and/or nullable distinct values and/or nullable group keys.
+					processRow := func(r int) error {
+						var ai int32
+						var rowCode uint64 = math.MaxUint64
+						kNull := keyNullable && columnarRowIsNullOrMissing(keyCol0, r)
+						if !kNull {
+							c := getCode(r)
+							if uint64(c) >= uDict {
+								kNull = true
+							} else {
+								rowCode = uint64(c)
+								slot := &codeMap[c]
+								if slot.gen != curGen {
+									ai = int32(len(activeCodes))
+									slot.gen = curGen
+									slot.entry = ai
+									activeCodes = append(activeCodes, dictDistinctActiveCode{
+										code:    int32(c),
+										headVal: -1,
+									})
+									if numSib > 0 {
+										sc.appendZeroAggs(numSib)
+									}
+								} else {
+									ai = slot.entry
+								}
+							}
 						}
+						if kNull {
+							if sc.nullActiveIdx < 0 {
+								ai = int32(len(activeCodes))
+								sc.nullActiveIdx = ai
+								activeCodes = append(activeCodes, dictDistinctActiveCode{
+									code:    -1,
+									headVal: -1,
+								})
+								if numSib > 0 {
+									sc.appendZeroAggs(numSib)
+								}
+							} else {
+								ai = sc.nullActiveIdx
+							}
+						}
+						if numSib > 0 {
+							base := int(ai) * numSib
+							oldArenaCap := cap(sc.activeAggStrArena)
+							safe, uerr := updateTypedAggsRow(
+								batch, p.siblingAggs, lockedSibKinds,
+								sc.activeAggs[base:base+numSib], &sc.activeAggStrArena,
+								r, sem, maxMem, &curMem, &peakMem,
+							)
+							if newArenaCap := cap(sc.activeAggStrArena); newArenaCap > oldArenaCap {
+								sc.accounted += int64(newArenaCap - oldArenaCap)
+							}
+							if uerr != nil {
+								return uerr
+							}
+							if !safe {
+								fallbackHit.Store(true)
+								return errUnnestEarlyStop
+							}
+						}
+						if !(valNullable && columnarRowIsNullOrMissing(vCol, r)) {
+							v := vs[r]
+							if dpc != nil && rowCode < uDict && rowCode <= math.MaxUint32 {
+								if dpc.seenOrRecord(uint32(rowCode), v) {
+									return nil
+								}
+							}
+							if partDedup != nil && !partDedup.disabled {
+								dedupKey := int64(-1)
+								if rowCode < uDict {
+									dedupKey = int64(rowCode)
+								}
+								h := uint64(dedupKey)*0x9e3779b97f4a7c15 ^ uint64(v)*0xbf58476d1ce4e5b9
+								if partDedup.seenOrInsert(dedupKey, v, h^(h>>32)) {
+									return nil
+								}
+							}
+							ac := &activeCodes[ai]
+							if ac.valCount == 0 {
+								ac.firstVal = v
+								ac.valCount = 1
+							} else if v != ac.firstVal && (ac.headVal < 0 || valNodes[ac.headVal].val != v) {
+								ni := int32(len(valNodes))
+								valNodes = append(valNodes, dictDistinctValNode{val: v, next: ac.headVal})
+								ac.headVal = ni
+								ac.valCount++
+							}
+						}
+						return nil
 					}
-					if hasPreHashes {
-						kh = preHashes[ci]
-					} else if useCodeHash {
-						hs := &codeHash[ci]
-						if hs.gen == codeHashGen {
-							kh = hs.hash
-						} else {
-							kh = xxh3.Hash(kb)
-							hs.gen = codeHashGen
-							hs.hash = kh
+
+					if useSameColDictPushdown {
+						switch filterMode {
+						case dictFilterSingleExcl:
+							excl := filterCode
+							for r := winStart; r < winEnd; r++ {
+								if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+									continue
+								}
+								c := getCode(r)
+								if c == excl || uint64(c) >= uDict {
+									continue
+								}
+								if err := processRow(r); err != nil {
+									return err
+								}
+								if r&1023 == 1023 {
+									if err := ctx.Err(); err != nil {
+										return err
+									}
+								}
+							}
+						case dictFilterSingleIncl:
+							incl := filterCode
+							for r := winStart; r < winEnd; r++ {
+								if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+									continue
+								}
+								if getCode(r) != incl {
+									continue
+								}
+								if err := processRow(r); err != nil {
+									return err
+								}
+								if r&1023 == 1023 {
+									if err := ctx.Err(); err != nil {
+										return err
+									}
+								}
+							}
+						case dictFilterAll:
+							for r := winStart; r < winEnd; r++ {
+								if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+									continue
+								}
+								if uint64(getCode(r)) >= uDict {
+									continue
+								}
+								if err := processRow(r); err != nil {
+									return err
+								}
+								if r&1023 == 1023 {
+									if err := ctx.Err(); err != nil {
+										return err
+									}
+								}
+							}
+						default: // dictFilterLUTMode
+							for r := winStart; r < winEnd; r++ {
+								if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+									continue
+								}
+								c := getCode(r)
+								if uint64(c) >= uDict || filterLUT[c] == 0 {
+									continue
+								}
+								if err := processRow(r); err != nil {
+									return err
+								}
+								if r&1023 == 1023 {
+									if err := ctx.Err(); err != nil {
+										return err
+									}
+								}
+							}
+						}
+					} else if batchHasFilter {
+						for i := winStart; i < winEnd; i++ {
+							r := matched[i]
+							if err := processRow(r); err != nil {
+								return err
+							}
+							if i&1023 == 1023 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
 						}
 					} else {
-						kh = xxh3.Hash(kb)
+						for r := winStart; r < winEnd; r++ {
+							if vis != nil && !vis[r] {
+								continue
+							}
+							if err := processRow(r); err != nil {
+								return err
+							}
+							if r&1023 == 1023 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+						}
 					}
 				}
 
-				var aggs []typedAggAccum
-				sibBytes := 0
-				if numSib > 0 {
-					aggs = sc.activeAggs[ai*numSib : (ai+1)*numSib]
-					sibBytes = dictDistinctSibEncodedBytes(p.siblingAggs, lockedSibKinds, aggs)
-				}
-				keyRecBytes := len(kb)
-				if isRefKey {
-					keyRecBytes = 8
-				} else if isNullKey {
-					keyRecBytes = 0
-				}
-				recSize := 16 + keyRecBytes + sibBytes + int(ac.valCount)*8
-				partIdx := int(kh >> partShift)
-				pb := &wp.parts[partIdx]
-				if len(pb.buf)+recSize <= cap(pb.buf) {
-					if isRefKey {
-						if numSib == 0 {
-							pb.appendCoalescedRefNoSibInline(kh, refCode, strLen, ac, valNodes, recSize)
-						} else {
-							pb.appendCoalescedRefFast(kh, refCode, strLen, ac, valNodes, p.siblingAggs, lockedSibKinds, aggs, sc.activeAggStrArena, recSize, 0)
+				sc.activeCodes = activeCodes
+				sc.valNodes = valNodes
+				if curB := sc.approxBytes(); curB > sc.accounted {
+					need := curB - sc.accounted
+					if !tryReserveAtomicMem(&curMem, &peakMem, need, maxMem) {
+						okReserved := false
+						if allowSpill {
+							for attempt := 0; attempt < 4 && !okReserved; attempt++ {
+								if _, serr := spillWorkerParts(wp); serr != nil {
+									return serr
+								}
+								if serr := spillIdlePeersAndDrop(workerID); serr != nil {
+									return serr
+								}
+								if tryReserveAtomicMem(&curMem, &peakMem, need, maxMem) {
+									okReserved = true
+									break
+								}
+								runtime.Gosched()
+							}
 						}
-					} else if numSib == 0 && !isNullKey {
-						pb.appendCoalescedNoSibInline(kh, kb, ac, valNodes, recSize)
-					} else {
-						pb.appendCoalescedFast(kh, kb, isNullKey, ac, valNodes, p.siblingAggs, lockedSibKinds, aggs, sc.activeAggStrArena, recSize, 0)
+						if !okReserved {
+							return ErrMemoryLimitExceeded
+						}
 					}
+					sc.accounted = curB
+				}
+
+				if len(activeCodes) == 0 {
 					continue
 				}
-				var wantCap int
-				var err error
-				pb, wantCap, err = ensurePartRoom(workerID, wp, partIdx, recSize)
-				if err != nil {
-					return err
-				}
-				if isRefKey {
-					pb.appendCoalescedRefFast(kh, refCode, strLen, ac, valNodes, p.siblingAggs, lockedSibKinds, aggs, sc.activeAggStrArena, recSize, wantCap)
-				} else {
-					pb.appendCoalescedFast(kh, kb, isNullKey, ac, valNodes, p.siblingAggs, lockedSibKinds, aggs, sc.activeAggStrArena, recSize, wantCap)
-				}
-				if err := chargePartGrowth(workerID, wp, partIdx, pb); err != nil {
-					return err
+
+				for ai := range activeCodes {
+					if ai&1023 == 1023 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					ac := &activeCodes[ai]
+					var (
+						kh        uint64
+						kb        []byte
+						refCode   uint64
+						strLen    uint32
+						isNullKey bool
+						isRefKey  bool
+					)
+					if ac.code < 0 {
+						isNullKey = true
+						kh = bytesKeyNullHash
+					} else {
+						ci := int(ac.code)
+						if hasFlat {
+							sStart := dictOffsets[ci]
+							sEnd := dictOffsets[ci+1]
+							kb = dictArena[sStart:sEnd]
+							strLen = sEnd - sStart
+						} else if dictBytes != nil {
+							kb = dictBytes[ci]
+							strLen = uint32(len(kb))
+						} else {
+							kb = stringAsReadOnlyBytes(dictStrs[ci])
+							strLen = uint32(len(kb))
+						}
+						if uint64(len(kb)) > uint64(dictDistinctMaxInlineKeyLen) {
+							fallbackHit.Store(true)
+							return errUnnestEarlyStop
+						}
+						if useBatchDictRef {
+							isRefKey = true
+							if strLen == 0 {
+								refCode = radixDictRefEmptyPacked
+							} else {
+								refCode = batchRefBase | uint64(uint32(ci))
+							}
+						}
+						if hasPreHashes {
+							kh = preHashes[ci]
+						} else if useCodeHash {
+							hs := &codeHash[ci]
+							if hs.gen == codeHashGen {
+								kh = hs.hash
+							} else {
+								kh = xxh3.Hash(kb)
+								hs.gen = codeHashGen
+								hs.hash = kh
+							}
+						} else {
+							kh = xxh3.Hash(kb)
+						}
+					}
+
+					var aggs []typedAggAccum
+					sibBytes := 0
+					if numSib > 0 {
+						aggs = sc.activeAggs[ai*numSib : (ai+1)*numSib]
+						sibBytes = dictDistinctSibEncodedBytes(p.siblingAggs, lockedSibKinds, aggs)
+					}
+					keyRecBytes := len(kb)
+					if isRefKey {
+						keyRecBytes = 8
+					} else if isNullKey {
+						keyRecBytes = 0
+					}
+					recSize := 16 + keyRecBytes + sibBytes + int(ac.valCount)*8
+					partIdx := int(kh >> partShift)
+					pb := &wp.parts[partIdx]
+					if len(pb.buf)+recSize <= cap(pb.buf) {
+						if isRefKey {
+							if numSib == 0 {
+								pb.appendCoalescedRefNoSibInline(kh, refCode, strLen, ac, valNodes, recSize)
+							} else {
+								pb.appendCoalescedRefFast(kh, refCode, strLen, ac, valNodes, p.siblingAggs, lockedSibKinds, aggs, sc.activeAggStrArena, recSize, 0)
+							}
+						} else if numSib == 0 && !isNullKey {
+							pb.appendCoalescedNoSibInline(kh, kb, ac, valNodes, recSize)
+						} else {
+							pb.appendCoalescedFast(kh, kb, isNullKey, ac, valNodes, p.siblingAggs, lockedSibKinds, aggs, sc.activeAggStrArena, recSize, 0)
+						}
+						continue
+					}
+					var wantCap int
+					var err error
+					pb, wantCap, err = ensurePartRoom(workerID, wp, partIdx, recSize)
+					if err != nil {
+						return err
+					}
+					if isRefKey {
+						pb.appendCoalescedRefFast(kh, refCode, strLen, ac, valNodes, p.siblingAggs, lockedSibKinds, aggs, sc.activeAggStrArena, recSize, wantCap)
+					} else {
+						pb.appendCoalescedFast(kh, kb, isNullKey, ac, valNodes, p.siblingAggs, lockedSibKinds, aggs, sc.activeAggStrArena, recSize, wantCap)
+					}
+					if err := chargePartGrowth(workerID, wp, partIdx, pb); err != nil {
+						return err
+					}
 				}
 			}
 			return nil
@@ -5416,7 +5455,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	if maxMem > 0 {
 		rem := maxMem - curMem.Load()
 		if rem > 0 {
-			p2PoolBudget = max(rem/int64(phase2Workers*2), 1)
+			div := int64(phase2Workers * 2)
+			if spillStore != nil {
+				div = int64(phase2Workers * 4)
+			}
+			p2PoolBudget = max(rem/div, 1)
 		} else {
 			p2PoolBudget = 1
 		}
@@ -5500,7 +5543,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		if retryList != nil && maxMem > 0 {
 			rem := maxMem - curMem.Load()
 			if rem > 0 {
-				workerPoolBudget = max(rem/2, 1)
+				div := int64(2)
+				if spillStore != nil {
+					div = 4
+				}
+				workerPoolBudget = max(rem/div, 1)
 			} else {
 				workerPoolBudget = 1
 			}
@@ -5866,10 +5913,14 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			vals := partValCounts[pi]
 
 			if tbl == nil {
-				if tinyBudget {
+				if tinyBudget || (spillStore != nil && maxMem > 0 && maxMem <= 2<<20) {
 					tbl = newDictDistinctPhase2Table(64, numSib)
 				} else {
-					tbl = acquireDictDistinctPhase2Table(64, numSib, workerPoolBudget)
+					tblBudget := workerPoolBudget
+					if maxMem > 0 {
+						tblBudget = max(workerPoolBudget-setHeld, 1)
+					}
+					tbl = acquireDictDistinctPhase2Table(64, numSib, tblBudget)
 				}
 				initBytes := tbl.approxBytes()
 				if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
@@ -6072,8 +6123,26 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 					})
 				}
 				rerr := readSpill()
-				if !enteredFn && !setReady && errors.Is(rerr, ErrMemoryLimitExceeded) && setHeld > 0 {
+				if !enteredFn && !setReady && errors.Is(rerr, ErrMemoryLimitExceeded) && (setHeld > 0 || (len(tbl.keys) == 0 && tbl.accounted > 1024)) {
 					releaseWorkerSet()
+					if len(tbl.keys) == 0 && tbl.accounted > 1024 {
+						curMem.Add(-tbl.accounted)
+						tbl.accounted = 0
+						releaseDictDistinctPhase2Table(tbl)
+						tbl = newDictDistinctPhase2Table(64, numSib)
+						initB := tbl.approxBytes()
+						if !tryReserveAtomicMem(&curMem, &peakMem, initB, maxMem) {
+							tbl = nil
+							if deferOOM {
+								queueRetryPart(pi)
+								return true
+							}
+							setPhase2Err(ErrMemoryLimitExceeded)
+							return false
+						}
+						tbl.accounted = initB
+						tbl.dictRefs = phase2DictRefs
+					}
 					rerr = readSpill()
 				}
 				if rerr == nil && deferOOM && dictDistinctPhase2SpillInjectRetryOOM.Swap(false) {
@@ -7273,6 +7342,11 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 	spillWatermark := (maxMem * 7) / 8
 	tinyBudget := maxMem > 0 && maxMem < 1<<20
 	allowSpill := maxMem >= dictDistinctMinSpillBudget
+	if maxMem > 0 && allowSpill && phase1Workers > 1 {
+		if maxByMem := int(maxMem / (384 << 10)); maxByMem < phase1Workers {
+			phase1Workers = max(maxByMem, 1)
+		}
+	}
 	spillChunkMaxRecs := strDistinctMaxChunkRecs
 	if maxMem > 0 {
 		if capByMem := int((maxMem / 32) / strDistinctRecBytes); capByMem < spillChunkMaxRecs {

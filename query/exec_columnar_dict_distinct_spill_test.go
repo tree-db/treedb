@@ -17,6 +17,14 @@ import (
 
 func buildDictDistinctSpillTestCollection(t *testing.T, rows int, strVal bool) (*collections.Collection, *collections.CollectionManager, func()) {
 	t.Helper()
+	return buildDictDistinctSpillTestCollectionWithValMod(t, rows, strVal, 6000)
+}
+
+func buildDictDistinctSpillTestCollectionWithValMod(t *testing.T, rows int, strVal bool, valMod int) (*collections.Collection, *collections.CollectionManager, func()) {
+	t.Helper()
+	if valMod < 1 {
+		valMod = 6000
+	}
 	opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
 	opts.BackgroundCheckpointInterval = -1
 	opts.BackgroundCheckpointIdleDuration = -1
@@ -98,7 +106,7 @@ func buildDictDistinctSpillTestCollection(t *testing.T, rows int, strVal bool) (
 				if i%41 == 0 {
 					val = nil
 				} else {
-					val = int64((i * 17) % 6000)
+					val = int64((i * 17) % valMod)
 				}
 			}
 			raw, err := json.Marshal(map[string]any{
@@ -491,8 +499,10 @@ func TestDictDistinctPartSpill_ParallelPhase2RetryParity(t *testing.T) {
 	defer dictDistinctPhase2SpillInjectRetryOOM.Store(prevInject)
 
 	// Build enough distinct (k, v) pairs to force Phase-1 spilling above 1 MiB
-	// (keeping tinyBudget=false so Phase 2 runs with phase2Workers > 1).
-	col, mgr, cleanup := buildDictDistinctSpillTestCollection(t, 80000, false)
+	// deterministically even when background compaction merges L0 parts into one
+	// part (gcd(320, 65537) == 1 -> ~117K irreducible distinct pairs > 1 MiB),
+	// while keeping tinyBudget=false so Phase 2 runs with phase2Workers > 1.
+	col, mgr, cleanup := buildDictDistinctSpillTestCollectionWithValMod(t, 120000, false, 65537)
 	defer cleanup()
 
 	plan := QueryPlan{
@@ -549,5 +559,95 @@ func TestDictDistinctPartSpill_ParallelPhase2RetryParity(t *testing.T) {
 	assertSpillDirsCleaned(t, getDirs())
 	if got := formatQueryRowsForParity(gotRes.Rows); !reflect.DeepEqual(got, want) {
 		t.Fatalf("parallel Phase-2 spill parity mismatch at 1 MiB")
+	}
+}
+
+func seedWarmDictDistinctPoolsForTightBudgetTest() {
+	wp := newDictDistinctWorkerParts(dictDistinctDefaultParts)
+	for i := 0; i < dictDistinctDefaultParts; i++ {
+		data, kind, raw := acquireDictSlab(dictSlabTier0Size)
+		wp.parts[i].buf = data
+		wp.parts[i].curKind = kind
+		wp.parts[i].curRaw = raw
+		wp.parts[i].capBytes = int64(cap(data))
+	}
+	releaseDictDistinctWorkerParts(wp, dictDistinctDefaultParts, nil)
+
+	tbl := newDictDistinctPhase2Table(16384, 4)
+	tbl.ensureEmptyEntryCap(8192)
+	releaseDictDistinctPhase2Table(tbl)
+
+	var used atomic.Int64
+	var held int64
+	ps := &pairFlatSet{
+		tags:  make([]uint8, 8192),
+		slots: make([]pairHashKV, 8192),
+	}
+	releaseDictDistinctPairSet(ps, &used, &held)
+}
+
+func TestDictDistinctPartSpill_WarmPoolsTightBudgetMultiWorkerParity(t *testing.T) {
+	prevDisable := dictDistinctPartForceDisable.Swap(false)
+	defer dictDistinctPartForceDisable.Store(prevDisable)
+
+	col, mgr, cleanup := buildDictDistinctSpillTestCollection(t, 40000, false)
+	defer cleanup()
+
+	plan := QueryPlan{
+		CollectionName: "spill_distinct",
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "k", Expr: Field("k")}},
+			Aggs: []AggSpec{
+				{Name: "cd", Op: AggCountDistinct, Expr: Field("v")},
+				{Name: "cnt", Op: AggCountStar},
+				{Name: "sm", Op: AggSum, Expr: Field("m")},
+				{Name: "mn", Op: AggMin, Expr: Field("m")},
+				{Name: "mx", Op: AggMax, Expr: Field("m")},
+			},
+		},
+		OrderBy: []OrderBySpec{
+			{Field: "cd", Desc: true},
+			{Field: "k", Desc: false},
+		},
+	}
+
+	refCP, err := Compile(col, mgr, plan, QueryOptions{
+		Workers:        4,
+		NullSemantics:  NullSemanticsSQL,
+		MaxMemoryBytes: 64 << 20,
+	})
+	if err != nil {
+		t.Fatalf("Compile ref: %v", err)
+	}
+	refRes, err := refCP.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute ref: %v", err)
+	}
+	want := formatQueryRowsForParity(refRes.Rows)
+
+	for _, budget := range []int64{768 << 10, 1 << 20} {
+		for iter := 0; iter < 3; iter++ {
+			seedWarmDictDistinctPoolsForTightBudgetTest()
+			getDirs := captureDictEvalSpillDirs(t)
+			cp, err := Compile(col, mgr, plan, QueryOptions{
+				Workers:        4,
+				NullSemantics:  NullSemanticsSQL,
+				MaxMemoryBytes: budget,
+			})
+			if err != nil {
+				t.Fatalf("budget=%dKiB iter=%d Compile: %v", budget>>10, iter, err)
+			}
+			gotRes, err := cp.Execute(context.Background())
+			if err != nil {
+				t.Fatalf("budget=%dKiB iter=%d Execute with warm pools: %v", budget>>10, iter, err)
+			}
+			if gotRes.Stats.MemoryBytesUsed > budget {
+				t.Fatalf("budget=%dKiB iter=%d peak memory %d exceeded budget %d", budget>>10, iter, gotRes.Stats.MemoryBytesUsed, budget)
+			}
+			assertSpillDirsCleaned(t, getDirs())
+			if got := formatQueryRowsForParity(gotRes.Rows); !reflect.DeepEqual(got, want) {
+				t.Fatalf("budget=%dKiB iter=%d warm-pool spill parity mismatch", budget>>10, iter)
+			}
+		}
 	}
 }

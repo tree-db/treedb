@@ -1115,4 +1115,12 @@ func TestWindowAggPushdown_Round4GroupByBindingFixes(t *testing.T) {
 	if len(gotQual) != 3 || gotQual[0][0] != int64(10) || gotQual[0][1] != int64(100) || gotQual[1][0] != int64(10) || gotQual[1][1] != int64(300) || gotQual[2][0] != int64(20) || gotQual[2][1] != int64(200) {
 		t.Fatalf(`qualified "AMOUNT"/"amount" mismatch: got %v`, gotQual)
 	}
+
+	// 4. Grouping by "amount" alone must NOT let a post-group reference to ungrouped "AMOUNT" fold onto "amount" (100/200/300).
+	gotUngrouped := execRowNumberQueryRows(t, db, `SELECT "AMOUNT", ROW_NUMBER() OVER () AS rn FROM wap_r4 GROUP BY "amount"`)
+	for _, row := range gotUngrouped {
+		if v, ok := row[0].(int64); ok && (v == 100 || v == 200 || v == 300) {
+			t.Fatalf(`ungrouped "AMOUNT" erroneously folded onto grouped "amount": got %v`, gotUngrouped)
+		}
+	}
 }

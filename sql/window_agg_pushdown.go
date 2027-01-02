@@ -138,8 +138,12 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 	}
 	schemaCols := collectionDeclaredColumnNames(meta)
 	schemaColSet := make(map[string]bool, len(schemaCols))
+	schemaColExact := make(map[string]bool, len(schemaCols))
+	schemaColFoldCount := make(map[string]int, len(schemaCols))
 	for _, cn := range schemaCols {
 		schemaColSet[strings.ToLower(cn)] = true
+		schemaColExact[cn] = true
+		schemaColFoldCount[strings.ToLower(cn)]++
 	}
 
 	const synthCTEName = "__cb1b4_win_agg_src"
@@ -187,12 +191,14 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 	grpByColFold := make(map[string]colBinding, len(stmt.GroupBy))
 	grpByAliasExact := make(map[string]string, len(stmt.GroupBy))
 	grpByAliasExactAmbig := make(map[string]bool)
+	matchesFromQualifier := func(q string) bool {
+		return q == fromAlias
+	}
 	recordCol := func(id *IdentExpr, aliasName string) bool {
 		if id == nil || len(id.Parts) == 0 {
 			return true
 		}
-		if len(id.Parts) == 2 &&
-			!(strings.EqualFold(id.Parts[0], fromAlias) || strings.EqualFold(id.Parts[0], stmt.From.Name)) {
+		if len(id.Parts) == 2 && !matchesFromQualifier(id.Parts[0]) {
 			// Do not record JSON sub-paths (e.g. j.amount) as column bindings.
 			return true
 		}
@@ -224,7 +230,17 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 		if sl, ok := grpByColExact[name]; ok {
 			return sl, true
 		}
-		if b, ok := grpByColFold[strings.ToLower(name)]; ok && !b.ambig {
+		// Never fold an exact ungrouped source column (e.g. "K") onto a
+		// differently-cased grouped column (e.g. k), or fold across multiple
+		// case-colliding source columns.
+		if schemaColExact[name] {
+			return "", false
+		}
+		low := strings.ToLower(name)
+		if schemaColFoldCount[low] > 1 {
+			return "", false
+		}
+		if b, ok := grpByColFold[low]; ok && !b.ambig {
 			return b.slot, true
 		}
 		return "", false
@@ -380,9 +396,8 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 						return &IdentExpr{Parts: []string{sl}}, true
 					}
 				}
-			} else if len(n.Parts) == 2 &&
-				(strings.EqualFold(n.Parts[0], fromAlias) || strings.EqualFold(n.Parts[0], stmt.From.Name)) {
-				// Qualified t.col only resolves against real GROUP BY columns, never SELECT aliases.
+			} else if len(n.Parts) == 2 && matchesFromQualifier(n.Parts[0]) {
+				// Qualified t.col only resolves against exact source qualifier and real GROUP BY columns.
 				if sl, ok := lookupCol(n.Parts[1]); ok {
 					return &IdentExpr{Parts: []string{sl}}, true
 				}

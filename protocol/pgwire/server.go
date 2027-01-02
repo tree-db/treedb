@@ -598,6 +598,8 @@ type portal struct {
 	rowCancel        context.CancelFunc
 	rowCancelID      uint64
 	savepointDepth   int
+	budgetRelease    func()
+	budgetGrant      int64
 }
 
 func (p *portal) materializeArgs() {
@@ -671,6 +673,17 @@ func (p *portal) closeRows() {
 		}
 		rowCancel()
 	}
+	p.releaseBudget()
+}
+
+func (p *portal) releaseBudget() {
+	if p == nil || p.budgetRelease == nil {
+		return
+	}
+	rel := p.budgetRelease
+	p.budgetRelease = nil
+	p.budgetGrant = 0
+	rel()
 }
 
 const (
@@ -1694,6 +1707,10 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 }
 
 func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (release func(), sqlErr error, wireErr error) {
+	return c.acquireQueryAdmissionForPortal(ctx, sql, nil)
+}
+
+func (c *connHandler) acquireQueryAdmissionForPortal(ctx context.Context, sql string, p *portal) (release func(), sqlErr error, wireErr error) {
 	// Active explicit or implicit transactions (and sessions holding
 	// transaction- or session-scoped advisory locks) may already hold locks
 	// that another admitted query is waiting on; bypass the admission queue to
@@ -1704,6 +1721,11 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 	if isLightweightAdmissionBypassSQL(sql) {
 		return nil, nil, nil
 	}
+	// If resuming a suspended portal or executing alongside another open portal
+	// on this same single-threaded connection, acquire only the execution slot
+	// and reuse/bypass pool reservation so the connection cannot deadlock on
+	// memory held by its own suspended cursor.
+	skipPoolReserve := p != nil && (p.rows != nil || p.directRows != nil || p.budgetRelease != nil || c.hasOtherOpenPortal(p))
 	var (
 		rel           func()
 		err           error
@@ -1733,6 +1755,12 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 		}
 		if err != nil || rel == nil {
 			return rel, err, nil
+		}
+		if skipPoolReserve {
+			if p != nil && p.budgetGrant > 0 {
+				grantedMaxMem = p.budgetGrant
+			}
+			break
 		}
 		waitCh := c.srv.admission.poolWaitCh()
 		grantedMaxMem, chargedMaxMem, ok = c.srv.admission.tryReserveQueryBudget(requestedMaxMem)
@@ -1770,12 +1798,27 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 		c.srv.admission.reclaimPendingOrPressure()
 	}
 	origRel := rel
+	var budgetRel func()
+	if !skipPoolReserve && (grantedMaxMem > 0 || chargedMaxMem > 0) {
+		var budgetReleased atomic.Bool
+		budgetRel = func() {
+			if budgetReleased.CompareAndSwap(false, true) {
+				c.srv.admission.releaseQueryBudget(chargedMaxMem)
+			}
+		}
+		if p != nil {
+			p.budgetRelease = budgetRel
+			p.budgetGrant = grantedMaxMem
+		}
+	}
 	var released atomic.Bool
 	c.admittedQueryMaxMem.Store(grantedMaxMem)
 	rel = func() {
 		if released.CompareAndSwap(false, true) {
 			c.admittedQueryMaxMem.Store(0)
-			c.srv.admission.releaseQueryBudget(chargedMaxMem)
+			if p == nil && budgetRel != nil {
+				budgetRel()
+			}
 			defer origRel()
 			collections.TrimGlobalColumnBlockCacheForPressure()
 			c.srv.admission.reclaimPendingOrPressure()
@@ -2507,7 +2550,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			return c.wc.writeCommandComplete(ps.tag)
 		}
 		if c.srv.admission != nil {
-			release, aErr, wErr := c.acquireQueryAdmission(ctx, ps.rawSQL)
+			release, aErr, wErr := c.acquireQueryAdmissionForPortal(ctx, ps.rawSQL, p)
 			if wErr != nil {
 				return wErr
 			}
@@ -2517,6 +2560,11 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			if release != nil {
 				defer release()
 			}
+			defer func() {
+				if p.rows == nil && p.directRows == nil {
+					p.releaseBudget()
+				}
+			}()
 		}
 		c.ensureImplicitAdvScope()
 		// Direct streaming fast path for autocommit, non-suspended simple SELECTs:
@@ -2713,7 +2761,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			return c.wc.writeCommandComplete(ps.tag)
 		}
 		if c.srv.admission != nil {
-			release, aErr, wErr := c.acquireQueryAdmission(ctx, ps.rawSQL)
+			release, aErr, wErr := c.acquireQueryAdmissionForPortal(ctx, ps.rawSQL, p)
 			if wErr != nil {
 				return wErr
 			}
@@ -2723,6 +2771,11 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			if release != nil {
 				defer release()
 			}
+			defer func() {
+				if p.rows == nil && p.directRows == nil {
+					p.releaseBudget()
+				}
+			}()
 		}
 		c.ensureImplicitAdvScope()
 		startedImplicit, err := c.ensureImplicitDMLTx(c.sqlPreparedTarget(ps.ast))

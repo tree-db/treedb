@@ -2337,4 +2337,40 @@ func TestPGWire_ProcessSharedQueryBudget_ScalesUnder4ParallelWorkers(t *testing.
 		t.Fatalf("zero-charge release corrupted peer ledger: count=%d bytes=%d want (1, %d)", zCnt, zBytes, 2*GiB)
 	}
 	zRel()
+
+	// Suspended portal retains its pool reservation when execution slot releases,
+	// reuses it on resume without deadlocking, and frees it on closeRows().
+	pPool := newQueryAdmissionGateWithPool(2, 4*GiB)
+	pSrv := &Server{
+		cfg:       Config{MaxMemoryBytes: 4 * GiB, MaxConcurrentQueries: 2, SharedQueryMemoryPoolBytes: 4 * GiB},
+		admission: pPool,
+	}
+	pc := &connHandler{srv: pSrv, session: make(map[string]string)}
+	p := &portal{owner: pc}
+	pRel, _, _ := pc.acquireQueryAdmissionForPortal(context.Background(), "SELECT * FROM hits", p)
+	if pRel == nil {
+		t.Fatal("expected pRel")
+	}
+	pRel() // Simulate PortalSuspended releasing execution slot while cursor remains open.
+	pPool.poolMu.Lock()
+	heldBytes, heldCnt := pPool.reservedBytes, pPool.reservedCount
+	pPool.poolMu.Unlock()
+	if heldCnt != 1 || heldBytes != 4*GiB {
+		t.Fatalf("suspended portal dropped reservation: count=%d bytes=%d want (1, %d)", heldCnt, heldBytes, 4*GiB)
+	}
+	// Resuming the suspended portal reuses its held grant without blocking.
+	pRel2, aErr2, _ := pc.acquireQueryAdmissionForPortal(context.Background(), "SELECT * FROM hits", p)
+	if aErr2 != nil || pRel2 == nil {
+		t.Fatalf("resume suspended portal failed: relNil=%v err=%v", pRel2 == nil, aErr2)
+	}
+	pRel2()
+	// closeRows() releases the pool reservation idempotently.
+	p.closeRows()
+	p.closeRows()
+	pPool.poolMu.Lock()
+	afterBytes, afterCnt := pPool.reservedBytes, pPool.reservedCount
+	pPool.poolMu.Unlock()
+	if afterCnt != 0 || afterBytes != 0 {
+		t.Fatalf("closeRows leaked reservation: count=%d bytes=%d want (0, 0)", afterCnt, afterBytes)
+	}
 }

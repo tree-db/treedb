@@ -171,18 +171,67 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 		return "", false
 	}
 
-	// Resolve GROUP BY expressions (supporting positional ints and SELECT aliases
-	// when not shadowed by a real table column).
+	// Resolve GROUP BY expressions (supporting positional ints and exact
+	// unambiguous SELECT aliases when not shadowed by a real table column).
 	fromAlias := stmt.From.Alias
 	if fromAlias == "" {
 		fromAlias = stmt.From.Name
 	}
+	type colBinding struct {
+		slot  string
+		ambig bool
+	}
 	nativeGroupBy := make([]Expr, len(stmt.GroupBy))
 	grpSlots := make([]nativeSlot, 0, len(stmt.GroupBy))
-	grpByColLower := make(map[string]string, len(stmt.GroupBy))
-	grpByAliasLower := make(map[string]string, len(stmt.GroupBy))
+	grpByColExact := make(map[string]string, len(stmt.GroupBy))
+	grpByColFold := make(map[string]colBinding, len(stmt.GroupBy))
+	grpByAliasExact := make(map[string]string, len(stmt.GroupBy))
+	grpByAliasExactAmbig := make(map[string]bool)
+	recordCol := func(id *IdentExpr, aliasName string) bool {
+		if id == nil || len(id.Parts) == 0 {
+			return true
+		}
+		if len(id.Parts) == 2 &&
+			!(strings.EqualFold(id.Parts[0], fromAlias) || strings.EqualFold(id.Parts[0], stmt.From.Name)) {
+			// Do not record JSON sub-paths (e.g. j.amount) as column bindings.
+			return true
+		}
+		if len(id.Parts) > 2 {
+			return true
+		}
+		leaf := id.Parts[len(id.Parts)-1]
+		if prev, exists := grpByColExact[leaf]; exists && prev != aliasName {
+			return false
+		}
+		grpByColExact[leaf] = aliasName
+		low := strings.ToLower(leaf)
+		if prev, exists := grpByColFold[low]; exists && prev.slot != aliasName {
+			prev.ambig = true
+			grpByColFold[low] = prev
+		} else if !exists {
+			grpByColFold[low] = colBinding{slot: aliasName}
+		}
+		return true
+	}
+	recordAlias := func(alias, slot string) {
+		if prev, exists := grpByAliasExact[alias]; exists && prev != slot {
+			grpByAliasExactAmbig[alias] = true
+			return
+		}
+		grpByAliasExact[alias] = slot
+	}
+	lookupCol := func(name string) (string, bool) {
+		if sl, ok := grpByColExact[name]; ok {
+			return sl, true
+		}
+		if b, ok := grpByColFold[strings.ToLower(name)]; ok && !b.ambig {
+			return b.slot, true
+		}
+		return "", false
+	}
 	for i, ge := range stmt.GroupBy {
 		resolved := ge
+		fromOrdinalOrAlias := false
 		if lit, ok := ge.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
 			pos := int(lit.Val.I64)
 			if pos < 1 || pos > len(stmt.Select) {
@@ -193,48 +242,69 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 				return nil, false, nil
 			}
 			resolved = target.Expr
+			fromOrdinalOrAlias = true
+			// Never pass a resolved integer literal into native GROUP BY, where
+			// the compiler would reinterpret it as a second SELECT-list ordinal.
+			if rLit, isLit := resolved.(*LiteralExpr); isLit && rLit.Val.Kind == query.KindInt64 {
+				return nil, false, nil
+			}
 			if target.Alias != "" {
 				aliasName, exists := findSlot(resolved)
 				if !exists {
 					aliasName = allocNativeSlot(resolved)
 				}
 				// Only expose SELECT alias for bare lookup when it does not
-				// shadow a real table column; never put aliases into grpByColLower.
-				deferAlias := strings.ToLower(target.Alias)
-				if !schemaColSet[deferAlias] {
-					grpByAliasLower[deferAlias] = aliasName
+				// shadow a real table column; never put aliases into grpByColExact.
+				if !schemaColSet[strings.ToLower(target.Alias)] {
+					recordAlias(target.Alias, aliasName)
 				}
 				grpSlots = append(grpSlots, nativeSlot{expr: resolved, alias: aliasName})
 				nativeGroupBy[i] = resolved
-				if id, ok := resolved.(*IdentExpr); ok && len(id.Parts) > 0 {
-					grpByColLower[strings.ToLower(id.Parts[len(id.Parts)-1])] = aliasName
+				if id, ok := resolved.(*IdentExpr); ok {
+					if !recordCol(id, aliasName) {
+						return nil, false, nil
+					}
 				}
 				continue
 			}
 		} else if id, ok := ge.(*IdentExpr); ok && len(id.Parts) == 1 {
 			lower := strings.ToLower(id.Parts[0])
 			if !schemaColSet[lower] {
-				matchedAlias := false
-				for _, item := range stmt.Select {
-					if item.Alias != "" && strings.EqualFold(item.Alias, id.Parts[0]) {
-						if exprHasWindow(item.Expr) || containsNonWindowAggregate(item.Expr) {
-							return nil, false, nil
-						}
-						resolved = item.Expr
-						aliasName, exists := findSlot(resolved)
-						if !exists {
-							aliasName = allocNativeSlot(resolved)
-						}
-						grpByAliasLower[lower] = aliasName
-						grpSlots = append(grpSlots, nativeSlot{expr: resolved, alias: aliasName})
-						nativeGroupBy[i] = resolved
-						matchedAlias = true
-						break
+				matchIdx := -1
+				matchCount := 0
+				for si, item := range stmt.Select {
+					if item.Alias != "" && item.Alias == id.Parts[0] {
+						matchIdx = si
+						matchCount++
 					}
 				}
-				if matchedAlias {
+				if matchCount > 1 {
+					return nil, false, nil
+				}
+				if matchCount == 1 {
+					item := stmt.Select[matchIdx]
+					if exprHasWindow(item.Expr) || containsNonWindowAggregate(item.Expr) {
+						return nil, false, nil
+					}
+					resolved = item.Expr
+					fromOrdinalOrAlias = true
+					if rLit, isLit := resolved.(*LiteralExpr); isLit && rLit.Val.Kind == query.KindInt64 {
+						return nil, false, nil
+					}
+					aliasName, exists := findSlot(resolved)
+					if !exists {
+						aliasName = allocNativeSlot(resolved)
+					}
+					recordAlias(item.Alias, aliasName)
+					grpSlots = append(grpSlots, nativeSlot{expr: resolved, alias: aliasName})
+					nativeGroupBy[i] = resolved
 					continue
 				}
+			}
+		}
+		if fromOrdinalOrAlias {
+			if rLit, isLit := resolved.(*LiteralExpr); isLit && rLit.Val.Kind == query.KindInt64 {
+				return nil, false, nil
 			}
 		}
 		aliasName, exists := findSlot(resolved)
@@ -243,8 +313,10 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 		}
 		grpSlots = append(grpSlots, nativeSlot{expr: resolved, alias: aliasName})
 		nativeGroupBy[i] = resolved
-		if id, ok := resolved.(*IdentExpr); ok && len(id.Parts) > 0 {
-			grpByColLower[strings.ToLower(id.Parts[len(id.Parts)-1])] = aliasName
+		if id, ok := resolved.(*IdentExpr); ok {
+			if !recordCol(id, aliasName) {
+				return nil, false, nil
+			}
 		}
 	}
 
@@ -297,19 +369,21 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 			return n, true
 		case *IdentExpr:
 			if len(n.Parts) == 1 {
-				low := strings.ToLower(n.Parts[0])
-				if sl, ok := grpByColLower[low]; ok {
+				if sl, ok := lookupCol(n.Parts[0]); ok {
 					return &IdentExpr{Parts: []string{sl}}, true
 				}
-				if !schemaColSet[low] {
-					if sl, ok := grpByAliasLower[low]; ok {
+				if !schemaColSet[strings.ToLower(n.Parts[0])] {
+					if grpByAliasExactAmbig[n.Parts[0]] {
+						return nil, false
+					}
+					if sl, ok := grpByAliasExact[n.Parts[0]]; ok {
 						return &IdentExpr{Parts: []string{sl}}, true
 					}
 				}
 			} else if len(n.Parts) == 2 &&
 				(strings.EqualFold(n.Parts[0], fromAlias) || strings.EqualFold(n.Parts[0], stmt.From.Name)) {
 				// Qualified t.col only resolves against real GROUP BY columns, never SELECT aliases.
-				if sl, ok := grpByColLower[strings.ToLower(n.Parts[1])]; ok {
+				if sl, ok := lookupCol(n.Parts[1]); ok {
 					return &IdentExpr{Parts: []string{sl}}, true
 				}
 			}

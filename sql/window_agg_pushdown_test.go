@@ -1090,3 +1090,29 @@ func TestWindowAggPushdown_ExactQuotedOrderByAlias(t *testing.T) {
 		t.Fatalf(`ORDER BY "Key" DESC mismatch: got %v, want first column [20, 10, 1]`, got)
 	}
 }
+
+func TestWindowAggPushdown_Round4GroupByBindingFixes(t *testing.T) {
+	db, cleanup := openRNTopKTestDB(t)
+	defer cleanup()
+
+	execRNMust(t, db, `CREATE TABLE wap_r4 (a INT, "AMOUNT" INT, "amount" INT)`)
+	execRNMust(t, db, `INSERT INTO wap_r4 VALUES (1, 10, 100), (2, 20, 200), (1, 10, 300)`)
+
+	// 1. Ordinal resolving to integer literal 99 must fall back instead of compiling GROUP BY 99.
+	gotLit := execRowNumberQueryRows(t, db, `SELECT 99, COUNT(*), ROW_NUMBER() OVER () AS rn FROM wap_r4 GROUP BY 1`)
+	if len(gotLit) != 1 || gotLit[0][0] != int64(99) || gotLit[0][1] != int64(3) {
+		t.Fatalf("GROUP BY ordinal->int literal mismatch: got %v, want [[99 3 1]]", gotLit)
+	}
+
+	// 2. Exact GROUP BY alias matching ("K" vs "k").
+	gotAlias := execRowNumberQueryRows(t, db, `SELECT a AS "K", 'constant' AS "k", COUNT(*), ROW_NUMBER() OVER () AS rn FROM wap_r4 GROUP BY "k"`)
+	if len(gotAlias) != 1 || gotAlias[0][1] != "constant" || gotAlias[0][2] != int64(3) {
+		t.Fatalf(`GROUP BY exact alias "k" mismatch: got %v, want 1 row with count 3`, gotAlias)
+	}
+
+	// 3. Qualified mixed-case columns ("AMOUNT" vs "amount").
+	gotQual := execRowNumberQueryRows(t, db, `SELECT t."AMOUNT", t."amount", ROW_NUMBER() OVER (ORDER BY t."AMOUNT", t."amount") AS rn FROM wap_r4 t GROUP BY "AMOUNT", "amount" ORDER BY rn`)
+	if len(gotQual) != 3 || gotQual[0][0] != int64(10) || gotQual[0][1] != int64(100) || gotQual[1][0] != int64(10) || gotQual[1][1] != int64(300) || gotQual[2][0] != int64(20) || gotQual[2][1] != int64(200) {
+		t.Fatalf(`qualified "AMOUNT"/"amount" mismatch: got %v`, gotQual)
+	}
+}

@@ -2824,6 +2824,33 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				}
 			}
 		}
+		if len(cp.groupKeys) == 0 {
+			var globalScanCount atomic.Int64
+			fastStats = ExecutionStats{}
+			if stats != nil {
+				fastStats = *stats
+			}
+			if rows, used, err := attemptCP.tryExecColumnarGlobalFastAggs(ctx, workers, maxMem, remMaxScan, &globalScanCount, &fastStats); err != nil || used {
+				if err != nil && sinkInvoked.Load() {
+					if stats != nil {
+						*stats = fastStats
+					}
+					return rows, err
+				}
+				if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+					return cp.execColumnarFallbackWithPriorScan(ctx, stats, priorScanned+globalScanCount.Load())
+				}
+				if !(errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes && maxScan <= 0) {
+					if stats != nil {
+						*stats = fastStats
+						if err == nil && priorScanned > 0 {
+							stats.RowsExamined += priorScanned
+						}
+					}
+					return rows, err
+				}
+			}
+		}
 	}
 
 	var (

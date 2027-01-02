@@ -61,6 +61,7 @@ type roaringDistinctColKind uint8
 const (
 	roaringDistinctColInt roaringDistinctColKind = iota + 1
 	roaringDistinctColString
+	roaringDistinctColWideInt64
 )
 
 type roaringDistinctColSpec struct {
@@ -74,12 +75,15 @@ type roaringDistinctColSpec struct {
 }
 
 type roaringCountDistinctPlan struct {
-	keySlots     []int
-	distinctCols []roaringDistinctColSpec
-	siblingAggs  []distinctSiblingAggSpec
-	zonePreds    []collections.ColumnZonePredicate
-	fastFilter   []columnarFastPred
-	hasFilter    bool
+	keySlots      []int
+	distinctCols  []roaringDistinctColSpec
+	siblingAggs   []distinctSiblingAggSpec
+	zonePreds     []collections.ColumnZonePredicate
+	fastFilter    []columnarFastPred
+	residualExprs []*CompiledExpr
+	residualConds []*cb1b11CondNode
+	virtualCols   []cb1b11VColSpec
+	hasFilter     bool
 }
 
 func isRoaringNarrowIntType(vt collections.ColumnStoreValueType) bool {
@@ -179,7 +183,11 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 	if roaringCountDistinctForceDisable.Load() {
 		return roaringCountDistinctPlan{}, false
 	}
-	if !cp.hasGroupBy || cp.col == nil || len(cp.columnarFields) == 0 || len(cp.preProject) != 0 || len(cp.groupAggs) == 0 {
+	if !cp.hasGroupBy || cp.col == nil || len(cp.columnarFields) == 0 || len(cp.groupAggs) == 0 {
+		return roaringCountDistinctPlan{}, false
+	}
+	allowCB1B11 := !cb1b11ForceDisable.Load() && cp.opts.NullSemantics == NullSemanticsSQL
+	if len(cp.preProject) != 0 {
 		return roaringCountDistinctPlan{}, false
 	}
 	if len(cp.groupKeys) > 8 {
@@ -188,29 +196,10 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 	if compiledExprHasDictRangePred(cp.filterExpr) {
 		return roaringCountDistinctPlan{}, false
 	}
-
-	var (
-		fastFilter []columnarFastPred
-		hasFilter  bool
-		zonePreds  []collections.ColumnZonePredicate
-	)
-	if cp.filterExpr != nil {
-		var ok bool
-		fastFilter, ok = compileColumnarFastFilter(cp.filterExpr)
-		if !ok {
-			return roaringCountDistinctPlan{}, false
-		}
-		hasFilter = true
-		zonePreds = cp.extractColumnarZonePredicates()
-	}
-
-	keySlots := make([]int, len(cp.groupKeys))
-	for i, gk := range cp.groupKeys {
-		ke := gk.expr
-		if ke == nil || ke.kind != ExprFieldRef || ke.slotIdx < 0 || ke.slotIdx >= len(cp.columnarFields) || len(ke.subPath) != 0 {
-			return roaringCountDistinctPlan{}, false
-		}
-		keySlots[i] = ke.slotIdx
+	// Yield grouped small-domain (< 64) computed COUNT(DISTINCT expr) (e.g. q086)
+	// to the 64-way L2-partitioned MultiKey bitmask64 executor.
+	if allowCB1B11 && canCompileCB1B11BitmaskDistinct64(cp) {
+		return roaringCountDistinctPlan{}, false
 	}
 
 	cachedLayout, err := cp.col.CachedTypedStorageLayout()
@@ -218,8 +207,9 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 		return roaringCountDistinctPlan{}, false
 	}
 
+	numPhys := len(cp.columnarFields)
 	hasUint64Col := false
-	for slot := 0; slot < len(cp.columnarFields); slot++ {
+	for slot := 0; slot < numPhys; slot++ {
 		cf, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[slot])
 		if !ok && slot < len(cp.projectedFields) {
 			cf, ok = cachedLayout.FieldByNameOrPath(cp.projectedFields[slot])
@@ -232,26 +222,105 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 		}
 	}
 
-	for _, slot := range keySlots {
-		kf, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[slot])
-		if !ok && slot < len(cp.projectedFields) {
-			kf, ok = cachedLayout.FieldByNameOrPath(cp.projectedFields[slot])
+	var sc *cb1b11SchemaCtx
+	if allowCB1B11 {
+		var sok bool
+		sc, sok = newCB1B11SchemaCtx(cp)
+		if !sok {
+			allowCB1B11 = false
 		}
-		if !ok || kf.Owner != collections.TypedStorageOwnerColumnPart {
+	}
+	needsCB1B11 := false
+	var virtualCols []cb1b11VColSpec
+	addVCol := func(sp cb1b11VColSpec) int {
+		needsCB1B11 = true
+		vSlot := numPhys + len(virtualCols)
+		virtualCols = append(virtualCols, sp)
+		return vSlot
+	}
+
+	var (
+		fastFilter    []columnarFastPred
+		residualExprs []*CompiledExpr
+		residualConds []*cb1b11CondNode
+		hasFilter     bool
+		zonePreds     []collections.ColumnZonePredicate
+	)
+	if cp.filterExpr != nil {
+		var ok bool
+		fastFilter, ok = compileColumnarFastFilter(cp.filterExpr)
+		zonePreds = cp.extractColumnarZonePredicates()
+		if ok && cp.opts.MaxScanDocs > 0 && allowCB1B11 && sc != nil {
+			for i := range fastFilter {
+				if !sc.fastPredMatchesSchema(&fastFilter[i]) {
+					ok = false
+					break
+				}
+			}
+		}
+		if !ok {
+			if !allowCB1B11 || sc == nil {
+				return roaringCountDistinctPlan{}, false
+			}
+			var hasFallible bool
+			var fok bool
+			fastFilter, residualExprs, residualConds, hasFallible, fok = sc.splitSchemaValidatedFilter(cp.filterExpr)
+			if !fok {
+				return roaringCountDistinctPlan{}, false
+			}
+			zonePreds = sc.extractValidatedZonePreds(cp, hasFallible)
+			needsCB1B11 = true
+		}
+		hasFilter = len(fastFilter) > 0
+	}
+
+	keySlots := make([]int, len(cp.groupKeys))
+	for i, gk := range cp.groupKeys {
+		ke := gk.expr
+		if allowCB1B11 {
+			var rok bool
+			ke, rok = sc.resolveExpr(ke, 0)
+			if !rok {
+				return roaringCountDistinctPlan{}, false
+			}
+		}
+		if ke != nil && ke.kind == ExprFieldRef && ke.slotIdx >= 0 && ke.slotIdx < numPhys && len(ke.subPath) == 0 {
+			kf, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[ke.slotIdx])
+			if !ok && ke.slotIdx < len(cp.projectedFields) {
+				kf, ok = cachedLayout.FieldByNameOrPath(cp.projectedFields[ke.slotIdx])
+			}
+			if !ok || kf.Owner != collections.TypedStorageOwnerColumnPart {
+				return roaringCountDistinctPlan{}, false
+			}
+			if !isRoaringAnyIntType(kf.ValueType) &&
+				kf.ValueType != collections.ColumnStoreValueString &&
+				kf.ValueType != collections.ColumnStoreValueBool {
+				return roaringCountDistinctPlan{}, false
+			}
+			keySlots[i] = ke.slotIdx
+			continue
+		}
+		if !allowCB1B11 {
 			return roaringCountDistinctPlan{}, false
 		}
-		if !isRoaringAnyIntType(kf.ValueType) &&
-			kf.ValueType != collections.ColumnStoreValueString &&
-			kf.ValueType != collections.ColumnStoreValueBool {
-			return roaringCountDistinctPlan{}, false
+		if ts, tok := sc.matchTrimExpr(ke); tok {
+			keySlots[i] = addVCol(cb1b11VColSpec{kind: cb1b11VColTrimString, trimSpec: ts})
+			continue
 		}
+		if ie, iok := sc.compileIntExpr(ke, 0); iok {
+			keySlots[i] = addVCol(cb1b11VColSpec{kind: cb1b11VColIntExpr, intExpr: ie})
+			continue
+		}
+		return roaringCountDistinctPlan{}, false
 	}
 
 	plan := roaringCountDistinctPlan{
-		keySlots:   keySlots,
-		zonePreds:  zonePreds,
-		fastFilter: fastFilter,
-		hasFilter:  hasFilter,
+		keySlots:      keySlots,
+		zonePreds:     zonePreds,
+		fastFilter:    fastFilter,
+		residualExprs: residualExprs,
+		residualConds: residualConds,
+		hasFilter:     hasFilter,
 	}
 	distinctBySlot := make(map[int]int, 4)
 	hasFloatSumAvg := false
@@ -265,107 +334,212 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 				colSlot: -1,
 			})
 		case AggCount, AggSum, AggAvg, AggMin, AggMax:
-			if a.expr == nil || a.expr.kind != ExprFieldRef || a.expr.slotIdx < 0 || a.expr.slotIdx >= len(cp.columnarFields) || len(a.expr.subPath) != 0 {
-				return roaringCountDistinctPlan{}, false
-			}
-			sSlot := a.expr.slotIdx
-			sf, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[sSlot])
-			if !ok && sSlot < len(cp.projectedFields) {
-				sf, ok = cachedLayout.FieldByNameOrPath(cp.projectedFields[sSlot])
-			}
-			if !ok || sf.Owner != collections.TypedStorageOwnerColumnPart {
-				return roaringCountDistinctPlan{}, false
-			}
-			if a.op != AggCount {
-				isInt := isRoaringAnyIntType(sf.ValueType)
-				isFlt := isRadixFloatColumnType(sf.ValueType)
-				switch a.op {
-				case AggSum, AggAvg:
-					if !isInt && !isFlt {
-						return roaringCountDistinctPlan{}, false
-					}
-					if isFlt {
-						hasFloatSumAvg = true
-					}
-				case AggMin, AggMax:
-					if !isInt && !isFlt && sf.ValueType != collections.ColumnStoreValueString {
-						return roaringCountDistinctPlan{}, false
-					}
+			ae := a.expr
+			if allowCB1B11 {
+				var rok bool
+				ae, rok = sc.resolveExpr(ae, 0)
+				if !rok {
+					return roaringCountDistinctPlan{}, false
 				}
 			}
-			plan.siblingAggs = append(plan.siblingAggs, distinctSiblingAggSpec{
-				aggIdx:  i,
-				op:      a.op,
-				colSlot: sSlot,
-			})
-		case AggCountDistinct:
-			if a.expr == nil || a.expr.kind != ExprFieldRef || a.expr.slotIdx < 0 || a.expr.slotIdx >= len(cp.columnarFields) || len(a.expr.subPath) != 0 {
-				return roaringCountDistinctPlan{}, false
-			}
-			slot := a.expr.slotIdx
-			if di, exists := distinctBySlot[slot]; exists {
-				plan.distinctCols[di].aggIdxs = append(plan.distinctCols[di].aggIdxs, i)
+			if ae != nil && ae.kind == ExprFieldRef && ae.slotIdx >= 0 && ae.slotIdx < numPhys && len(ae.subPath) == 0 {
+				sSlot := ae.slotIdx
+				sf, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[sSlot])
+				if !ok && sSlot < len(cp.projectedFields) {
+					sf, ok = cachedLayout.FieldByNameOrPath(cp.projectedFields[sSlot])
+				}
+				if !ok || sf.Owner != collections.TypedStorageOwnerColumnPart {
+					return roaringCountDistinctPlan{}, false
+				}
+				if a.op != AggCount {
+					isInt := isRoaringAnyIntType(sf.ValueType)
+					isFlt := isRadixFloatColumnType(sf.ValueType)
+					switch a.op {
+					case AggSum, AggAvg:
+						if !isInt && !isFlt {
+							return roaringCountDistinctPlan{}, false
+						}
+						if isFlt {
+							hasFloatSumAvg = true
+						}
+					case AggMin, AggMax:
+						if !isInt && !isFlt && sf.ValueType != collections.ColumnStoreValueString {
+							return roaringCountDistinctPlan{}, false
+						}
+					}
+				}
+				plan.siblingAggs = append(plan.siblingAggs, distinctSiblingAggSpec{
+					aggIdx:  i,
+					op:      a.op,
+					colSlot: sSlot,
+				})
 				continue
 			}
-			f, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[slot])
-			if !ok && slot < len(cp.projectedFields) {
-				f, ok = cachedLayout.FieldByNameOrPath(cp.projectedFields[slot])
+			if !allowCB1B11 || ae == nil {
+				return roaringCountDistinctPlan{}, false
 			}
-			if !ok || f.Owner != collections.TypedStorageOwnerColumnPart {
+			if a.op == AggCount {
+				if target, fCond, hasF, uok := sc.unwrapFilteredDistinct(ae); uok && hasF {
+					if ts, tok := sc.matchStrOperand(target); tok {
+						vSlot := addVCol(cb1b11VColSpec{kind: cb1b11VColTrimString, trimSpec: ts, filterCond: fCond})
+						plan.siblingAggs = append(plan.siblingAggs, distinctSiblingAggSpec{aggIdx: i, op: a.op, colSlot: vSlot})
+						continue
+					}
+					if ie, iok := sc.compileIntExpr(target, 0); iok {
+						vSlot := addVCol(cb1b11VColSpec{kind: cb1b11VColIntExpr, intExpr: ie, filterCond: fCond})
+						plan.siblingAggs = append(plan.siblingAggs, distinctSiblingAggSpec{aggIdx: i, op: a.op, colSlot: vSlot})
+						continue
+					}
+				}
+			}
+			if (a.op == AggCount || a.op == AggMin || a.op == AggMax) && sc != nil {
+				if ts, tok := sc.matchTrimExpr(ae); tok {
+					vSlot := addVCol(cb1b11VColSpec{kind: cb1b11VColTrimString, trimSpec: ts})
+					plan.siblingAggs = append(plan.siblingAggs, distinctSiblingAggSpec{aggIdx: i, op: a.op, colSlot: vSlot})
+					continue
+				}
+			}
+			if ie, iok := sc.compileIntExpr(ae, 0); iok {
+				vSlot := addVCol(cb1b11VColSpec{kind: cb1b11VColIntExpr, intExpr: ie})
+				plan.siblingAggs = append(plan.siblingAggs, distinctSiblingAggSpec{aggIdx: i, op: a.op, colSlot: vSlot})
+				continue
+			}
+			return roaringCountDistinctPlan{}, false
+
+		case AggCountDistinct:
+			ae := a.expr
+			var fCond *cb1b11CondNode
+			var hasDistFilter bool
+			if allowCB1B11 {
+				var uok bool
+				ae, fCond, hasDistFilter, uok = sc.unwrapFilteredDistinct(ae)
+				if !uok || ae == nil {
+					return roaringCountDistinctPlan{}, false
+				}
+			} else if ae == nil {
 				return roaringCountDistinctPlan{}, false
 			}
 
-			var spec roaringDistinctColSpec
-			spec.colSlot = slot
-			spec.aggIdxs = []int{i}
-
-			switch {
-			case isRoaringAnyIntType(f.ValueType):
-				spec.kind = roaringDistinctColInt
-				if f.ValueType != collections.ColumnStoreValueUint64 {
-					spec.signBit = uint64(1) << 63
+			if !hasDistFilter && ae.kind == ExprFieldRef && ae.slotIdx >= 0 && ae.slotIdx < numPhys && len(ae.subPath) == 0 {
+				slot := ae.slotIdx
+				if di, exists := distinctBySlot[slot]; exists {
+					plan.distinctCols[di].aggIdxs = append(plan.distinctCols[di].aggIdxs, i)
+					continue
 				}
-				if isRoaringNarrowIntType(f.ValueType) {
-					lo, hi := radixIntColumnBounds(f.ValueType)
-					if hasFilter && cp.opts.NullSemantics == NullSemanticsSQL {
-						lo, hi, _ = extractRoaringZoneIntBounds(zonePreds, cp.columnarFields[slot], lo, hi)
+				f, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[slot])
+				if !ok && slot < len(cp.projectedFields) {
+					f, ok = cachedLayout.FieldByNameOrPath(cp.projectedFields[slot])
+				}
+				if !ok || f.Owner != collections.TypedStorageOwnerColumnPart {
+					return roaringCountDistinctPlan{}, false
+				}
+
+				var spec roaringDistinctColSpec
+				spec.colSlot = slot
+				spec.aggIdxs = []int{i}
+
+				switch {
+				case isRoaringAnyIntType(f.ValueType):
+					spec.kind = roaringDistinctColInt
+					if f.ValueType != collections.ColumnStoreValueUint64 {
+						spec.signBit = uint64(1) << 63
 					}
-					spec.hasStaticWindow = true
-					if lo > hi {
-						spec.staticWinLo = uint64(lo) ^ spec.signBit
-						spec.staticWinWidth = 0
-					} else {
-						loU := uint64(lo) ^ spec.signBit
-						hiU := uint64(hi) ^ spec.signBit
-						spec.staticWinLo = loU
-						spec.staticWinWidth = hiU - loU
-					}
-				} else if f.ValueType == collections.ColumnStoreValueInt64 && hasFilter && cp.opts.NullSemantics == NullSemanticsSQL {
-					lo, hi, narrowed := extractRoaringZoneIntBounds(zonePreds, cp.columnarFields[slot], math.MinInt64, math.MaxInt64)
-					if narrowed {
+					if isRoaringNarrowIntType(f.ValueType) {
+						lo, hi := radixIntColumnBounds(f.ValueType)
+						if hasFilter && cp.opts.NullSemantics == NullSemanticsSQL {
+							lo, hi, _ = extractRoaringZoneIntBounds(zonePreds, cp.columnarFields[slot], lo, hi)
+						}
+						spec.hasStaticWindow = true
 						if lo > hi {
-							spec.hasStaticWindow = true
 							spec.staticWinLo = uint64(lo) ^ spec.signBit
 							spec.staticWinWidth = 0
 						} else {
 							loU := uint64(lo) ^ spec.signBit
 							hiU := uint64(hi) ^ spec.signBit
-							if hiU-loU <= roaringMaxDynamicIntSpan {
+							spec.staticWinLo = loU
+							spec.staticWinWidth = hiU - loU
+						}
+					} else if f.ValueType == collections.ColumnStoreValueInt64 && hasFilter && cp.opts.NullSemantics == NullSemanticsSQL {
+						lo, hi, narrowed := extractRoaringZoneIntBounds(zonePreds, cp.columnarFields[slot], math.MinInt64, math.MaxInt64)
+						if narrowed {
+							if lo > hi {
 								spec.hasStaticWindow = true
-								spec.staticWinLo = loU
-								spec.staticWinWidth = hiU - loU
+								spec.staticWinLo = uint64(lo) ^ spec.signBit
+								spec.staticWinWidth = 0
+							} else {
+								loU := uint64(lo) ^ spec.signBit
+								hiU := uint64(hi) ^ spec.signBit
+								if hiU-loU <= roaringMaxDynamicIntSpan {
+									spec.hasStaticWindow = true
+									spec.staticWinLo = loU
+									spec.staticWinWidth = hiU - loU
+								}
 							}
 						}
 					}
+					if allowCB1B11 && !spec.hasStaticWindow {
+						spec.kind = roaringDistinctColWideInt64
+					}
+				case f.ValueType == collections.ColumnStoreValueString:
+					spec.kind = roaringDistinctColString
+				default:
+					return roaringCountDistinctPlan{}, false
 				}
-			case f.ValueType == collections.ColumnStoreValueString:
-				spec.kind = roaringDistinctColString
-			default:
-				return roaringCountDistinctPlan{}, false
+
+				distinctBySlot[slot] = len(plan.distinctCols)
+				plan.distinctCols = append(plan.distinctCols, spec)
+				continue
 			}
 
-			distinctBySlot[slot] = len(plan.distinctCols)
-			plan.distinctCols = append(plan.distinctCols, spec)
+			if !allowCB1B11 {
+				return roaringCountDistinctPlan{}, false
+			}
+			if ts, tok := sc.matchStrOperand(ae); tok && (hasDistFilter || ts.mode != cb1b11TrimNone) {
+				vSlot := addVCol(cb1b11VColSpec{
+					kind:       cb1b11VColTrimString,
+					trimSpec:   ts,
+					filterCond: fCond,
+				})
+				plan.distinctCols = append(plan.distinctCols, roaringDistinctColSpec{
+					colSlot: vSlot,
+					aggIdxs: []int{i},
+					kind:    roaringDistinctColString,
+				})
+				continue
+			}
+			if ie, iok := sc.compileIntExpr(ae, 0); iok {
+				vSlot := addVCol(cb1b11VColSpec{
+					kind:       cb1b11VColIntExpr,
+					intExpr:    ie,
+					filterCond: fCond,
+				})
+				spec := roaringDistinctColSpec{
+					colSlot: vSlot,
+					aggIdxs: []int{i},
+					signBit: uint64(1) << 63,
+				}
+				if ie.allNull {
+					spec.kind = roaringDistinctColInt
+					spec.hasStaticWindow = true
+					spec.staticWinLo = 0
+					spec.staticWinWidth = 0
+				} else {
+					loU := uint64(ie.minVal) ^ spec.signBit
+					hiU := uint64(ie.maxVal) ^ spec.signBit
+					if hiU >= loU && hiU-loU <= roaringMaxDynamicIntSpan {
+						spec.kind = roaringDistinctColInt
+						spec.hasStaticWindow = true
+						spec.staticWinLo = loU
+						spec.staticWinWidth = hiU - loU
+					} else {
+						spec.kind = roaringDistinctColWideInt64
+					}
+				}
+				plan.distinctCols = append(plan.distinctCols, spec)
+				continue
+			}
+			return roaringCountDistinctPlan{}, false
+
 		default:
 			return roaringCountDistinctPlan{}, false
 		}
@@ -374,14 +548,13 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 	if len(plan.distinctCols) == 0 {
 		return roaringCountDistinctPlan{}, false
 	}
+	plan.virtualCols = virtualCols
 
-	// Non-regression split boundary for single-column COUNT(DISTINCT):
-	// Keep arbitrary 64-bit int64 (e.g. ClickBench Q9/Q13/Q22 UserID) and
-	// single-string COUNT(DISTINCT) on PairHashCountDistinct /
-	// DictKeyPartitionedCountDistinct; activate Roaring on single-distinct
-	// queries ONLY when the integer target has a static narrow type (<= 32-bit)
-	// or a query filter pinning [lo, hi] within 1<<28.
-	if len(plan.distinctCols) == 1 {
+	// Non-regression split boundary for plain single-column COUNT(DISTINCT):
+	// When keys, filters, and aggs are plain ExprFieldRefs (!needsCB1B11),
+	// keep arbitrary 64-bit int64 (ClickBench Q9/Q13/Q22 UserID) and single-string
+	// COUNT(DISTINCT) on PairHashCountDistinct / DictKeyPartitionedCountDistinct.
+	if len(plan.distinctCols) == 1 && !needsCB1B11 {
 		d0 := &plan.distinctCols[0]
 		if d0.kind != roaringDistinctColInt || !d0.hasStaticWindow {
 			return roaringCountDistinctPlan{}, false
@@ -835,9 +1008,66 @@ type roaringColAccum struct {
 	buf        []uint32
 	mid        *ordinalset.Set
 	set        *ordinalset.Set
+	wide       *roaringWideU64Set
 	bufMem     int64
 	midMem     int64
 	setMem     int64
+}
+
+const roaringInlineWideU64Cap = roaringInlineDistinctCap / 2 // 4 inline uint64s
+
+func (a *roaringColAccum) inlineU64At(k int) uint64 {
+	return uint64(a.inline[2*k]) | (uint64(a.inline[2*k+1]) << 32)
+}
+
+func (a *roaringColAccum) setInlineU64At(k int, u uint64) {
+	a.inline[2*k] = uint32(u)
+	a.inline[2*k+1] = uint32(u >> 32)
+}
+
+func (a *roaringColAccum) addWideU64(u uint64, usedMem, peakMem *atomic.Int64, maxMem int64) error {
+	if a.wide != nil {
+		return a.wide.insertCharged(u, usedMem, peakMem, maxMem)
+	}
+	n := int(a.nInline)
+	for i := 0; i < n; i++ {
+		if a.inlineU64At(i) == u {
+			return nil
+		}
+	}
+	if n < roaringInlineWideU64Cap {
+		a.setInlineU64At(n, u)
+		a.nInline = uint8(n + 1)
+		return nil
+	}
+	ws, err := newRoaringWideU64SetCharged(16, usedMem, peakMem, maxMem)
+	if err != nil {
+		return err
+	}
+	for i := 0; i < n; i++ {
+		if ierr := ws.insertCharged(a.inlineU64At(i), usedMem, peakMem, maxMem); ierr != nil {
+			ws.release(usedMem)
+			return ierr
+		}
+	}
+	if ierr := ws.insertCharged(u, usedMem, peakMem, maxMem); ierr != nil {
+		ws.release(usedMem)
+		return ierr
+	}
+	a.wide = ws
+	a.nInline = 0
+	return nil
+}
+
+func (a *roaringColAccum) countWideSingleAndRelease(usedMem *atomic.Int64) int64 {
+	if a.wide == nil {
+		c := int64(a.nInline)
+		a.nInline = 0
+		return c
+	}
+	c := int64(a.wide.count)
+	a.releaseAll(usedMem)
+	return c
 }
 
 func dedupSortedU32InPlace(vals []uint32) []uint32 {
@@ -1104,6 +1334,10 @@ func (a *roaringColAccum) releaseAll(usedMem *atomic.Int64) {
 		usedMem.Add(-a.setMem)
 		a.setMem = 0
 	}
+	if a.wide != nil {
+		a.wide.release(usedMem)
+		a.wide = nil
+	}
 	a.nInline = 0
 	a.hasLast = false
 }
@@ -1183,7 +1417,7 @@ func classifyRoaringBatchSchema(
 		}
 		vc := &batch.Columns[dc.colSlot]
 		switch dc.kind {
-		case roaringDistinctColInt:
+		case roaringDistinctColInt, roaringDistinctColWideInt64:
 			if vc.Kind != collections.ProjectedColumnInt64 || len(vc.Int64s) != n {
 				return nil, nil, false, false
 			}
@@ -1295,7 +1529,7 @@ func validateRoaringBatchSchema(
 		}
 		vc := &batch.Columns[dc.colSlot]
 		switch dc.kind {
-		case roaringDistinctColInt:
+		case roaringDistinctColInt, roaringDistinctColWideInt64:
 			if vc.Kind != collections.ProjectedColumnInt64 || len(vc.Int64s) != n {
 				return false
 			}
@@ -1389,6 +1623,12 @@ func computeRoaringFilterOnlyColumns(
 		return nil
 	}
 	nonFilterSlots := make(map[int]bool, len(cp.columnarFields))
+	for _, re := range p.residualExprs {
+		collectCompiledExprSlots(re, nonFilterSlots)
+	}
+	for _, pp := range cp.preProject {
+		collectCompiledExprSlots(pp.expr, nonFilterSlots)
+	}
 	for _, gk := range cp.groupKeys {
 		collectCompiledExprSlots(gk.expr, nonFilterSlots)
 	}
@@ -1396,13 +1636,17 @@ func computeRoaringFilterOnlyColumns(
 		collectCompiledExprSlots(a.expr, nonFilterSlots)
 	}
 	for _, ks := range p.keySlots {
-		nonFilterSlots[ks] = true
+		if ks < len(cp.columnarFields) {
+			nonFilterSlots[ks] = true
+		}
 	}
 	for _, dc := range p.distinctCols {
-		nonFilterSlots[dc.colSlot] = true
+		if dc.colSlot < len(cp.columnarFields) {
+			nonFilterSlots[dc.colSlot] = true
+		}
 	}
 	for _, sa := range p.siblingAggs {
-		if sa.colSlot >= 0 {
+		if sa.colSlot >= 0 && sa.colSlot < len(cp.columnarFields) {
 			nonFilterSlots[sa.colSlot] = true
 		}
 	}
@@ -1454,10 +1698,12 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 	fastFilter := p.fastFilter
 	hasFastFilter := p.hasFilter
 	var dictReqs map[string]collections.ProjectedDictRequirement
-	if hasFastFilter {
-		dictReqs = cp.computeGroupByDictRequirements(fastFilter, nil, false)
+	if hasFastFilter || len(p.residualExprs) > 0 {
+		dictReqs = cp.computeGroupByDictRequirements(fastFilter, p.residualExprs, false)
 		zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
-		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
+		if hasFastFilter {
+			bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
+		}
 	}
 
 	var localScanCount atomic.Int64
@@ -1523,6 +1769,13 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 
 		selRows []int
 	}
+
+	workerVCols := make([]cb1b11VColWorkerState, phase1Workers)
+	defer func() {
+		for i := range workerVCols {
+			workerVCols[i].release(&usedMem)
+		}
+	}()
 
 	workerStates := make([]*roaringWorkerState, phase1Workers)
 	releaseWorker := func(ws *roaringWorkerState) {
@@ -1671,7 +1924,7 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 		}()
 	}
 
-	wantHashes := len(p.keySlots) == 1 && isColumnarStringField(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, p.keySlots[0])
+	wantHashes := len(p.keySlots) == 1 && p.keySlots[0] < len(cp.columnarFields) && isColumnarStringField(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, p.keySlots[0])
 	if !wantHashes {
 		for _, dc := range p.distinctCols {
 			if dc.kind == roaringDistinctColString {
@@ -1723,31 +1976,6 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 		}
 		if batch.Rows == 0 {
 			return nil
-		}
-
-		if !schemaReady.Load() {
-			schemaMu.Lock()
-			if !schemaReady.Load() && !fallbackHit.Load() {
-				kk, sk, singleI64, ok := classifyRoaringBatchSchema(batch, p, sem)
-				if !ok {
-					fallbackHit.Store(true)
-					schemaMu.Unlock()
-					return errUnnestEarlyStop
-				}
-				lockedKeyKinds = kk
-				lockedSibKinds = sk
-				int64SingleMode = singleI64
-				schemaReady.Store(true)
-			}
-			schemaMu.Unlock()
-			if fallbackHit.Load() {
-				return errUnnestEarlyStop
-			}
-		}
-
-		if !validateRoaringBatchSchema(batch, p, lockedKeyKinds, lockedSibKinds, sem) {
-			fallbackHit.Store(true)
-			return errUnnestEarlyStop
 		}
 
 		if preFilter == nil {
@@ -1807,10 +2035,100 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 				} else if workerSelRows != nil {
 					workerSelRows[workerID] = matched[:0]
 				}
-				if len(matched) == 0 {
-					return nil
-				}
 			}
+		}
+
+		if len(p.residualConds) > 0 && (!batchHasFilter || len(matched) > 0) {
+			if batchHasFilter {
+				w := 0
+				for _, r := range matched {
+					keep := true
+					for _, rc := range p.residualConds {
+						tri, cerr := workerVCols[workerID].eval.evalCondTriRow(batch, rc, r, maxMem, &usedMem, &peakMem)
+						if cerr != nil {
+							return cerr
+						}
+						if tri != 1 {
+							keep = false
+							break
+						}
+					}
+					if keep {
+						matched[w] = r
+						w++
+					}
+				}
+				matched = matched[:w]
+			} else {
+				dst, serr := workerVCols[workerID].eval.ensureSelRows(batch.Rows, maxMem, &usedMem, &peakMem)
+				if serr != nil {
+					return serr
+				}
+				vis := batch.Visible
+				for r := 0; r < batch.Rows; r++ {
+					if vis != nil && !vis[r] {
+						continue
+					}
+					keep := true
+					for _, rc := range p.residualConds {
+						tri, cerr := workerVCols[workerID].eval.evalCondTriRow(batch, rc, r, maxMem, &usedMem, &peakMem)
+						if cerr != nil {
+							return cerr
+						}
+						if tri != 1 {
+							keep = false
+							break
+						}
+					}
+					if keep {
+						dst = append(dst, r)
+					}
+				}
+				matched = dst
+				batchHasFilter = true
+			}
+		}
+
+		var evalBatch collections.ProjectedColumnBatch
+		if len(p.virtualCols) > 0 {
+			vCols, verr := workerVCols[workerID].prepareBatch(
+				batch, len(cp.columnarFields), p.virtualCols, batchHasFilter, matched, maxMem, &usedMem, &peakMem,
+			)
+			if verr != nil {
+				return verr
+			}
+			evalBatch = *batch
+			evalBatch.Columns = vCols
+			batch = &evalBatch
+		}
+
+		if !schemaReady.Load() {
+			schemaMu.Lock()
+			if !schemaReady.Load() && !fallbackHit.Load() {
+				kk, sk, singleI64, ok := classifyRoaringBatchSchema(batch, p, sem)
+				if !ok {
+					fallbackHit.Store(true)
+					schemaMu.Unlock()
+					return errUnnestEarlyStop
+				}
+				lockedKeyKinds = kk
+				lockedSibKinds = sk
+				int64SingleMode = singleI64
+				schemaReady.Store(true)
+			}
+			schemaMu.Unlock()
+			if fallbackHit.Load() {
+				return errUnnestEarlyStop
+			}
+		}
+
+		if !validateRoaringBatchSchema(batch, p, lockedKeyKinds, lockedSibKinds, sem) {
+			fallbackHit.Store(true)
+			return errUnnestEarlyStop
+		}
+
+		if batchHasFilter && len(matched) == 0 {
+			return nil
 		}
 
 		if ws == nil {
@@ -1900,7 +2218,9 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 				col:      vc,
 				nullable: vc.Valid != nil || vc.Missing != nil,
 			}
-			if dc.kind == roaringDistinctColInt {
+			if dc.kind == roaringDistinctColWideInt64 {
+				rd.ints = vc.Int64s
+			} else if dc.kind == roaringDistinctColInt {
 				rd.ints = vc.Int64s
 				rd.signBit = dc.signBit
 				if dc.hasStaticWindow {
@@ -1976,6 +2296,12 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 			for di := 0; di < numDist; di++ {
 				rd := &readers[di]
 				if rd.nullable && columnarRowIsNullOrMissing(rd.col, r) {
+					continue
+				}
+				if p.distinctCols[di].kind == roaringDistinctColWideInt64 {
+					if err := accBase[di].addWideU64(uint64(rd.ints[r]), &usedMem, &peakMem, maxMem); err != nil {
+						return err
+					}
 					continue
 				}
 				var ord uint32
@@ -2319,9 +2645,12 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 		return nil, true, err
 	}
 
-	// Release global dictionary unifier tables now that all string codes are uint32 ordinals.
+	// Release global dictionary unifier tables & virtual-column scratch now that Phase 1 is complete.
 	for i := range globalDicts {
 		globalDicts[i].releaseAll(&usedMem)
+	}
+	for i := range workerVCols {
+		workerVCols[i].release(&usedMem)
 	}
 	for _, ws := range workerStates {
 		if ws != nil {
@@ -2928,6 +3257,7 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 
 	runMergeWorker := func() {
 		smallScratch := make([]uint32, 0, 64)
+		wideSmallScratch := make([]uint64, 0, 32)
 		const chunkGroups = 64
 		for {
 			if hasMergeErr.Load() {
@@ -2954,6 +3284,10 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 					wi, lref := unpackRef(refs[0])
 					for di := 0; di < numDist; di++ {
 						acc := getAccum(wi, lref, di)
+						if p.distinctCols[di].kind == roaringDistinctColWideInt64 {
+							distinctCounts[g*numDist+di] = acc.countWideSingleAndRelease(&usedMem)
+							continue
+						}
 						cnt, cerr := acc.countSingleAndRelease(&usedMem, &peakMem, maxMem)
 						if cerr != nil {
 							setMergeErr(cerr)
@@ -2965,6 +3299,87 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 				}
 
 				for di := 0; di < numDist; di++ {
+					if p.distinctCols[di].kind == roaringDistinctColWideInt64 {
+						allInlineWide := true
+						totalInlineWide := 0
+						bestIdx := -1
+						bestCount := -1
+						for ri, ref := range refs {
+							wi, lref := unpackRef(ref)
+							acc := getAccum(wi, lref, di)
+							if acc.wide != nil {
+								allInlineWide = false
+								if acc.wide.count > bestCount {
+									bestCount = acc.wide.count
+									bestIdx = ri
+								}
+							} else {
+								totalInlineWide += int(acc.nInline)
+							}
+						}
+						if allInlineWide {
+							if totalInlineWide == 0 {
+								distinctCounts[g*numDist+di] = 0
+								continue
+							}
+							if cap(wideSmallScratch) < totalInlineWide {
+								wideSmallScratch = make([]uint64, 0, max(totalInlineWide, 32))
+							}
+							wideSmallScratch = wideSmallScratch[:0]
+							for _, ref := range refs {
+								wi, lref := unpackRef(ref)
+								acc := getAccum(wi, lref, di)
+								n := int(acc.nInline)
+								for k := 0; k < n; k++ {
+									wideSmallScratch = append(wideSmallScratch, acc.inlineU64At(k))
+								}
+								acc.nInline = 0
+							}
+							unique := dedupSortedU64InPlace(wideSmallScratch)
+							distinctCounts[g*numDist+di] = int64(len(unique))
+							continue
+						}
+						// Adopt largest contributor's wide set in place and merge peers.
+						bwi, blref := unpackRef(refs[bestIdx])
+						bAcc := getAccum(bwi, blref, di)
+						unionWide := bAcc.wide
+						bAcc.wide = nil
+						bAcc.releaseAll(&usedMem)
+						for ri, ref := range refs {
+							if ri == bestIdx {
+								continue
+							}
+							wi, lref := unpackRef(ref)
+							acc := getAccum(wi, lref, di)
+							if acc.wide != nil {
+								for si, tg := range acc.wide.tags {
+									if tg == 0 {
+										continue
+									}
+									if ierr := unionWide.insertCharged(acc.wide.slots[si], &usedMem, &peakMem, maxMem); ierr != nil {
+										acc.releaseAll(&usedMem)
+										unionWide.release(&usedMem)
+										setMergeErr(ierr)
+										return
+									}
+								}
+							} else {
+								n := int(acc.nInline)
+								for k := 0; k < n; k++ {
+									if ierr := unionWide.insertCharged(acc.inlineU64At(k), &usedMem, &peakMem, maxMem); ierr != nil {
+										acc.releaseAll(&usedMem)
+										unionWide.release(&usedMem)
+										setMergeErr(ierr)
+										return
+									}
+								}
+							}
+							acc.releaseAll(&usedMem)
+						}
+						distinctCounts[g*numDist+di] = int64(unionWide.count)
+						unionWide.release(&usedMem)
+						continue
+					}
 					allInline := true
 					totalInline := 0
 					for _, ref := range refs {

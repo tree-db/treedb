@@ -1667,3 +1667,140 @@ func TestQ047_SpillHighCardinalityPartitions_ZeroLeakedDirs(t *testing.T) {
 		t.Fatalf("leaked spill dirs: before=%d after=%d", beforeDirs, after)
 	}
 }
+
+func TestWindowAggPushdown_Round2_EmptyJoinUngroupedAndRightKeyAliasAndSubqBudget(t *testing.T) {
+	mgr, db, cleanup := cb1b4OpenTestDB(t)
+	defer cleanup()
+
+	cb1b4ExecMust(t, db, `CREATE TABLE r2_base (
+		id INT NOT NULL,
+		val INT NOT NULL
+	) ENGINE = column`)
+	cb1b4ExecMust(t, db, `CREATE TABLE r2_small (
+		k INT NOT NULL,
+		label TEXT NOT NULL
+	) ENGINE = column`)
+	cb1b4ExecMust(t, db, `INSERT INTO r2_base (id, val) VALUES (1, 10), (1, 20), (2, 30), (3, 40)`)
+	cb1b4ExecMust(t, db, `INSERT INTO r2_small (k, label) VALUES (1, 'one'), (2, 'two')`)
+
+	// 1. Empty join with ungrouped aggregate (no GROUP BY) must still emit its
+	//    zero-valued COUNT(*) row rather than taking the empty-result shortcut.
+	qEmpty := `WITH
+		empty_b AS (SELECT k FROM r2_small WHERE k = -1),
+		h AS (SELECT COUNT(*) AS c FROM r2_base h INNER JOIN empty_b b ON h.id = b.k),
+		r AS (SELECT c, ROW_NUMBER() OVER () AS rn FROM h)
+	SELECT c, rn FROM r WHERE rn <= 1`
+	wantEmpty := cb1b4QueryRows(t, db, qEmpty)
+	if !reflect.DeepEqual(wantEmpty, [][]any{{int64(0), int64(1)}}) {
+		t.Fatalf("unexpected empty ungrouped join reference: %v", wantEmpty)
+	}
+	gotEmpty, _, _ := cb1b9EvalWithDeferredHooks(t, mgr, qEmpty, query.QueryOptions{MaxMemoryBytes: 2 << 20})
+	if !reflect.DeepEqual(gotEmpty, wantEmpty) {
+		t.Fatalf("empty ungrouped join mismatch: got %v, want %v", gotEmpty, wantEmpty)
+	}
+
+	// 2. Unaliased bare right-CTE key projection (b.k) rewritten to left key (h.id)
+	//    must keep exposed alias "k" so it never collides with aggregate alias "id".
+	qAlias := `WITH
+		b AS (SELECT k FROM r2_small),
+		h AS (
+			SELECT b.k, COUNT(*) AS id
+			FROM r2_base h
+			INNER JOIN b ON h.id = b.k
+			GROUP BY b.k
+		),
+		r AS (
+			SELECT k, id, ROW_NUMBER() OVER (ORDER BY k ASC) AS rn
+			FROM h
+		)
+	SELECT k, id, rn FROM r WHERE rn <= 5 ORDER BY k ASC`
+	wantAlias := cb1b4QueryRows(t, db, qAlias)
+	beforeHits := windowAggTopKFusedHits.Load()
+	gotAlias, defCnt, evalDefCnt := cb1b9EvalWithDeferredHooks(t, mgr, qAlias, query.QueryOptions{MaxMemoryBytes: 2 << 20})
+	if defCnt != 1 || evalDefCnt != 1 {
+		t.Fatalf("expected defer=1 evalDeferred=1, got defer=%d evalDeferred=%d", defCnt, evalDefCnt)
+	}
+	if windowAggTopKFusedHits.Load()-beforeHits <= 0 {
+		t.Fatalf("expected fused GroupRowSink hit for right-key alias preservation test")
+	}
+	if !reflect.DeepEqual(gotAlias, wantAlias) {
+		t.Fatalf("right-key alias collision parity mismatch:\ngot:  %v\nwant: %v", gotAlias, wantAlias)
+	}
+
+	// 3. Speculative charges from cb1b9ResolveSubqueriesForNative (subqCharged)
+	//    and cb1b9RewriteSmallCTEInnerJoinForGroupBy (inCharge) must be restored
+	//    cleanly when the fused attempt declines later.
+	smallTbl := newMemTable([]string{"k", "label"})
+	smallTbl.rows = [][]query.Value{
+		{query.Int64Value(1), query.StringValue("one")},
+		{query.Int64Value(2), query.StringValue("two")},
+	}
+	const baselineUsed = int64(1234)
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "subquery_charge_restored",
+			sql: `SELECT k, id, rn FROM (
+				SELECT k, id, ROW_NUMBER() OVER (ORDER BY k ASC) AS rn
+				FROM (
+					SELECT h.id AS k, COUNT(*) AS id
+					FROM r2_base h
+					WHERE h.id IN (SELECT k FROM r2_small)
+					GROUP BY h.id
+				) t
+			) r WHERE rn <= 5`,
+		},
+		{
+			name: "join_charge_restored",
+			sql: `SELECT k, id, rn FROM (
+				SELECT k, id, ROW_NUMBER() OVER (ORDER BY k ASC) AS rn
+				FROM (
+					SELECT h.id AS k, COUNT(*) AS id
+					FROM r2_base h
+					INNER JOIN r2_small b ON h.id = b.k
+					GROUP BY h.id
+				) t
+			) r WHERE rn <= 5`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := Parse(tc.sql)
+			if err != nil {
+				t.Fatalf("Parse(%s): %v", tc.name, err)
+			}
+			resolved, err := resolveSelectWithSearchPath(context.Background(), mgr, nil, parsed.(*SelectStmt))
+			if err != nil {
+				t.Fatalf("resolveSelect(%s): %v", tc.name, err)
+			}
+			opts := query.QueryOptions{MaxMemoryBytes: 2 << 20}
+			ec := &extendedExecCtx{
+				ctx:    context.Background(),
+				mgr:    mgr,
+				opts:   opts,
+				budget: newMemBudget(opts),
+				ctes:   map[string]*memTable{"r2_small": smallTbl},
+			}
+			ec.budget.used = baselineUsed
+			winStmt := resolved.From.Subquery
+			innerStmt := winStmt.From.Subquery
+			rnHint := &rowNumberTopKHint{kind: windowTopKRowNumber, rnColName: "rn", rnColIdx: 2, maxRN: 5}
+			rnIdx, winExpr, ok := cb1b9MatchSimpleWindowSelect(winStmt, rnHint)
+			if !ok {
+				t.Fatalf("expected match on %s winStmt", tc.name)
+			}
+			// Pass mismatched innerCTERename length to force decline AFTER
+			// join rewrite / subquery resolution has charged ec.budget.
+			_, handled, eErr := ec.cb1b9EvalNativeGroupByIntoTopK(
+				innerStmt, nil, nil, winStmt.From.Alias, []string{"only_one"}, winStmt, winExpr, rnIdx, rnHint, nil, nil,
+			)
+			if eErr != nil || handled {
+				t.Fatalf("%s: expected clean decline (handled=false, err=nil), got handled=%v err=%v", tc.name, handled, eErr)
+			}
+			if ec.budget.used != baselineUsed {
+				t.Fatalf("%s: budget asymmetry after decline: got used=%d, want baseline=%d", tc.name, ec.budget.used, baselineUsed)
+			}
+		})
+	}
+}

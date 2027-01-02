@@ -14,6 +14,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	"treedb.dev/internal/queryspill"
 	"treedb.dev/query"
 )
 
@@ -875,5 +876,169 @@ func TestWindowTopK_ReducerShouldAcceptAndCloneIntoAccounting(t *testing.T) {
 	})
 	if got != "ok" {
 		t.Fatalf("got payload %q, want %q", got, "ok")
+	}
+}
+
+func TestWindowTopK_ZonePredsStopAtFirstFallibleConjunct(t *testing.T) {
+	colMap := map[string]collections.ColumnStoreColumn{
+		"divisor": {Name: "divisor", ValueType: collections.ColumnStoreValueInt64},
+		"k":       {Name: "k", ValueType: collections.ColumnStoreValueInt64},
+	}
+	schemaTbl := newMemTable([]string{"divisor", "k"})
+
+	// 1. Fallible conjunct first (1 / divisor > 0 and mod(1, divisor) = 0):
+	//    must NOT extract k = 999 zone predicate.
+	fallibleFirst := cb1b4ParseSelect(t, `SELECT k FROM t WHERE 1 / divisor > 0 AND k = 999`).Where
+	if preds := cb1b9ExtractTopKZonePredicates(fallibleFirst, colMap, "t", "t", schemaTbl, nil); len(preds) != 0 {
+		t.Fatalf("expected 0 zone preds when fallible conjunct leads, got %+v", preds)
+	}
+	modFirst := cb1b4ParseSelect(t, `SELECT k FROM t WHERE mod(1, divisor) = 0 AND k = 999`).Where
+	if preds := cb1b9ExtractTopKZonePredicates(modFirst, colMap, "t", "t", schemaTbl, nil); len(preds) != 0 {
+		t.Fatalf("expected 0 zone preds when mod(1, divisor) leads, got %+v", preds)
+	}
+
+	// 2. Infallible conjunct first ahead of fallible conjunct: must keep
+	//    RequireNoNullsToPrune == true and stop before the fallible conjunct.
+	leadingSafe := cb1b4ParseSelect(t, `SELECT k FROM t WHERE k = 999 AND 1 / divisor > 0`).Where
+	preds := cb1b9ExtractTopKZonePredicates(leadingSafe, colMap, "t", "t", schemaTbl, nil)
+	if len(preds) != 1 || preds[0].Column != "k" || preds[0].Op != collections.ColumnZoneOpEq || preds[0].IntVal != 999 || !preds[0].RequireNoNullsToPrune {
+		t.Fatalf("expected single RequireNoNullsToPrune zone pred for k=999, got %+v", preds)
+	}
+
+	// 3. End-to-end SQL on non-null columnar granule with divisor=0 and k=1:
+	//    mod(1, divisor) = 0 must still raise division-by-zero error instead of
+	//    pruning the granule via trailing k = 999.
+	mgr, db, cleanup := cb1b4OpenTestDB(t)
+	defer cleanup()
+	cb1b4ExecMust(t, db, `CREATE TABLE topk_divzero (
+		p INT NOT NULL,
+		s INT NOT NULL,
+		k INT NOT NULL,
+		divisor INT NOT NULL
+	) ENGINE = column`)
+	cb1b4ExecMust(t, db, `INSERT INTO topk_divzero (p, s, k, divisor) VALUES (1, 10, 1, 0), (1, 20, 2, 1)`)
+
+	q := `SELECT p, s FROM (
+		SELECT p, s, ROW_NUMBER() OVER (PARTITION BY p ORDER BY s ASC) AS rn
+		FROM topk_divzero
+		WHERE mod(1, divisor) = 0 AND k = 999
+	) r WHERE r.rn = 1`
+	parsed, err := Parse(q)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	resolved, err := resolveSelectWithSearchPath(context.Background(), mgr, nil, parsed.(*SelectStmt))
+	if err != nil {
+		t.Fatalf("resolveSelect: %v", err)
+	}
+	beforeCol := windowTopKColumnarHits.Load()
+	beforeZones := windowTopKZonePredsCount.Load()
+	ec := &extendedExecCtx{
+		ctx:    context.Background(),
+		mgr:    mgr,
+		opts:   query.QueryOptions{MaxMemoryBytes: 2 << 20},
+		budget: newMemBudget(query.QueryOptions{MaxMemoryBytes: 2 << 20}),
+		ctes:   make(map[string]*memTable),
+	}
+	if _, err := ec.evalSelect(resolved, nil); err == nil {
+		t.Fatalf("expected error when mod(1, divisor) = 0 precedes k = 999, got nil")
+	}
+	if windowTopKColumnarHits.Load()-beforeCol <= 0 {
+		t.Fatalf("expected columnar Top-K path to execute")
+	}
+	if windowTopKZonePredsCount.Load()-beforeZones != 0 {
+		t.Fatalf("expected 0 zone preds extracted after fallible conjunct, got %d", windowTopKZonePredsCount.Load()-beforeZones)
+	}
+}
+
+func TestWindowTopK_FlushToSpillStoreEvictsIdleEmptyBuffers(t *testing.T) {
+	orderBy := []OrderByItem{{Expr: &IdentExpr{Parts: []string{"s"}}, Desc: false}}
+	red := newCB1B4TopKReducer(windowTopKRowNumber, 1, orderBy, true, true)
+	const numParts = 4
+
+	// Insert keys spanning all 4 hash buckets with small payloads that flush
+	// buffers (leaving idle empty buffers with bufCaps[i] > 0) followed by one
+	// larger payload that requires reclaiming capacity held by empty buffers.
+	bigKey := -1
+	bigBucket := -1
+	smallCount := 0
+	for k := 0; k < 200; k++ {
+		b := int(query.HashValueTuple([]query.Value{query.Int64Value(int64(k))}) % uint64(numParts))
+		if b == 0 && bigKey < 0 && k > 20 {
+			bigKey = k
+			bigBucket = b
+			continue
+		}
+		if err := red.add(
+			[]query.Value{query.Int64Value(int64(k))},
+			[]query.Value{query.Int64Value(int64(k))},
+			uint64(k),
+			[]query.Value{query.StringValue(strings.Repeat("a", 240))},
+			nil,
+			nil,
+		); err != nil {
+			t.Fatalf("add small %d: %v", k, err)
+		}
+		smallCount++
+		if smallCount >= 16 && bigKey >= 0 {
+			break
+		}
+	}
+	if bigKey < 0 || bigBucket < 0 {
+		t.Fatalf("failed to pick big key")
+	}
+	if err := red.add(
+		[]query.Value{query.Int64Value(int64(bigKey))},
+		[]query.Value{query.Int64Value(int64(bigKey))},
+		uint64(bigKey),
+		[]query.Value{query.StringValue(strings.Repeat("z", 1200))},
+		nil,
+		nil,
+	); err != nil {
+		t.Fatalf("add big: %v", err)
+	}
+
+	var curMem, pkMem atomic.Int64
+	// Tight maxMem (2048 B -> chunkFlushBytes = 512 B): 4 x 512 B buffers would
+	// hit 2048 B, so when the 1200 B record needs room in its bucket, flushed
+	// empty buffers with retained capacity MUST be evicted to succeed.
+	const maxMem = 2048
+	store := queryspill.NewWithMaxOpen(
+		numParts,
+		numParts,
+		maxMem,
+		&curMem,
+		&pkMem,
+		"",
+		queryspill.WithTempDirPrefix("treedb-win-topk-evict-*"),
+		queryspill.WithErrMemoryLimit(query.ErrMemoryLimitExceeded),
+	)
+	defer store.Close()
+
+	if err := red.flushToSpillStore(store, numParts, 1, 1, 1, &curMem, &pkMem, maxMem, 0); err != nil {
+		t.Fatalf("flushToSpillStore failed under tight budget requiring empty-buffer eviction: %v", err)
+	}
+	if got := curMem.Load(); got != 0 {
+		t.Fatalf("expected curMem == 0 after flushToSpillStore return, got %d", got)
+	}
+	if err := store.SealForRead(); err != nil {
+		t.Fatalf("SealForRead: %v", err)
+	}
+	totalRecs := 0
+	var scratch []byte
+	for p := 0; p < numParts; p++ {
+		if !store.HasSpilled(p) {
+			continue
+		}
+		if err := store.ForEachChunk(context.Background(), p, &scratch, func(_ []byte, recs int) error {
+			totalRecs += recs
+			return nil
+		}); err != nil {
+			t.Fatalf("ForEachChunk(%d): %v", p, err)
+		}
+		store.ReleasePartition(p)
+	}
+	if totalRecs != smallCount+1 {
+		t.Fatalf("record count mismatch: got %d, want %d", totalRecs, smallCount+1)
 	}
 }

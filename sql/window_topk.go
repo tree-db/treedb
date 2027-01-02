@@ -1755,7 +1755,9 @@ func (r *cb1b4TopKReducer) flushToSpillStore(
 		victim := -1
 		var best int64
 		for i := range bufs {
-			if counts[i] > 0 && bufCaps[i] > best {
+			// Include flushed empty buffers (counts[i] == 0) that still hold
+			// reserved capacity so memory pressure releases idle scratch too.
+			if bufCaps[i] > best {
 				best = bufCaps[i]
 				victim = i
 			}
@@ -2431,6 +2433,13 @@ func cb1b9ExtractTopKZonePredicates(
 	}
 	var preds []collections.ColumnZonePredicate
 	for _, c := range conjuncts {
+		// Stop at the first fallible conjunct so zone pruning never skips a
+		// granule/part before an earlier conjunct could raise a runtime error.
+		// Leading infallible conjuncts ahead of a later fallible conjunct still
+		// carry RequireNoNullsToPrune: hasFallible for SQL 3-valued AND semantics.
+		if !exprIsNonFallibleForTopK(c) {
+			break
+		}
 		switch n := c.(type) {
 		case *BinaryExpr:
 			zop, ok := mapBinOp(n.Op)

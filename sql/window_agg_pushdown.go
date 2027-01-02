@@ -1414,6 +1414,12 @@ func cb1b9RewriteSmallCTEInnerJoinForGroupBy(
 			}
 			if isR {
 				if rc == rightCol {
+					// Preserve original exposed column name when replacing an
+					// unaliased right-CTE key projection with leftCol so it
+					// cannot collide with an aggregate alias matching leftCol.
+					if cp.Select[i].Alias == "" {
+						cp.Select[i].Alias = rc
+					}
 					cp.Select[i].Expr = &IdentExpr{Parts: []string{fromAlias, leftCol}}
 					if keyOutIdx < 0 {
 						keyOutIdx = i
@@ -1678,6 +1684,12 @@ func (ec *extendedExecCtx) cb1b9EvalNativeGroupByIntoTopK(
 			defer ec.budget.releaseBytes(inCharge)
 		}
 		if emptyJoin {
+			// An ungrouped aggregate (e.g. COUNT(*)) over an empty join still
+			// emits its zero-valued row (unless HAVING rejects it); decline the
+			// empty shortcut so the standard executor preserves SQL semantics.
+			if len(innerStmt.GroupBy) == 0 {
+				return nil, false, nil
+			}
 			outCols := cb1b9ComputeWindowOutCols(winStmt, newMemTable(nil))
 			return newMemTable(outCols), true, nil
 		}
@@ -1707,14 +1719,32 @@ func (ec *extendedExecCtx) cb1b9EvalNativeGroupByIntoTopK(
 	}
 
 	// Resolve uncorrelated WHERE / HAVING subqueries (q034, q047) without
-	// invoking evalNativeSelect.
+	// invoking evalNativeSelect. Track only the delta charged by subquery
+	// resolution so declining later releases it without double-releasing inCharge.
+	beforeSubqUsed := int64(0)
+	if ec.budget != nil {
+		beforeSubqUsed = ec.budget.used
+	}
 	rw, rh, resOK, resErr := cb1b9ResolveSubqueriesForNative(ec, meta, nativeStmt, preInnerWhere, preInnerHaving)
 	if resErr != nil {
 		return nil, false, resErr
 	}
 	if !resOK {
+		if ec.budget != nil && ec.budget.used > beforeSubqUsed {
+			ec.budget.releaseBytes(ec.budget.used - beforeSubqUsed)
+		}
 		return nil, false, nil
 	}
+	subqCharged := int64(0)
+	if ec.budget != nil && ec.budget.used > beforeSubqUsed {
+		subqCharged = ec.budget.used - beforeSubqUsed
+	}
+	subqCommitted := false
+	defer func() {
+		if subqCharged > 0 && !subqCommitted && ec.budget != nil {
+			ec.budget.releaseBytes(subqCharged)
+		}
+	}()
 	if rw != nativeStmt.Where || rh != nativeStmt.Having || nativeStmt.HasExtended {
 		cp := *nativeStmt
 		cp.Where = rw
@@ -1731,6 +1761,7 @@ func (ec *extendedExecCtx) cb1b9EvalNativeGroupByIntoTopK(
 	if ec.budget != nil && ec.budget.limit > 0 {
 		rem := ec.budget.limit - ec.budget.used
 		if rem <= 0 {
+			subqCommitted = true
 			return nil, true, fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used, ec.budget.limit)
 		}
 		probeOpts.MaxMemoryBytes = rem
@@ -1874,6 +1905,7 @@ func (ec *extendedExecCtx) cb1b9EvalNativeGroupByIntoTopK(
 		}
 	}
 	if cs.LimitZero {
+		subqCommitted = true
 		return outTbl, true, nil
 	}
 
@@ -2086,17 +2118,21 @@ func (ec *extendedExecCtx) cb1b9EvalNativeGroupByIntoTopK(
 	windowAggTopKFusedHits.Add(1)
 	res, err := cs.Plan.Execute(ec.ctx)
 	if sinkErr != nil {
+		subqCommitted = true
 		return nil, true, sinkErr
 	}
 	if err != nil {
 		if sinkRows.Load() > 0 {
+			subqCommitted = true
 			return nil, true, err
 		}
 		if errors.Is(err, ErrUnsupportedSQL) || errors.Is(err, query.ErrUnsupportedPlan) {
 			return nil, false, nil
 		}
+		subqCommitted = true
 		return nil, true, err
 	}
+	subqCommitted = true
 	// If the chosen query/ executor did not honor GroupRowSink, stream res.Rows.
 	if sinkRows.Load() == 0 && res != nil && len(res.Rows) > 0 {
 		for _, r := range res.Rows {

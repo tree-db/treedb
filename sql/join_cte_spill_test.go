@@ -1184,4 +1184,125 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 			t.Fatalf("nested right path join: got %v, want [[1]]", gotRight)
 		}
 	})
+
+	// treedb-autoreview P1: microsecond timestamp tag must survive CTE spill.
+	t.Run("micro_timestamp_unit_preserved_across_spill", func(t *testing.T) {
+		orig := query.MicroTimestampValue(1700000000123456)
+		enc := joinSpillAppendValue(nil, orig)
+		dec, rest, err := joinSpillReadValue(enc)
+		if err != nil || len(rest) != 0 {
+			t.Fatalf("joinSpillReadValue failed: err=%v rest=%d", err, len(rest))
+		}
+		if dec.Kind != query.KindInt64 || dec.I64 != orig.I64 || !joinSpillIsMicroTimestamp(dec) {
+			t.Fatalf("microsecond tag lost in codec round trip: got %+v (isMicro=%v)", dec, joinSpillIsMicroTimestamp(dec))
+		}
+		plain := query.Int64Value(1700000000123456)
+		decPlain, _, err := joinSpillReadValue(joinSpillAppendValue(nil, plain))
+		if err != nil || joinSpillIsMicroTimestamp(decPlain) {
+			t.Fatalf("plain int64 unexpectedly marked microsecond: err=%v isMicro=%v", err, joinSpillIsMicroTimestamp(decPlain))
+		}
+
+		microDB := OpenDB(mgr, WithMaxMemoryBytes(260<<10))
+		defer func() { _ = microDB.Close() }()
+		var spilled atomic.Int64
+		prev := testJoinCTESpillHooks.Swap(&joinCTESpillTestHooks{
+			onCTESpill: func(name, _ string, _, _ int64) {
+				if name == "ts_cte" {
+					spilled.Add(1)
+				}
+			},
+		})
+		defer testJoinCTESpillHooks.Store(prev)
+		q := `WITH ts_cte AS (
+				SELECT UserID,
+				       MIN(fromUnixTimestamp64Micro(1700000000123456 + UserID)) AS ts_us,
+				       MIN(EventDate) AS d1,
+				       MAX(EventTime) AS t1
+				FROM hits
+				GROUP BY UserID
+			)
+			SELECT MIN(toUnixTimestamp(ts_us)) AS min_sec, MAX(toUnixTimestamp(ts_us)) AS max_sec
+			FROM ts_cte`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, microDB, q)
+		cb1b6AssertRowsEqual(t, "micro_ts_spill", got, want)
+		if spilled.Load() == 0 {
+			t.Fatalf("expected ts_cte to spill during micro_timestamp_unit_preserved_across_spill")
+		}
+	})
+
+	// treedb-autoreview P1: nested RHS set operations (e.g. A UNION ALL (B UNION ALL C))
+	// must never be truncated by the spilled set-op fast path.
+	t.Run("spilled_setop_nested_rhs_preserved", func(t *testing.T) {
+		setDB := OpenDB(mgr, WithMaxMemoryBytes(512<<10))
+		defer func() { _ = setDB.Close() }()
+		q := `WITH s AS (
+				SELECT UserID, MIN(Age) AS a, MIN(EventDate) AS d1, MAX(EventTime) AS t1
+				FROM hits
+				WHERE SearchPhrase <> ''
+				GROUP BY UserID
+			),
+			u AS (
+				SELECT UserID FROM s
+				UNION ALL
+				(SELECT 999001 UNION ALL SELECT 999002)
+			)
+			SELECT COUNT(*) AS cnt FROM u`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, setDB, q)
+		cb1b6AssertRowsEqual(t, "nested_rhs_setop", got, want)
+	})
+
+	// treedb-autoreview P1/P2: spilled set-op must preserve JSON normalization parity.
+	t.Run("spilled_setop_json_representation_parity", func(t *testing.T) {
+		setDB := OpenDB(mgr, WithMaxMemoryBytes(512<<10))
+		defer func() { _ = setDB.Close() }()
+		cb1b6ExecMust(t, refDB, `CREATE TABLE cb1b6_json_setop (k BIGINT NOT NULL, j JSONB)`)
+		cb1b6ExecMust(t, refDB, `INSERT INTO cb1b6_json_setop (_id, k, j) VALUES ('1', 1, '"hello"'), ('2', 2, '"world"')`)
+		q := `WITH s AS (
+				SELECT UserID, MIN(EventDate) AS d1, MAX(EventTime) AS t1
+				FROM hits
+				WHERE SearchPhrase <> ''
+				GROUP BY UserID
+			),
+			u AS (
+				SELECT j FROM cb1b6_json_setop
+				UNION
+				SELECT CAST('"hello"' AS JSONB) AS j FROM s
+			)
+			SELECT COUNT(*) AS cnt FROM u`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, setDB, q)
+		cb1b6AssertRowsEqual(t, "json_setop_parity", got, want)
+	})
+
+	// Codex P2: streaming post-join GROUP BY must preserve PG array formatting metadata.
+	t.Run("streaming_groupby_preserves_pg_array_metadata", func(t *testing.T) {
+		q := `WITH c AS (
+				SELECT 1 AS k, ARRAY[1, 2] AS a
+			)
+			SELECT c.a, MIN(c.a) AS min_a, COUNT(*) AS cnt
+			FROM hits h
+			INNER JOIN c ON h.RegionID = c.k
+			GROUP BY c.a`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, tightDB, q)
+		cb1b6AssertRowsEqual(t, "pg_array_streaming_groupby", got, want)
+	})
+
+	// treedb-autoreview P2: derived join inputs accept partial prefix column alias lists.
+	t.Run("derived_join_partial_column_aliases", func(t *testing.T) {
+		q := `SELECT d.first_col, d.cnt, COUNT(*) AS joined
+			FROM hits h
+			INNER JOIN (
+				SELECT RegionID, COUNT(*) AS cnt
+				FROM hits
+				GROUP BY RegionID
+			) AS d(first_col) ON h.RegionID = d.first_col
+			GROUP BY d.first_col, d.cnt
+			ORDER BY d.first_col`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, tightDB, q)
+		cb1b6AssertRowsEqual(t, "derived_partial_col_aliases", got, want)
+	})
 }

@@ -5561,9 +5561,44 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 		}
 	}
 
+	useSink := cp.canStreamGroupRowsNoDistinct()
+	var (
+		sinkMu   sync.Mutex
+		sinkRows atomic.Int64
+		sinkErr  error
+	)
+	emitToSink := func(tup []Value, rowArena *ByteArena) error {
+		var vals []Value
+		if len(cp.postProject) > 0 {
+			vals = make([]Value, len(cp.postProject))
+			for pi, pp := range cp.postProject {
+				v, err := pp.expr.Eval(tup, RowMeta{}, rowArena, cp.opts.NullSemantics)
+				rowArena.Reset()
+				if err != nil {
+					return err
+				}
+				vals[pi] = CloneValueOwned(v)
+			}
+		} else {
+			vals = tup
+		}
+		sinkMu.Lock()
+		if sinkErr != nil {
+			err := sinkErr
+			sinkMu.Unlock()
+			return err
+		}
+		sinkRows.Add(1)
+		err := cp.opts.GroupRowSink(Row{Columns: cp.outputCols, Values: vals})
+		if err != nil {
+			sinkErr = err
+		}
+		sinkMu.Unlock()
+		return err
+	}
 	useTopK := false
 	keep := 0
-	if len(cp.orderBy) > 0 && cp.plan.Limit > 0 && !cp.plan.Distinct {
+	if !useSink && len(cp.orderBy) > 0 && cp.plan.Limit > 0 && !cp.plan.Distinct {
 		off := cp.plan.Offset
 		if off < 0 {
 			off = 0
@@ -5964,6 +5999,13 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 				}
 
 				ownedTup := cloneTupleOwned(tupScratch)
+				if useSink {
+					if err := emitToSink(ownedTup, &rowArena); err != nil {
+						setPhase2Err(err)
+						return
+					}
+					continue
+				}
 				if maxMem > 0 {
 					entryBytes := tupleOwnedApproxBytes(ownedTup)
 					if !tryReserveAtomicMem(&curMem, &peakMem, entryBytes, maxMem) {
@@ -6291,6 +6333,12 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 					continue
 				}
 				ownedTup := cloneTupleOwned(tupScratch)
+				if useSink {
+					if err := emitToSink(ownedTup, &rowArena); err != nil {
+						return err
+					}
+					continue
+				}
 				if maxMem > 0 {
 					entryBytes := tupleOwnedApproxBytes(ownedTup)
 					if !tryReserveAtomicMem(&curMem, &peakMem, entryBytes, maxMem) {
@@ -6541,18 +6589,21 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 		}
 	}
 
-	totalOut := len(serialResults)
-	for pw := range workerResults {
-		totalOut += len(workerResults[pw])
+	var combined [][]Value
+	if !useSink {
+		totalOut := len(serialResults)
+		for pw := range workerResults {
+			totalOut += len(workerResults[pw])
+		}
+		if nullCount > 0 {
+			totalOut++
+		}
+		combined = make([][]Value, 0, totalOut)
+		for pw := range workerResults {
+			combined = append(combined, workerResults[pw]...)
+		}
+		combined = append(combined, serialResults...)
 	}
-	if nullCount > 0 {
-		totalOut++
-	}
-	combined := make([][]Value, 0, totalOut)
-	for pw := range workerResults {
-		combined = append(combined, workerResults[pw]...)
-	}
-	combined = append(combined, serialResults...)
 
 	if nullCount > 0 {
 		totalGroups.Add(1)
@@ -6576,7 +6627,26 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 		for _, ai := range layout.sameKeyStrAggIdxs {
 			nullTup[1+ai] = NullValue()
 		}
-		combined = append(combined, nullTup)
+		if useSink {
+			var nullArena ByteArena
+			defer nullArena.Release()
+			keepNull := true
+			if cp.havingExpr != nil {
+				ok, err := cp.havingExpr.EvalBool(nullTup, RowMeta{}, &nullArena, cp.opts.NullSemantics)
+				nullArena.Reset()
+				if err != nil {
+					return nil, true, err
+				}
+				keepNull = ok
+			}
+			if keepNull {
+				if err := emitToSink(nullTup, &nullArena); err != nil {
+					return nil, true, err
+				}
+			}
+		} else {
+			combined = append(combined, nullTup)
+		}
 	}
 
 	dictEvalPartExecHits.Add(1)
@@ -6590,7 +6660,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitionedMode(
 	stats.GroupsCreated = totalGroups.Load()
 	stats.MemoryBytesUsed = peakMem.Load()
 	notifySpillTelemetry()
-	if len(combined) == 0 {
+	if useSink || len(combined) == 0 {
 		return nil, true, nil
 	}
 	rows, err := cp.finalizeGroupedTuples(ctx, combined, stats)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
 	"math/bits"
@@ -8308,9 +8309,44 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	}
 
 	// Check if bounded Top-K harvesting applies.
+	useSink := cp.canStreamGroupRowsNoDistinct()
+	var (
+		sinkMu   sync.Mutex
+		sinkRows atomic.Int64
+		sinkErr  error
+	)
+	emitToSink := func(tup []Value, rowArena *ByteArena) error {
+		var vals []Value
+		if len(cp.postProject) > 0 {
+			vals = make([]Value, len(cp.postProject))
+			for pi, pp := range cp.postProject {
+				v, err := pp.expr.Eval(tup, RowMeta{}, rowArena, cp.opts.NullSemantics)
+				rowArena.Reset()
+				if err != nil {
+					return err
+				}
+				vals[pi] = CloneValueOwned(v)
+			}
+		} else {
+			vals = tup
+		}
+		sinkMu.Lock()
+		if sinkErr != nil {
+			err := sinkErr
+			sinkMu.Unlock()
+			return err
+		}
+		sinkRows.Add(1)
+		err := cp.opts.GroupRowSink(Row{Columns: cp.outputCols, Values: vals})
+		if err != nil {
+			sinkErr = err
+		}
+		sinkMu.Unlock()
+		return err
+	}
 	useTopK := false
 	keep := 0
-	if len(cp.orderBy) > 0 && cp.plan.Limit > 0 && !cp.plan.Distinct {
+	if !useSink && len(cp.orderBy) > 0 && cp.plan.Limit > 0 && !cp.plan.Distinct {
 		off := cp.plan.Offset
 		if off < 0 {
 			off = 0
@@ -8709,6 +8745,13 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			}
 
 			ownedTup := mkCloneTupleOwned(tupScratch)
+			if useSink {
+				if err := emitToSink(ownedTup, &rowArena); err != nil {
+					setPhase2Err(err)
+					return false
+				}
+				return true
+			}
 			if maxMem > 0 {
 				entryBytes := mkTupleOwnedApproxBytes(ownedTup)
 				if !mkTryReserveMem(&curMem, &peakMem, entryBytes, maxMem) {
@@ -9100,6 +9143,9 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 
 	if phase2Err != nil {
 		if errors.Is(phase2Err, errMultiKeyFallback) {
+			if delivered := sinkRows.Load(); delivered > 0 {
+				return nil, true, fmt.Errorf("query: cannot fall back after GroupRowSink delivery (%d rows): %w", delivered, phase2Err)
+			}
 			return nil, false, nil
 		}
 		return nil, true, phase2Err
@@ -9175,7 +9221,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	notifyColumnarPreFilterStatsHook(scanStats)
 	stats.GroupsCreated = totalGroups.Load()
 	stats.MemoryBytesUsed = peakMem.Load()
-	if len(combined) == 0 {
+	if useSink || len(combined) == 0 {
 		return nil, true, nil
 	}
 

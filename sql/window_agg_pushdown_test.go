@@ -3,6 +3,7 @@ package sql
 import (
 	"context"
 	stdsql "database/sql"
+	"errors"
 	"fmt"
 	"reflect"
 	"sync/atomic"
@@ -852,6 +853,121 @@ func TestWindowAggPushdown_ReviewFixes_P1_P2(t *testing.T) {
 		got := cb1b4QueryRows(t, db, `SELECT a, rk FROM (SELECT a, b, RANK() OVER (ORDER BY a || ':' || b ASC) AS rk FROM cb1b4_p1) r WHERE r.rk <= 2 ORDER BY a, b`)
 		if len(got) != 2 {
 			t.Fatalf("fallback OpConcat RANK query got %d rows (%v), want 2", len(got), got)
+		}
+	})
+
+	// P1 (Codex PRRT_kwDOWSOVKs7LO8PD): HAVING referencing an explicit SELECT
+	// alias (e.g. HAVING c > 1 where COUNT(*) AS c is renamed to __wg_N in
+	// nativeSelect) must preserve exact alias binding by falling back cleanly.
+	t.Run("having_select_alias_preserved", func(t *testing.T) {
+		got := cb1b4QueryRows(t, db, `SELECT a, COUNT(*) AS c, ROW_NUMBER() OVER (ORDER BY a ASC) AS rn FROM cb1b4_p1 GROUP BY a HAVING c > 1 ORDER BY a ASC`)
+		want := [][]any{{int64(1), int64(2), int64(1)}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("HAVING alias c > 1 mismatch: got %v, want %v", got, want)
+		}
+	})
+
+	// P2 (Codex PRRT_kwDOWSOVKs7LO8PH): Spilling a partitioned window must flush
+	// already-evaluated prefix keys without re-evaluating PARTITION BY expressions
+	// (e.g. nextval()) for rows 0..spillStart.
+	t.Run("spilled_window_no_double_eval_partition_key", func(t *testing.T) {
+		prefix := []cb1b4WindowSpillPrefix{
+			{key: []query.Value{query.StringValue("a")}, rows: []int32{0, 1}},
+		}
+		trigger := []query.Value{query.StringValue("b")}
+		tiny := newMemTable([]string{"k"})
+		tiny.rows = [][]query.Value{
+			{query.StringValue("a")},
+			{query.StringValue("a")},
+			{query.StringValue("b")},
+			{query.StringValue("c")},
+		}
+		var evalCalls int64
+		ce := &compiledMemExpr{
+			custom: func(row []query.Value) (query.Value, error) {
+				evalCalls++
+				return row[0], nil
+			},
+		}
+		var seen []int32
+		err := evalSingleWindowSpilledPartitions(
+			tiny,
+			[]*compiledMemExpr{ce},
+			prefix,
+			2, // spillStart: rows 0..1 in prefix, row 2 in trigger, only row 3 evaluated
+			trigger,
+			&memBudget{limit: 64 << 10},
+			nil,
+			func(part []int32) error {
+				seen = append(seen, part...)
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("evalSingleWindowSpilledPartitions prefix test: %v", err)
+		}
+		if evalCalls != 1 {
+			t.Fatalf("expected partExprs evaluated ONLY for row 3 (1 call), got %d calls", evalCalls)
+		}
+		if len(seen) != 4 {
+			t.Fatalf("expected all 4 rows emitted from prefix+trigger+tail, got %d (%v)", len(seen), seen)
+		}
+
+		// Verify replay bucket memory budget fails closed with ErrMemoryLimitExceeded
+		// when decoded keys + row-index slices cannot fit in remaining budget.
+		oomPrefix := []cb1b4WindowSpillPrefix{
+			{key: []query.Value{query.StringValue(fmt.Sprintf("%0512d", 1))}, rows: []int32{0}},
+			{key: []query.Value{query.StringValue(fmt.Sprintf("%0512d", 2))}, rows: []int32{1}},
+		}
+		oomErr := evalSingleWindowSpilledPartitions(
+			tiny,
+			[]*compiledMemExpr{ce},
+			oomPrefix,
+			2,
+			[]query.Value{query.StringValue(fmt.Sprintf("%0512d", 3))},
+			&memBudget{used: 900, limit: 1024},
+			nil,
+			func(part []int32) error { return nil },
+		)
+		if !errors.Is(oomErr, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on oversized spilled window bucket replay, got %v", oomErr)
+		}
+	})
+
+	// HIGH (autoreview PRRT_kwDOWSOVKs7LO_aQ): Columnar Top-K spill replay must
+	// enforce ec.budget against retained bucket reducer allocations.
+	t.Run("columnar_topk_spill_replay_enforces_budget", func(t *testing.T) {
+		cb1b4ExecMust(t, db, `CREATE TABLE cb1b4_topk_oom (p INT NOT NULL, s INT NOT NULL, pad TEXT NOT NULL) ENGINE = column`)
+		qIns := `INSERT INTO cb1b4_topk_oom (_id, p, s, pad) VALUES `
+		pad := fmt.Sprintf("%01024d", 7)
+		for i := 0; i < 64; i++ {
+			if i > 0 {
+				qIns += ", "
+			}
+			qIns += fmt.Sprintf("('o_%d', %d, %d, '%s')", i, i, i, pad)
+		}
+		cb1b4ExecMust(t, db, qIns)
+		q := `SELECT p, pad FROM (SELECT p, pad, ROW_NUMBER() OVER (PARTITION BY p ORDER BY s ASC) AS rn FROM cb1b4_topk_oom) r WHERE r.rn = 1`
+		sel, err := Parse(q)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		resolved, err := resolveSelectWithSearchPath(context.Background(), mgr, nil, sel.(*SelectStmt))
+		if err != nil {
+			t.Fatalf("resolveSelect: %v", err)
+		}
+		// Give tiny remaining budget (used near limit) so replay bucket charge fails closed.
+		opts := query.QueryOptions{MaxMemoryBytes: 64 << 10}
+		ec := &extendedExecCtx{
+			ctx:    context.Background(),
+			mgr:    mgr,
+			opts:   opts,
+			budget: &memBudget{used: (64 << 10) - 512, limit: 64 << 10},
+			ctes:   make(map[string]*memTable),
+		}
+		_, err = ec.evalSelect(resolved, nil)
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on tight Top-K spill replay budget, got %v", err)
 		}
 	})
 }

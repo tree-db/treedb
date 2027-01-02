@@ -2653,6 +2653,36 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 				continue
 			}
 			partRed.reset()
+			var bucketCharged int64
+			replayCharge := func(delta int64) error {
+				if delta <= 0 {
+					return nil
+				}
+				if ec.budget != nil && ec.budget.limit > 0 && ec.budget.used+spillCurMem.Load()+delta > ec.budget.limit {
+					return fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used+spillCurMem.Load()+delta, ec.budget.limit)
+				}
+				if err := ec.budget.addBytes(delta); err != nil {
+					return err
+				}
+				bucketCharged += delta
+				return nil
+			}
+			replayRelease := func(delta int64) {
+				if delta <= 0 {
+					return
+				}
+				if delta > bucketCharged {
+					delta = bucketCharged
+				}
+				ec.budget.releaseBytes(delta)
+				bucketCharged -= delta
+			}
+			releaseBucket := func() {
+				if bucketCharged > 0 {
+					ec.budget.releaseBytes(bucketCharged)
+					bucketCharged = 0
+				}
+			}
 			readErr := spillStore.ForEachChunk(ec.ctx, p, &scratch, func(chunk []byte, recs int) error {
 				cur := chunk
 				for i := 0; i < recs; i++ {
@@ -2674,7 +2704,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 						return err
 					}
 					cur = rest
-					if err := partRed.add(pk, okv, seq, pay, nil, nil); err != nil {
+					if err := partRed.add(pk, okv, seq, pay, replayCharge, replayRelease); err != nil {
 						return err
 					}
 				}
@@ -2682,10 +2712,15 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 			})
 			spillStore.ReleasePartition(p)
 			if readErr != nil {
+				partRed.reset()
+				releaseBucket()
 				return nil, false, readErr
 			}
-			if err := emitFromReducer(partRed); err != nil {
-				return nil, false, err
+			emitErr := emitFromReducer(partRed)
+			partRed.reset()
+			releaseBucket()
+			if emitErr != nil {
+				return nil, false, emitErr
 			}
 		}
 		partRed.reset()

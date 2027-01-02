@@ -1057,9 +1057,11 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 	}
 
 	// Partitioned window: try in-memory hash grouping first; if partition-key
-	// state exceeds remaining budget, spill hash buckets via internal/queryspill.Store
-	// and evaluate bucket-by-bucket releasing each bucket eagerly.
-	type partBucket struct {
+	// state exceeds remaining budget, flush already-evaluated prefix keys and
+	// spill remaining rows via internal/queryspill.Store so PARTITION BY
+	// expressions (including volatile functions like nextval()) are never
+	// evaluated twice for any row.
+	type cb1b4PartBucket struct {
 		key  []query.Value
 		rows []int32
 	}
@@ -1068,9 +1070,10 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 		prevBudgetUsed = budget.used
 	}
 	buckets := make(map[uint64][]int)
-	var partList []partBucket
+	var partList []cb1b4PartBucket
 	keyBuf := make([]query.Value, len(partExprs))
 	spillNeeded := false
+	spillStart := 0
 	for r := 0; r < numRows; r++ {
 		for i, ce := range partExprs {
 			v, err := ce.eval(tbl.rows[r])
@@ -1094,16 +1097,18 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 		estBytes := estimateRowBytes(keyBuf)
 		if budget != nil && budget.limit > 0 && budget.used+estBytes > budget.limit {
 			spillNeeded = true
+			spillStart = r
 			break
 		}
 		keyCopy := make([]query.Value, len(keyBuf))
 		copy(keyCopy, keyBuf)
 		if err := budget.addBytes(estBytes); err != nil {
 			spillNeeded = true
+			spillStart = r
 			break
 		}
 		newIdx := len(partList)
-		partList = append(partList, partBucket{key: keyCopy, rows: []int32{int32(r)}})
+		partList = append(partList, cb1b4PartBucket{key: keyCopy, rows: []int32{int32(r)}})
 		buckets[h] = append(buckets[h], newIdx)
 	}
 
@@ -1119,22 +1124,36 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 		return results, nil
 	}
 
-	// Roll back in-memory partition-key budget and drop references before spilling.
+	// Roll back in-memory partition-key budget and drop hash map before spilling;
+	// partList + (spillStart, keyBuf) are flushed directly into queryspill.Store
+	// without re-evaluating rows 0..spillStart.
+	buckets = nil
 	if budget != nil {
 		budget.used = prevBudgetUsed
 	}
-	buckets = nil
+	prefix := make([]cb1b4WindowSpillPrefix, len(partList))
+	for i := range partList {
+		prefix[i] = cb1b4WindowSpillPrefix{key: partList[i].key, rows: partList[i].rows}
+	}
 	partList = nil
 
-	if err := evalSingleWindowSpilledPartitions(tbl, partExprs, budget, evalOrderAndArgs, evalPartition); err != nil {
+	if err := evalSingleWindowSpilledPartitions(tbl, partExprs, prefix, spillStart, keyBuf, budget, evalOrderAndArgs, evalPartition); err != nil {
 		return nil, err
 	}
 	return results, nil
 }
 
+type cb1b4WindowSpillPrefix struct {
+	key  []query.Value
+	rows []int32
+}
+
 func evalSingleWindowSpilledPartitions(
 	tbl *memTable,
 	partExprs []*compiledMemExpr,
+	prefix []cb1b4WindowSpillPrefix,
+	spillStart int,
+	triggerKey []query.Value,
 	budget *memBudget,
 	afterPartExprs func() error,
 	evalPartition func(part []int32) error,
@@ -1171,9 +1190,49 @@ func evalSingleWindowSpilledPartitions(
 	ctx := tbl.catalogCtxOrBackground()
 	bufs := make([][]byte, numParts)
 	counts := make([]int, numParts)
+	appendRow := func(rowIdx int32, key []query.Value) error {
+		pIdx := int(query.HashValueTuple(key) % numParts)
+		b := bufs[pIdx]
+		var idxBuf [4]byte
+		binary.LittleEndian.PutUint32(idxBuf[:], uint32(rowIdx))
+		b = append(b, idxBuf[:]...)
+		b = cb1b4AppendSpillTuple(b, key)
+		bufs[pIdx] = b
+		counts[pIdx]++
+		if len(b) >= chunkFlushBytes {
+			if err := store.AppendChunk(pIdx, b, counts[pIdx]); err != nil {
+				return err
+			}
+			bufs[pIdx] = b[:0]
+			counts[pIdx] = 0
+		}
+		return nil
+	}
+
+	// Flush already-evaluated prefix rows 0..spillStart-1 and triggering row
+	// spillStart before resuming evaluation at spillStart+1.
+	flushed := 0
+	for i := range prefix {
+		for _, rowIdx := range prefix[i].rows {
+			if flushed&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			if err := appendRow(rowIdx, prefix[i].key); err != nil {
+				return err
+			}
+			flushed++
+		}
+	}
+	prefix = nil
+	if err := appendRow(int32(spillStart), triggerKey); err != nil {
+		return err
+	}
+
 	keyBuf := make([]query.Value, len(partExprs))
 	numRows := len(tbl.rows)
-	for r := 0; r < numRows; r++ {
+	for r := spillStart + 1; r < numRows; r++ {
 		if r&1023 == 0 {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -1186,20 +1245,8 @@ func evalSingleWindowSpilledPartitions(
 			}
 			keyBuf[i] = v
 		}
-		pIdx := int(query.HashValueTuple(keyBuf) % numParts)
-		b := bufs[pIdx]
-		var idxBuf [4]byte
-		binary.LittleEndian.PutUint32(idxBuf[:], uint32(r))
-		b = append(b, idxBuf[:]...)
-		b = cb1b4AppendSpillTuple(b, keyBuf)
-		bufs[pIdx] = b
-		counts[pIdx]++
-		if len(b) >= chunkFlushBytes {
-			if err := store.AppendChunk(pIdx, b, counts[pIdx]); err != nil {
-				return err
-			}
-			bufs[pIdx] = b[:0]
-			counts[pIdx] = 0
+		if err := appendRow(int32(r), keyBuf); err != nil {
+			return err
 		}
 	}
 	for pIdx := 0; pIdx < numParts; pIdx++ {
@@ -1236,9 +1283,29 @@ func evalSingleWindowSpilledPartitions(
 		if !store.HasSpilled(pIdx) {
 			continue
 		}
+		var bucketCharged int64
+		chargeBucket := func(delta int64) error {
+			if delta <= 0 {
+				return nil
+			}
+			if budget != nil && budget.limit > 0 && budget.used+curMem.Load()+delta > budget.limit {
+				return fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, budget.used+curMem.Load()+delta, budget.limit)
+			}
+			if err := budget.addBytes(delta); err != nil {
+				return err
+			}
+			bucketCharged += delta
+			return nil
+		}
+		releaseBucket := func() {
+			if bucketCharged > 0 {
+				budget.releaseBytes(bucketCharged)
+				bucketCharged = 0
+			}
+		}
 		bMap := make(map[uint64][]int)
 		var bParts []partBucket
-		readErr := store.ForEachChunk(tbl.catalogCtxOrBackground(), pIdx, &scratch, func(chunk []byte, recs int) error {
+		readErr := store.ForEachChunk(ctx, pIdx, &scratch, func(chunk []byte, recs int) error {
 			cur := chunk
 			for i := 0; i < recs; i++ {
 				if len(cur) < 4 {
@@ -1260,9 +1327,30 @@ func evalSingleWindowSpilledPartitions(
 					}
 				}
 				if found >= 0 {
+					oldCap := cap(bParts[found].rows)
+					if len(bParts[found].rows) == oldCap {
+						nextCap := oldCap * 2
+						if nextCap < 4 {
+							nextCap = 4
+						}
+						if err := chargeBucket(int64(nextCap-oldCap) * 4); err != nil {
+							return err
+						}
+						grown := make([]int32, len(bParts[found].rows), nextCap)
+						copy(grown, bParts[found].rows)
+						bParts[found].rows = grown
+					}
 					bParts[found].rows = append(bParts[found].rows, rowIdx)
 				} else {
-					bParts = append(bParts, partBucket{key: pk, rows: []int32{rowIdx}})
+					const initialRowCap = 4
+					// Charge decoded partition key, map/bucket metadata, and initial row-index capacity.
+					est := estimateRowBytes(pk) + 64 + initialRowCap*4
+					if err := chargeBucket(est); err != nil {
+						return err
+					}
+					rows := make([]int32, 1, initialRowCap)
+					rows[0] = rowIdx
+					bParts = append(bParts, partBucket{key: pk, rows: rows})
 					bMap[h] = append(bMap[h], len(bParts)-1)
 				}
 			}
@@ -1270,12 +1358,23 @@ func evalSingleWindowSpilledPartitions(
 		})
 		store.ReleasePartition(pIdx)
 		if readErr != nil {
+			bMap = nil
+			bParts = nil
+			releaseBucket()
 			return readErr
 		}
+		var evalErr error
 		for i := range bParts {
 			if err := evalPartition(bParts[i].rows); err != nil {
-				return err
+				evalErr = err
+				break
 			}
+		}
+		bMap = nil
+		bParts = nil
+		releaseBucket()
+		if evalErr != nil {
+			return evalErr
 		}
 	}
 	return nil

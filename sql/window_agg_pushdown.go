@@ -257,6 +257,27 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 		}
 	}
 
+	// Bail out if HAVING references an explicit SELECT alias (e.g. HAVING c > 1
+	// where SELECT COUNT(*) AS c is renamed to __wg_N in nativeSelect).
+	if havingExpr != nil && len(explicitSelAliases) > 0 {
+		refsAlias := false
+		_, _, _ = transformExpr(havingExpr, func(cur Expr) (Expr, bool, bool, error) {
+			if refsAlias {
+				return cur, false, false, nil
+			}
+			if id, ok := cur.(*IdentExpr); ok && len(id.Parts) == 1 {
+				if _, isAlias := explicitSelAliases[strings.ToLower(id.Parts[0])]; isAlias {
+					refsAlias = true
+					return cur, false, false, nil
+				}
+			}
+			return cur, false, true, nil
+		})
+		if refsAlias {
+			return nil, false, nil
+		}
+	}
+
 	var rewritePostGroup func(e Expr) (Expr, bool)
 	rewritePostGroup = func(e Expr) (Expr, bool) {
 		if e == nil {

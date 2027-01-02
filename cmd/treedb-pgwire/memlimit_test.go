@@ -212,3 +212,39 @@ func TestPGWireGoMemLimitFlagParsing(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveSharedQueryMemoryPoolBytesAndConcurrency(t *testing.T) {
+	const GiB = int64(1 << 30)
+
+	if got := resolveSharedQueryMemoryPoolBytes(0, 32*GiB); got != 0 {
+		t.Fatalf("zero goMem pool=%d want 0", got)
+	}
+	// 32 GiB host -> 19.2 GiB GOMEMLIMIT -> 68% GOMEMLIMIT = ~13.06 GiB (< 55% RAM = 17.6 GiB).
+	goMem32 := resolveAutoGoMemLimitBytes(32 * GiB)
+	pool32 := resolveSharedQueryMemoryPoolBytes(goMem32, 32*GiB)
+	want68 := (goMem32/100)*68 + ((goMem32%100)*68)/100
+	if pool32 != want68 {
+		t.Fatalf("pool32=%d want %d", pool32, want68)
+	}
+	if pool32 > (32*GiB*55)/100 {
+		t.Fatalf("pool32=%d exceeds 55%% RAM", pool32)
+	}
+	// 4 concurrent workers admitted on 32 GiB with RAM/6 per-query budget.
+	if got := resolveAutoMaxConcurrentQueriesWithPool(goMem32, (32*GiB)/6, pool32, 16); got != 4 {
+		t.Fatalf("32GiB auto concurrency with pool=%d want 4", got)
+	}
+	// Explicit hostRAM ceiling below 68% GOMEMLIMIT clamps pool to 55% hostRAM.
+	if got := resolveSharedQueryMemoryPoolBytes(20*GiB, 20*GiB); got != 11*GiB {
+		t.Fatalf("hostRAM-capped pool=%d want %d", got, 11*GiB)
+	}
+	// Small host (8 GiB -> 4 GiB GOMEMLIMIT <= 5 GiB) keeps static auto concurrency.
+	goMem8 := resolveAutoGoMemLimitBytes(8 * GiB)
+	pool8 := resolveSharedQueryMemoryPoolBytes(goMem8, 8*GiB)
+	if got := resolveAutoMaxConcurrentQueriesWithPool(goMem8, (13*GiB)/10, pool8, 4); got != 2 {
+		t.Fatalf("8GiB auto concurrency with pool=%d want 2", got)
+	}
+	// If hostRAM-capped shared pool < maxMemoryBytes, never raise concurrency from 2 to 4.
+	if got := resolveAutoMaxConcurrentQueriesWithPool(20*GiB, (65*GiB)/10, (55*GiB)/10, 8); got != 2 {
+		t.Fatalf("undersized pool raised concurrency to %d, want 2", got)
+	}
+}

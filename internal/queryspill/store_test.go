@@ -298,7 +298,7 @@ func TestQuerySpillStore_TruncatedAndReadBudgetExceeded(t *testing.T) {
 func TestQuerySpillStore_HardeningAndNilSafety(t *testing.T) {
 	ctx := context.Background()
 	var nilStore *Store
-	if nilStore.SpilledBytes() != 0 || nilStore.SpilledChunks() != 0 || nilStore.ReaderBufSize() != 0 ||
+	if nilStore.SpilledBytes() != 0 || nilStore.SpilledChunks() != 0 || nilStore.WriterBufSize() != 0 || nilStore.ReaderBufSize() != 0 ||
 		nilStore.OpenWriterCount() != 0 || nilStore.PeakOpenWriterCount() != 0 || nilStore.Dir() != "" ||
 		nilStore.HasSpilled(0) || nilStore.PartitionRecCount(0) != 0 || nilStore.PartitionDiskBytes(0) != 0 ||
 		nilStore.PartitionMaxChunkBytes(0) != 0 {
@@ -390,5 +390,86 @@ func TestQuerySpillStore_HardeningAndNilSafety(t *testing.T) {
 	}
 	if err := rcStore.ForEachChunk(ctx, 0, nil, func([]byte, int) error { return nil }); err == nil {
 		t.Fatalf("expected error on mismatched spill record count")
+	}
+}
+
+func TestQuerySpillStore_AdaptiveLargeBudgetBufferSizingAndAccounting(t *testing.T) {
+	ctx := context.Background()
+	const (
+		KiB = int64(1 << 10)
+		MiB = int64(1 << 20)
+		GiB = int64(1 << 30)
+	)
+
+	// Tight budgets (< 128 MiB) retain exact 64 KiB default sizing.
+	small := New(64, 64*MiB, nil, nil, "")
+	defer small.Close()
+	if small.WriterBufSize() != DefaultIOBufBytes || small.ReaderBufSize() != DefaultIOBufBytes {
+		t.Fatalf("small budget bufs = (%d, %d), want (%d, %d)",
+			small.WriterBufSize(), small.ReaderBufSize(), DefaultIOBufBytes, DefaultIOBufBytes)
+	}
+
+	// 512 MiB with 64 open writers scales writer buf to 512 KiB and reader buf to 1 MiB.
+	var cur512, peak512 atomic.Int64
+	med := New(64, 512*MiB, &cur512, &peak512, "")
+	defer med.Close()
+	if med.WriterBufSize() != int(512*KiB) || med.ReaderBufSize() != int(1*MiB) {
+		t.Fatalf("512MiB bufs = (%d, %d), want (%d, %d)",
+			med.WriterBufSize(), med.ReaderBufSize(), 512*KiB, 1*MiB)
+	}
+
+	// 5.11 GiB production ClickBench budget caps both writer and reader buffers at 1 MiB.
+	var curBig, peakBig atomic.Int64
+	big := New(64, 5*GiB+112*MiB, &curBig, &peakBig, "")
+	defer big.Close()
+	if big.WriterBufSize() != MaxAdaptiveIOBufBytes || big.ReaderBufSize() != MaxAdaptiveIOBufBytes {
+		t.Fatalf("5.11GiB bufs = (%d, %d), want (%d, %d)",
+			big.WriterBufSize(), big.ReaderBufSize(), MaxAdaptiveIOBufBytes, MaxAdaptiveIOBufBytes)
+	}
+	payload := bytes.Repeat([]byte("z"), 4096)
+	for p := 0; p < 4; p++ {
+		if err := big.AppendChunk(p, payload, 1); err != nil {
+			t.Fatalf("AppendChunk(%d): %v", p, err)
+		}
+	}
+	if got := curBig.Load(); got != int64(4*MaxAdaptiveIOBufBytes) {
+		t.Fatalf("curBig=%d want %d", got, 4*MaxAdaptiveIOBufBytes)
+	}
+	if err := big.DropWriterBuffers(); err != nil {
+		t.Fatalf("DropWriterBuffers: %v", err)
+	}
+	if curBig.Load() != 0 {
+		t.Fatalf("curBig after DropWriterBuffers = %d, want 0", curBig.Load())
+	}
+	if err := big.SealForRead(); err != nil {
+		t.Fatalf("SealForRead: %v", err)
+	}
+	for p := 0; p < 4; p++ {
+		var seen int
+		if err := big.ForEachChunk(ctx, p, nil, func(chunk []byte, recs int) error {
+			if recs != 1 || len(chunk) != len(payload) {
+				t.Fatalf("part %d chunk mismatch: recs=%d len=%d", p, recs, len(chunk))
+			}
+			seen++
+			return nil
+		}); err != nil {
+			t.Fatalf("ForEachChunk(%d): %v", p, err)
+		}
+		if seen != 1 {
+			t.Fatalf("part %d seen=%d want 1", p, seen)
+		}
+	}
+	if curBig.Load() != 0 {
+		t.Fatalf("curBig after ForEachChunk = %d, want 0", curBig.Load())
+	}
+	if peakBig.Load() < int64(4*MaxAdaptiveIOBufBytes) {
+		t.Fatalf("peakBig=%d want >= %d", peakBig.Load(), 4*MaxAdaptiveIOBufBytes)
+	}
+
+	// Very high maxOpenWriters at 128 MiB must stay bounded by maxMem/8 (fallback).
+	many := NewWithMaxOpen(1024, 1024, 128*MiB, nil, nil, "")
+	defer many.Close()
+	if int64(many.WriterBufSize())*1024 > (128*MiB)/8 {
+		t.Fatalf("1024 open writers buf %d exceeds maxMem/8 budget", many.WriterBufSize())
 	}
 }

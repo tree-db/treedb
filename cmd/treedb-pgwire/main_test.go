@@ -1676,7 +1676,8 @@ func TestPGWireMaxConcurrentQueriesFlagAndConfig(t *testing.T) {
 	}
 
 	// 2. Auto-derived when -max-memory-bytes > 0 and -max-concurrent-queries == 0.
-	// 32 GiB RAM -> 19.2 GiB GOMEMLIMIT -> 12.48 GiB query budget (65%) / 5.33 GiB = 2.
+	// 32 GiB RAM -> 19.2 GiB GOMEMLIMIT -> 13.056 GiB shared pool (68% of GOMEMLIMIT, <= 55% of RAM).
+	// Shared pool division raises auto concurrency from static 2 to 4 so 4 parallel ClickBench workers run concurrently.
 	autoCfg, err := parsePGWireArgs([]string{
 		"-dir", t.TempDir(),
 		"-max-memory-bytes", fmt.Sprintf("%d", (32*GiB)/6),
@@ -1684,8 +1685,14 @@ func TestPGWireMaxConcurrentQueriesFlagAndConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parsePGWireArgs(auto): %v", err)
 	}
-	if got := autoCfg.serverConfigWithLimits(resolveAutoGoMemLimitBytes(32*GiB), 16).MaxConcurrentQueries; got != 2 {
-		t.Fatalf("auto 32GiB/5.33GiB got MaxConcurrentQueries=%d, want 2", got)
+	autoGoMem := resolveAutoGoMemLimitBytes(32 * GiB)
+	autoSrvCfg := autoCfg.serverConfigWithHostAndLimits(32*GiB, autoGoMem, 16)
+	if autoSrvCfg.MaxConcurrentQueries != 4 {
+		t.Fatalf("auto 32GiB/5.33GiB got MaxConcurrentQueries=%d, want 4", autoSrvCfg.MaxConcurrentQueries)
+	}
+	wantPool := resolveSharedQueryMemoryPoolBytes(autoGoMem, 32*GiB)
+	if autoSrvCfg.SharedQueryMemoryPoolBytes != wantPool || wantPool > (32*GiB*55)/100 {
+		t.Fatalf("auto 32GiB SharedQueryMemoryPoolBytes=%d want %d (<= 55%% RAM)", autoSrvCfg.SharedQueryMemoryPoolBytes, wantPool)
 	}
 
 	// 3. Explicit positive -max-concurrent-queries overrides auto derivation even without -max-memory-bytes.

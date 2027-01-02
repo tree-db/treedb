@@ -24,8 +24,73 @@ const (
 	pgwireAutoGoMemLimitFloorBytes        int64 = 256 << 20 // 256 MiB
 	pgwireCgroupMemoryUnlimitedSentinel   int64 = 1 << 60   // >= 1 EiB treated as unlimited (cgroup v1 sentinel)
 	pgwireAutoMaxConcurrentQueriesMinCap        = 16
-	pgwireAutoMaxConcurrentQueryBudgetPct int64 = 65 // reserve 35% of GOMEMLIMIT for block cache, GC overshoot, metadata, and buffers
+	pgwireAutoMaxConcurrentQueryBudgetPct int64 = 65      // reserve 35% of GOMEMLIMIT for block cache, GC overshoot, metadata, and buffers
+	pgwireSharedPoolGoMemLimitPct         int64 = 68      // shared query memory pool capped at 68% of effective GOMEMLIMIT
+	pgwireSharedPoolHostRAMPct            int64 = 55      // and capped at 55% of detected host/cgroup RAM
+	pgwireSharedPoolMinGoMemLimitBytes    int64 = 5 << 30 // enable raised auto concurrency only on > 5 GiB GOMEMLIMIT (> 10 GiB RAM) hosts
+	pgwireSharedPoolMinAutoCap                  = 4
+	pgwireSharedPoolMaxAutoCap                  = 8
 )
+
+// resolveSharedQueryMemoryPoolBytes computes the process-wide shared query
+// memory pool ceiling from effective GOMEMLIMIT (68%) and optional host/cgroup
+// RAM (55%). Returns 0 when effectiveGoMemLimitBytes <= 0.
+func resolveSharedQueryMemoryPoolBytes(effectiveGoMemLimitBytes, hostRAM int64) int64 {
+	if effectiveGoMemLimitBytes <= 0 {
+		return 0
+	}
+	pool := (effectiveGoMemLimitBytes/100)*pgwireSharedPoolGoMemLimitPct +
+		((effectiveGoMemLimitBytes%100)*pgwireSharedPoolGoMemLimitPct)/100
+	if hostRAM > 0 {
+		hostPool := (hostRAM/100)*pgwireSharedPoolHostRAMPct +
+			((hostRAM%100)*pgwireSharedPoolHostRAMPct)/100
+		if hostPool < pool {
+			pool = hostPool
+		}
+	}
+	return pool
+}
+
+// resolveAutoMaxConcurrentQueriesWithPool extends resolveAutoMaxConcurrentQueries
+// for large hosts (> 5 GiB GOMEMLIMIT) when a process-wide shared query memory
+// pool divides budget dynamically across active workers: if at least 2 static
+// queries already fit, auto concurrency rises to min(gomaxprocs, 4..8) so 4
+// parallel workers are not serialized to 2 while their combined query budget
+// stays bounded by sharedPoolBytes.
+func resolveAutoMaxConcurrentQueriesWithPool(effectiveGoMemLimitBytes, maxMemoryBytes, sharedPoolBytes int64, gomaxprocs int) int {
+	base := resolveAutoMaxConcurrentQueries(effectiveGoMemLimitBytes, maxMemoryBytes, gomaxprocs)
+	if base < 2 || sharedPoolBytes <= 0 || effectiveGoMemLimitBytes <= pgwireSharedPoolMinGoMemLimitBytes || maxMemoryBytes <= 0 || sharedPoolBytes < maxMemoryBytes {
+		return base
+	}
+	target := gomaxprocs
+	if target > pgwireSharedPoolMaxAutoCap {
+		target = pgwireSharedPoolMaxAutoCap
+	}
+	if target > pgwireSharedPoolMinAutoCap {
+		halfMax := (maxMemoryBytes + 1) / 2
+		maxByHalf := int(sharedPoolBytes / halfMax)
+		if maxByHalf < pgwireSharedPoolMinAutoCap {
+			maxByHalf = pgwireSharedPoolMinAutoCap
+		}
+		if target > maxByHalf {
+			target = maxByHalf
+		}
+	}
+	if target > base {
+		return target
+	}
+	return base
+}
+
+func resolvePGWireMaxConcurrentQueriesWithPool(flagVal int, effectiveGoMemLimitBytes, maxMemoryBytes, sharedPoolBytes int64, gomaxprocs int) int {
+	if flagVal < 0 {
+		return 0
+	}
+	if flagVal > 0 {
+		return flagVal
+	}
+	return resolveAutoMaxConcurrentQueriesWithPool(effectiveGoMemLimitBytes, maxMemoryBytes, sharedPoolBytes, gomaxprocs)
+}
 
 // resolveAutoMaxConcurrentQueries derives a memory-safe query concurrency limit
 // from 65% of the effective Go soft memory limit (reserving 35% headroom for

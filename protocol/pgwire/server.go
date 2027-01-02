@@ -55,6 +55,14 @@ type Config struct {
 	// transaction-control statements always bypass the gate.
 	MaxConcurrentQueries int
 
+	// SharedQueryMemoryPoolBytes sets an optional process-wide query memory pool
+	// ceiling in bytes shared across concurrently admitted heavy queries. When
+	// > 0 and active admitted queries >= 2, each admitted query without an
+	// explicit session SET max_memory_bytes override is capped to
+	// min(MaxMemoryBytes, SharedQueryMemoryPoolBytes / activeAdmitted). A solo
+	// admitted query (or unadmitted lightweight statement) keeps MaxMemoryBytes.
+	SharedQueryMemoryPoolBytes int64
+
 	// SQLOptions are forwarded to tdbsql.OpenDB when DB is nil.
 	SQLOptions []tdbsql.Option
 
@@ -141,7 +149,7 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 		db:        db,
 		ownsDB:    ownsDB,
 		cfg:       cfg,
-		admission: newQueryAdmissionGate(cfg.MaxConcurrentQueries),
+		admission: newQueryAdmissionGateWithPool(cfg.MaxConcurrentQueries, cfg.SharedQueryMemoryPoolBytes),
 		baseCtx:   ctx,
 		cancelFn:  cancel,
 		conns:     make(map[net.Conn]struct{}),
@@ -730,6 +738,7 @@ type connHandler struct {
 	searchPathTouched   bool
 	inImplicitBatch     bool
 	oomNotified         bool
+	admittedQueryMaxMem atomic.Int64
 	localSessionUndo    []localSessionUndoEntry
 	dbName              string
 	rawBaseCtx          context.Context
@@ -1721,8 +1730,12 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 	}
 	origRel := rel
 	var released atomic.Bool
+	grantedMaxMem, chargedMaxMem := c.srv.admission.reserveQueryBudget(c.srv.cfg.MaxMemoryBytes)
+	c.admittedQueryMaxMem.Store(grantedMaxMem)
 	rel = func() {
 		if released.CompareAndSwap(false, true) {
+			c.admittedQueryMaxMem.Store(0)
+			c.srv.admission.releaseQueryBudget(chargedMaxMem)
 			defer origRel()
 			collections.TrimGlobalColumnBlockCacheForPressure()
 			c.srv.admission.reclaimPendingOrPressure()
@@ -4211,6 +4224,14 @@ func (c *connHandler) lookupSessionParam(param string) (string, bool) {
 			return "on", true
 		}
 		return "off", true
+	case "max_memory_bytes":
+		if v, ok := c.session[param]; ok {
+			return v, true
+		}
+		if granted := c.admittedQueryMaxMem.Load(); granted > 0 && c.srv != nil && granted < c.srv.cfg.MaxMemoryBytes {
+			return strconv.FormatInt(granted, 10), true
+		}
+		return "", false
 	}
 	v, ok := c.session[param]
 	return v, ok

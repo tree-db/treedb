@@ -27,6 +27,12 @@ import (
 const (
 	// DefaultIOBufBytes is the default per-writer/reader bufio buffer size.
 	DefaultIOBufBytes = 64 << 10
+	// LargeBudgetThresholdBytes enables adaptive sequential I/O buffer sizing
+	// (up to MaxAdaptiveIOBufBytes) for large production query budgets so
+	// burst-depleted EBS/gp2 volumes see coalesced sequential syscalls.
+	LargeBudgetThresholdBytes = 128 << 20
+	// MaxAdaptiveIOBufBytes caps adaptive per-writer/reader buffer sizes.
+	MaxAdaptiveIOBufBytes = 1 << 20
 	// DefaultMaxOpenWriters is the default cap on simultaneously open spill writers.
 	DefaultMaxOpenWriters = 64
 )
@@ -171,7 +177,25 @@ func NewWithMaxOpen(numParts, maxOpenWriters int, maxMem int64, curMem, peakMem 
 	}
 	writerBuf := DefaultIOBufBytes
 	readerBuf := DefaultIOBufBytes
-	if maxMem > 0 {
+	if maxMem >= LargeBudgetThresholdBytes {
+		perPartWriter := maxMem / (int64(maxOpenWriters) * 16)
+		if perPartWriter > MaxAdaptiveIOBufBytes {
+			perPartWriter = MaxAdaptiveIOBufBytes
+		}
+		perPartWriter &^= 4095
+		if perPartWriter >= int64(DefaultIOBufBytes) {
+			writerBuf = int(perPartWriter)
+		} else {
+			fallback := maxMem / (int64(maxOpenWriters) * 8)
+			if fallback < int64(writerBuf) {
+				writerBuf = int(fallback)
+			}
+			if writerBuf < 1024 {
+				writerBuf = 0
+			}
+		}
+		readerBuf = MaxAdaptiveIOBufBytes
+	} else if maxMem > 0 {
 		perPartWriter := maxMem / (int64(maxOpenWriters) * 8)
 		if perPartWriter < int64(writerBuf) {
 			writerBuf = int(perPartWriter)
@@ -228,6 +252,14 @@ func (s *Store) SpilledChunks() int64 {
 		return 0
 	}
 	return s.spilledChunks.Load()
+}
+
+// WriterBufSize returns the configured per-writer bufio buffer size in bytes.
+func (s *Store) WriterBufSize() int {
+	if s == nil {
+		return 0
+	}
+	return s.writerBufSize
 }
 
 // ReaderBufSize returns the configured per-reader bufio buffer size in bytes.

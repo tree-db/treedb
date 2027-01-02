@@ -322,6 +322,11 @@ func (r *smallHostPressureReclaimer) maybeReclaimWithForce(force bool) bool {
 // while letting trivial healthcheck/session/transaction probes bypass the gate.
 type queryAdmissionGate struct {
 	sem                    chan struct{}
+	sharedPoolBytes        int64
+	activeAdmitted         atomic.Int64
+	poolMu                 sync.Mutex
+	reservedBytes          int64
+	reservedCount          int64
 	pressureReclaimer      *smallHostPressureReclaimer
 	oomPressureSeq         atomic.Uint64
 	oomHandledSeq          atomic.Uint64
@@ -349,14 +354,118 @@ func (g *queryAdmissionGate) maybeReclaimForAdmissionWait() bool {
 }
 
 func newQueryAdmissionGate(limit int) *queryAdmissionGate {
+	return newQueryAdmissionGateWithPool(limit, 0)
+}
+
+func newQueryAdmissionGateWithPool(limit int, sharedPoolBytes int64) *queryAdmissionGate {
 	if limit <= 0 {
 		return nil
 	}
+	if sharedPoolBytes < 0 {
+		sharedPoolBytes = 0
+	}
 	return &queryAdmissionGate{
 		sem:               make(chan struct{}, limit),
+		sharedPoolBytes:   sharedPoolBytes,
 		pressureReclaimer: newSmallHostPressureReclaimer(),
 		pressureNotify:    make(chan struct{}),
 	}
+}
+
+// reserveQueryBudget reserves a per-query memory budget from sharedPoolBytes
+// under poolMu so the sum of ALL concurrently admitted queries' granted budgets
+// stays <= sharedPoolBytes even under staggered or racing arrivals. A solo
+// admitted query (reservedCount == 0) keeps min(baseMaxMem, sharedPoolBytes).
+// Returns (grant, charged), where (0, 0) means no shared pool scaling applies.
+func (g *queryAdmissionGate) reserveQueryBudget(baseMaxMem int64) (grant int64, charged int64) {
+	if g == nil || g.sharedPoolBytes <= 0 || baseMaxMem <= 0 {
+		return 0, 0
+	}
+	g.poolMu.Lock()
+	defer g.poolMu.Unlock()
+	if g.reservedCount == 0 && g.reservedBytes == 0 {
+		grant = baseMaxMem
+		if grant > g.sharedPoolBytes {
+			grant = g.sharedPoolBytes
+		}
+		g.reservedBytes = grant
+		g.reservedCount = 1
+		return grant, grant
+	}
+	remaining := g.sharedPoolBytes - g.reservedBytes
+	if remaining <= 0 {
+		g.reservedCount++
+		return 1, 0
+	}
+	remainingSlots := int64(cap(g.sem)) - g.reservedCount
+	if remainingSlots < 1 {
+		remainingSlots = 1
+	}
+	fair := remaining / remainingSlots
+	if fair < 1 {
+		fair = 1
+	}
+	grant = fair
+	if baseMaxMem < grant {
+		grant = baseMaxMem
+	}
+	g.reservedBytes += grant
+	g.reservedCount++
+	return grant, grant
+}
+
+func (g *queryAdmissionGate) releaseQueryBudget(charged int64) {
+	if g == nil {
+		return
+	}
+	g.poolMu.Lock()
+	if g.reservedCount > 0 {
+		g.reservedCount--
+	}
+	if charged > 0 {
+		if charged >= g.reservedBytes {
+			g.reservedBytes = 0
+		} else {
+			g.reservedBytes -= charged
+		}
+	}
+	if g.reservedCount == 0 {
+		g.reservedBytes = 0
+	}
+	g.poolMu.Unlock()
+}
+
+// effectiveMaxMemoryBytes reports the budget a newly admitted query would
+// receive from sharedPoolBytes without reserving it (returns baseMaxMem when
+// no shared pool is configured).
+func (g *queryAdmissionGate) effectiveMaxMemoryBytes(baseMaxMem int64) int64 {
+	if g == nil || g.sharedPoolBytes <= 0 || baseMaxMem <= 0 {
+		return baseMaxMem
+	}
+	g.poolMu.Lock()
+	defer g.poolMu.Unlock()
+	if g.reservedCount == 0 && g.reservedBytes == 0 {
+		if g.sharedPoolBytes < baseMaxMem {
+			return g.sharedPoolBytes
+		}
+		return baseMaxMem
+	}
+	remaining := g.sharedPoolBytes - g.reservedBytes
+	if remaining <= 0 {
+		return 1
+	}
+	remainingSlots := int64(cap(g.sem)) - g.reservedCount
+	if remainingSlots < 1 {
+		remainingSlots = 1
+	}
+	fair := remaining / remainingSlots
+	if fair < 1 {
+		fair = 1
+	}
+	if baseMaxMem < fair {
+		return baseMaxMem
+	}
+	return fair
 }
 
 func (g *queryAdmissionGate) notifyPressureChange() {
@@ -456,6 +565,7 @@ func (g *queryAdmissionGate) makeRelease() func() {
 	var released atomic.Bool
 	return func() {
 		if released.CompareAndSwap(false, true) {
+			g.activeAdmitted.Add(-1)
 			<-g.sem
 			g.notifyPressureChange()
 		}
@@ -494,6 +604,7 @@ func (g *queryAdmissionGate) tryAcquire(ctx context.Context) (func(), error, boo
 			g.notifyPressureChange()
 			return nil, nil, false
 		}
+		g.activeAdmitted.Add(1)
 		return g.makeRelease(), nil, true
 	default:
 		return nil, nil, false
@@ -554,6 +665,7 @@ func (g *queryAdmissionGate) acquireBlocking(ctx context.Context) (func(), error
 				g.notifyPressureChange()
 				continue
 			}
+			g.activeAdmitted.Add(1)
 			return g.makeRelease(), nil
 		case <-done:
 			return nil, ctx.Err()

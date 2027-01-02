@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2157,4 +2158,104 @@ func TestPGWire_AdmissionControl_LiveHeapBackpressureAndReclaim(t *testing.T) {
 		t.Fatal("tryAcquire blocked behind synchronous reclaim mutex r.mu")
 	}
 	g3.pressureReclaimer.mu.Unlock()
+}
+
+func TestPGWire_ProcessSharedQueryBudget_ScalesUnder4ParallelWorkers(t *testing.T) {
+	const (
+		GiB           = int64(1 << 30)
+		baseMaxMem    = (32 * GiB) / 6       // ~5.33 GiB (ClickBench RAM/6)
+		sharedPoolCap = (13056 * GiB) / 1000 // ~13.056 GiB (68% of 19.2 GiB GOMEMLIMIT)
+	)
+	// Nil/zero pool keeps full baseMaxMem.
+	noPool := newQueryAdmissionGate(4)
+	if got := noPool.effectiveMaxMemoryBytes(baseMaxMem); got != baseMaxMem {
+		t.Fatalf("noPool effectiveMaxMemoryBytes=%d want %d", got, baseMaxMem)
+	}
+
+	g := newQueryAdmissionGateWithPool(4, sharedPoolCap)
+	srv := &Server{
+		cfg:       Config{MaxMemoryBytes: baseMaxMem, MaxConcurrentQueries: 4, SharedQueryMemoryPoolBytes: sharedPoolCap},
+		admission: g,
+	}
+	makeConn := func() *connHandler {
+		return &connHandler{srv: srv, session: make(map[string]string)}
+	}
+	effectiveBudget := func(c *connHandler) int64 {
+		v, ok := c.lookupSessionParam("max_memory_bytes")
+		if !ok {
+			return baseMaxMem
+		}
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			t.Fatalf("parse max_memory_bytes %q: %v", v, err)
+		}
+		return n
+	}
+
+	// Unadmitted query / probe retains full baseMaxMem (lookup returns false -> engine default).
+	cProbe := makeConn()
+	if v, ok := cProbe.lookupSessionParam("max_memory_bytes"); ok {
+		t.Fatalf("unadmitted lookupSessionParam = (%q, true), want (\"\", false)", v)
+	}
+
+	// Staggered arrival: c1 enters solo and locks full baseMaxMem, then c2..c4 arrive
+	// one-by-one. The reservation ledger must strictly keep sum <= sharedPoolCap.
+	c1, c2, c3, c4, c5 := makeConn(), makeConn(), makeConn(), makeConn(), makeConn()
+	rel1, _, _ := c1.acquireQueryAdmission(context.Background(), "SELECT * FROM hits")
+	if rel1 == nil {
+		t.Fatal("expected rel1")
+	}
+	if b1 := effectiveBudget(c1); b1 != baseMaxMem {
+		t.Fatalf("solo admitted budget=%d want full baseMaxMem=%d", b1, baseMaxMem)
+	}
+	rel2, _, _ := c2.acquireQueryAdmission(context.Background(), "SELECT * FROM hits")
+	b2 := effectiveBudget(c2)
+	rel3, _, _ := c3.acquireQueryAdmission(context.Background(), "SELECT * FROM hits")
+	b3 := effectiveBudget(c3)
+	rel4, _, _ := c4.acquireQueryAdmission(context.Background(), "SELECT * FROM hits")
+	b4 := effectiveBudget(c4)
+	if rel2 == nil || rel3 == nil || rel4 == nil {
+		t.Fatal("expected all 4 concurrent workers to be admitted")
+	}
+	sum := baseMaxMem + b2 + b3 + b4
+	if sum > sharedPoolCap {
+		t.Fatalf("staggered combined budgets %d (%d+%d+%d+%d) exceed shared pool %d", sum, baseMaxMem, b2, b3, b4, sharedPoolCap)
+	}
+	if b2 < 2*GiB || b3 < 2*GiB || b4 < 2*GiB {
+		t.Fatalf("expected non-starved staggered worker budgets >= 2 GiB, got b2=%d b3=%d b4=%d", b2, b3, b4)
+	}
+
+	// Explicit session SET max_memory_bytes always takes precedence.
+	c1.session["max_memory_bytes"] = "1048576"
+	if v, ok := c1.lookupSessionParam("max_memory_bytes"); !ok || v != "1048576" {
+		t.Fatalf("explicit session override got (%q, %v), want (\"1048576\", true)", v, ok)
+	}
+	delete(c1.session, "max_memory_bytes")
+
+	// Releasing c1 replenishes budget for c5 without double-counting on double-release.
+	rel1()
+	rel1()
+	rel5, _, _ := c5.acquireQueryAdmission(context.Background(), "SELECT * FROM hits")
+	if rel5 == nil {
+		t.Fatal("expected rel5 after releasing c1")
+	}
+	b5 := effectiveBudget(c5)
+	if b2+b3+b4+b5 > sharedPoolCap {
+		t.Fatalf("replenished sum %d exceeds shared pool %d", b2+b3+b4+b5, sharedPoolCap)
+	}
+
+	// Release all workers -> activeAdmitted == 0 and reservedBytes == 0.
+	rel5()
+	rel4()
+	rel3()
+	rel2()
+	if got := g.activeAdmitted.Load(); got != 0 {
+		t.Fatalf("activeAdmitted after releasing all = %d, want 0", got)
+	}
+	g.poolMu.Lock()
+	rem := g.reservedBytes
+	g.poolMu.Unlock()
+	if rem != 0 {
+		t.Fatalf("reservedBytes after releasing all = %d, want 0", rem)
+	}
 }

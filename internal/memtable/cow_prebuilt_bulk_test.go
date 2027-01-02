@@ -454,6 +454,10 @@ func TestCOWPrebuiltBulkCompactOverlappingTier1AndTier2(t *testing.T) {
 				expected[string(m.Key)] = ""
 			}
 			pb, _ := cowPrebuiltBulkTestBuild(t, batch)
+			plan, ok := cowBulkPlanAppend(root.bulk, len(batch))
+			if !ok {
+				t.Fatalf("batch %d cowBulkPlanAppend failed", batchIdx)
+			}
 			est, err := w.Estimate(batch, COWPrepareOptions{KnownBrandNewKeys: true, PrebuiltBulk: pb})
 			if err != nil {
 				t.Fatalf("batch %d Estimate: %v", batchIdx, err)
@@ -462,8 +466,12 @@ func TestCOWPrebuiltBulkCompactOverlappingTier1AndTier2(t *testing.T) {
 			if err != nil {
 				t.Fatalf("batch %d Prepare: %v", batchIdx, err)
 			}
-			if p.Charge() != est {
-				t.Fatalf("batch %d Charge=%+v != Estimate=%+v", batchIdx, p.Charge(), est)
+			// Keys are 28B with ~10B shared prefix (> sharedPrefix+8), so suffix8 is
+			// ineligible and reconcileNodes refunds the entire suffix8 reservation.
+			wantCharge := est
+			wantCharge.Nodes -= plan.suffix8Charge
+			if p.Charge() != wantCharge {
+				t.Fatalf("batch %d Charge=%+v != wantCharge=%+v (est=%+v)", batchIdx, p.Charge(), wantCharge, est)
 			}
 			delta, ok := p.LogicalSizeDelta()
 			if !ok {
@@ -608,8 +616,12 @@ func TestCOWPrebuiltBulkCompactOverlappingTier1AndTier2(t *testing.T) {
 		if logicalDelta != pb.logicalDelta {
 			t.Fatalf("logicalDelta=%+v, want %+v", logicalDelta, pb.logicalDelta)
 		}
-		if charge != plan.nodeCharge {
-			t.Fatalf("charge=%d, want %d", charge, plan.nodeCharge)
+		// Keys are ineligible for suffix8 (len > sharedPrefix+8), so the entire
+		// suffix8 reservation is refunded.
+		wantCharge := plan.nodeCharge - plan.suffix8Charge
+		if charge != wantCharge {
+			t.Fatalf("charge=%d, want %d (plan.nodeCharge=%d suffix8Charge=%d)",
+				charge, wantCharge, plan.nodeCharge, plan.suffix8Charge)
 		}
 		if len(nextBulk.runs) != 1 || len(nextBulk.runs[0].entries) != len(refMap) {
 			t.Fatalf("got %d runs / %d entries, want 1 / %d", len(nextBulk.runs), len(nextBulk.runs[0].entries), len(refMap))
@@ -728,8 +740,12 @@ func TestCOWPrebuiltBulkCompactMixedOverwriteAndBrandNew(t *testing.T) {
 		if err != nil {
 			t.Fatalf("batch8 Prepare: %v", err)
 		}
-		if p8.Charge() != est8 {
-			t.Fatalf("batch8 Charge=%+v != Estimate=%+v", p8.Charge(), est8)
+		// Mixed-length keys ("" vs "k/%05d" vs "k/%05d/brandnew-%03d") are ineligible
+		// for suffix8, so reconcileNodes refunds the unused suffix8 slice charge.
+		wantCharge8 := est8
+		wantCharge8.Nodes -= cowBulkSuffix8SliceCharge(7*80 + len(batch8))
+		if p8.Charge() != wantCharge8 {
+			t.Fatalf("batch8 Charge=%+v != wantCharge=%+v (est=%+v)", p8.Charge(), wantCharge8, est8)
 		}
 		delta8, ok := p8.LogicalSizeDelta()
 		if !ok {
@@ -1163,9 +1179,17 @@ func TestCOWPrebuiltBulkCompact8WaySingleElementAndZeroExtraAllocs(t *testing.T)
 					}
 					cowBulkBenchSink = next
 				})
-				// Exactly 3 allocations: merged slice, outRuns slice, and *cowBulkRuns struct.
-				if allocs != 3 {
-					t.Fatalf("%s: cowBulkBuildAppend allocated %.1f times/op, want 3 (zero extra heap allocs)", mode, allocs)
+				// Base allocations: merged slice, bloom words, and *cowBulkRuns struct.
+				// Disjoint modes have uniform 10B dense keys ("d/%08d", sharedPrefix=6,
+				// skip=2) so suffix8 adds 1 allocation (4 total) when zero-copy is enabled;
+				// overlapping keys are 15B with sharedPrefix=2 (> sharedPrefix+8) so
+				// suffix8 stays nil (3 total).
+				wantAllocs := 3.0
+				if mode != "overlapping" && bytesToStringZeroCopy {
+					wantAllocs = 4.0
+				}
+				if allocs != wantAllocs {
+					t.Fatalf("%s: cowBulkBuildAppend allocated %.1f times/op, want %.1f (zero extra heap allocs)", mode, allocs, wantAllocs)
 				}
 			})
 		}

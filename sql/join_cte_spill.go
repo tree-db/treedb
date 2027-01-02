@@ -31,11 +31,12 @@ const (
 )
 
 type joinCTESpillTestHooks struct {
-	onSpillDir          func(dir string)
-	onSmallSidePushdown func(table string, cols []string, distinctKeys int, shortCircuited bool)
-	onGraceHashJoin     func(leftRows, rightRows int64, partitions int, streamingAgg bool)
-	onCTESpill          func(cteName string, partCol string, rows int64, spilledBytes int64)
-	onSpilledAntiJoin   func(leftCTE, rightCTE string, negated bool)
+	onSpillDir            func(dir string)
+	onSmallSidePushdown   func(table string, cols []string, distinctKeys int, shortCircuited bool)
+	onSpillProbePrefilter func(table string, cols []string, distinctKeys int, shortCircuited bool)
+	onGraceHashJoin       func(leftRows, rightRows int64, partitions int, streamingAgg bool)
+	onCTESpill            func(cteName string, partCol string, rows int64, spilledBytes int64)
+	onSpilledAntiJoin     func(leftCTE, rightCTE string, negated bool)
 }
 
 var testJoinCTESpillHooks atomic.Pointer[joinCTESpillTestHooks]
@@ -4457,7 +4458,474 @@ func (ec *extendedExecCtx) tryExecSpilledCTENotExists(stmt *SelectStmt, rnHint *
 	return res, true, err
 }
 
-// --- Path 2: Physical Columnar Join (Small-Side IN Pushdown + Co-Partitioned Spill) ---
+// --- Path 2: Physical Columnar Join (Budgeted IN Pushdown + Co-Partitioned Spill) ---
+
+var errStopJoinPushedKeyScan = errors.New("stop join pushed key scan")
+
+type joinPushedKeySet struct {
+	physSlot     int
+	colName      string
+	kind         query.ValueKind
+	intSet       map[int64]struct{}
+	strSet       map[string]struct{}
+	intSlice     []int64
+	strSlice     []string
+	minInt       int64
+	maxInt       int64
+	minStr       string
+	maxStr       string
+	chargedBytes int64
+}
+
+func releaseJoinPushedKeys(budget *memBudget, keys []joinPushedKeySet) {
+	for i := range keys {
+		if keys[i].chargedBytes > 0 && budget != nil {
+			budget.releaseBytes(keys[i].chargedBytes)
+		}
+		keys[i].chargedBytes = 0
+		keys[i].intSet = nil
+		keys[i].strSet = nil
+		keys[i].intSlice = nil
+		keys[i].strSlice = nil
+	}
+}
+
+func (ec *extendedExecCtx) collectJoinPushedKeys(
+	meta collections.CollectionMeta,
+	reqCols []string,
+	reqColTypes []collections.ColumnStoreValueType,
+	physKeySlots []int,
+	buildKeySlots []int,
+	cloneStrings bool,
+	forEachRow func(fn func([]query.Value) error) error,
+) (pushedKeys []joinPushedKeySet, maxDistinct int, nonNullRows int64, emptyBuild bool, budgetDeclined bool, err error) {
+	maxKeys, maxStrBytes := cb1b5OuterDomainInLimits(ec.budget)
+	if maxKeys <= 0 {
+		return nil, 0, 0, false, true, nil
+	}
+	var domBudget int64
+	if ec.budget != nil && ec.budget.limit > 0 {
+		rem := ec.budget.limit - ec.budget.used
+		if rem <= 0 {
+			return nil, 0, 0, false, true, nil
+		}
+		domBudget = rem / 8
+		if domBudget > cb1b10MaxOuterDomainBudget {
+			domBudget = cb1b10MaxOuterDomainBudget
+		}
+	}
+
+	type colBuilder struct {
+		physSlot     int
+		buildSlot    int
+		colName      string
+		kind         query.ValueKind
+		active       bool
+		seenInt      map[int64]struct{}
+		seenStr      map[string]struct{}
+		intSlice     []int64
+		strSlice     []string
+		minInt       int64
+		maxInt       int64
+		minStr       string
+		maxStr       string
+		hasMinMax    bool
+		strBytes     int64
+		chargedBytes int64
+	}
+	builders := make([]colBuilder, 0, len(physKeySlots))
+	for ki := range physKeySlots {
+		pSlot := physKeySlots[ki]
+		wantKind, okKind := joinColPlainPushdownKind(meta, reqCols[pSlot], reqColTypes[pSlot])
+		if !okKind {
+			continue
+		}
+		cb := colBuilder{
+			physSlot:  pSlot,
+			buildSlot: buildKeySlots[ki],
+			colName:   reqCols[pSlot],
+			kind:      wantKind,
+			active:    true,
+		}
+		if wantKind == query.KindInt64 {
+			cb.seenInt = make(map[int64]struct{}, 64)
+			cb.intSlice = make([]int64, 0, 64)
+		} else {
+			cb.seenStr = make(map[string]struct{}, 64)
+			cb.strSlice = make([]string, 0, 64)
+		}
+		builders = append(builders, cb)
+	}
+	if len(builders) == 0 {
+		return nil, 0, 0, false, false, nil
+	}
+
+	var totalCharged int64
+	dropBuilder := func(cb *colBuilder) {
+		if cb.chargedBytes > 0 {
+			if ec.budget != nil {
+				ec.budget.releaseBytes(cb.chargedBytes)
+			}
+			totalCharged -= cb.chargedBytes
+			cb.chargedBytes = 0
+		}
+		cb.active = false
+		cb.seenInt = nil
+		cb.seenStr = nil
+		cb.intSlice = nil
+		cb.strSlice = nil
+	}
+	releaseAllBuilders := func() {
+		for i := range builders {
+			dropBuilder(&builders[i])
+		}
+	}
+
+	activeCount := len(builders)
+	scanComplete := true
+	scanErr := forEachRow(func(bRow []query.Value) error {
+		for _, bs := range buildKeySlots {
+			if bs >= len(bRow) || bRow[bs].IsNullOrMissing() {
+				return nil
+			}
+		}
+		nonNullRows++
+		for i := range builders {
+			cb := &builders[i]
+			if !cb.active {
+				continue
+			}
+			v := bRow[cb.buildSlot]
+			if cb.kind == query.KindInt64 {
+				if v.Kind != query.KindInt64 {
+					dropBuilder(cb)
+					activeCount--
+					continue
+				}
+				if _, dup := cb.seenInt[v.I64]; dup {
+					continue
+				}
+				if len(cb.seenInt) >= maxKeys {
+					budgetDeclined = true
+					dropBuilder(cb)
+					activeCount--
+					continue
+				}
+				inc := int64(cb1b10OuterDomainEntryBytes)
+				if domBudget > 0 && totalCharged+inc > domBudget {
+					budgetDeclined = true
+					dropBuilder(cb)
+					activeCount--
+					continue
+				}
+				if ec.budget != nil && ec.budget.limit > 0 {
+					if addErr := ec.budget.addBytes(inc); addErr != nil {
+						ec.budget.releaseBytes(inc)
+						budgetDeclined = true
+						dropBuilder(cb)
+						activeCount--
+						continue
+					}
+					cb.chargedBytes += inc
+					totalCharged += inc
+				}
+				cb.seenInt[v.I64] = struct{}{}
+				if !cb.hasMinMax {
+					cb.minInt, cb.maxInt = v.I64, v.I64
+					cb.hasMinMax = true
+				} else {
+					if v.I64 < cb.minInt {
+						cb.minInt = v.I64
+					}
+					if v.I64 > cb.maxInt {
+						cb.maxInt = v.I64
+					}
+				}
+				if len(cb.seenInt) <= smallSideJoinPushdownMaxKeys {
+					cb.intSlice = append(cb.intSlice, v.I64)
+				} else if cb.intSlice != nil {
+					cb.intSlice = nil
+				}
+			} else {
+				if v.Kind != query.KindString {
+					dropBuilder(cb)
+					activeCount--
+					continue
+				}
+				s := v.AsString()
+				if _, dup := cb.seenStr[s]; dup {
+					continue
+				}
+				strCost := int64(len(s))
+				if len(cb.seenStr) >= maxKeys || (maxStrBytes > 0 && cb.strBytes+strCost > maxStrBytes) {
+					budgetDeclined = true
+					dropBuilder(cb)
+					activeCount--
+					continue
+				}
+				inc := int64(cb1b10OuterDomainEntryBytes) + strCost
+				if domBudget > 0 && totalCharged+inc > domBudget {
+					budgetDeclined = true
+					dropBuilder(cb)
+					activeCount--
+					continue
+				}
+				if ec.budget != nil && ec.budget.limit > 0 {
+					if addErr := ec.budget.addBytes(inc); addErr != nil {
+						ec.budget.releaseBytes(inc)
+						budgetDeclined = true
+						dropBuilder(cb)
+						activeCount--
+						continue
+					}
+					cb.chargedBytes += inc
+					totalCharged += inc
+				}
+				if cloneStrings {
+					s = strings.Clone(s)
+				}
+				cb.strBytes += strCost
+				cb.seenStr[s] = struct{}{}
+				if !cb.hasMinMax {
+					cb.minStr, cb.maxStr = s, s
+					cb.hasMinMax = true
+				} else {
+					if s < cb.minStr {
+						cb.minStr = s
+					}
+					if s > cb.maxStr {
+						cb.maxStr = s
+					}
+				}
+				if len(cb.seenStr) <= smallSideJoinPushdownMaxKeys {
+					cb.strSlice = append(cb.strSlice, s)
+				} else if cb.strSlice != nil {
+					cb.strSlice = nil
+				}
+			}
+		}
+		if activeCount == 0 {
+			scanComplete = false
+			return errStopJoinPushedKeyScan
+		}
+		return nil
+	})
+	if scanErr != nil && !errors.Is(scanErr, errStopJoinPushedKeyScan) {
+		releaseAllBuilders()
+		return nil, 0, 0, false, false, scanErr
+	}
+	if scanComplete && nonNullRows == 0 {
+		releaseAllBuilders()
+		return nil, 0, 0, true, false, nil
+	}
+
+	pushedKeys = make([]joinPushedKeySet, 0, activeCount)
+	for i := range builders {
+		cb := &builders[i]
+		if !cb.active {
+			continue
+		}
+		n := len(cb.seenInt)
+		if cb.kind == query.KindString {
+			n = len(cb.seenStr)
+		}
+		if n == 0 {
+			dropBuilder(cb)
+			continue
+		}
+		if n > maxDistinct {
+			maxDistinct = n
+		}
+		pushedKeys = append(pushedKeys, joinPushedKeySet{
+			physSlot:     cb.physSlot,
+			colName:      cb.colName,
+			kind:         cb.kind,
+			intSet:       cb.seenInt,
+			strSet:       cb.seenStr,
+			intSlice:     cb.intSlice,
+			strSlice:     cb.strSlice,
+			minInt:       cb.minInt,
+			maxInt:       cb.maxInt,
+			minStr:       cb.minStr,
+			maxStr:       cb.maxStr,
+			chargedBytes: cb.chargedBytes,
+		})
+	}
+	return pushedKeys, maxDistinct, nonNullRows, false, budgetDeclined, nil
+}
+
+func buildJoinPushedScanPredicates(
+	zonePreds []collections.ColumnZonePredicate,
+	pushedKeys []joinPushedKeySet,
+	colByExact map[string]collections.ColumnStoreColumn,
+) (
+	outZonePreds []collections.ColumnZonePredicate,
+	preFilterCols []string,
+	preFilterFn func(int, *collections.ProjectedColumnBatch, []bool) (bool, error),
+	pushedColNames []string,
+) {
+	outZonePreds = zonePreds
+	pushedColNames = make([]string, 0, len(pushedKeys))
+	preFilterColIdx := make(map[string]int, len(pushedKeys)+2)
+	for _, pk := range pushedKeys {
+		pushedColNames = append(pushedColNames, pk.colName)
+		if pk.kind == query.KindInt64 {
+			if len(pk.intSlice) > 0 {
+				outZonePreds = append(outZonePreds, collections.ColumnZonePredicate{
+					Column: pk.colName,
+					Op:     collections.ColumnZoneOpIn,
+					IntSet: pk.intSlice,
+				})
+			} else if len(pk.intSet) > 0 {
+				// > smallSideJoinPushdownMaxKeys: use O(1) [min, max] range zone
+				// predicates instead of linear per-granule IntSet scans; PreFilter
+				// performs exact O(1) hash-set pruning per granule.
+				outZonePreds = append(outZonePreds,
+					collections.ColumnZonePredicate{
+						Column: pk.colName,
+						Op:     collections.ColumnZoneOpGte,
+						IntVal: pk.minInt,
+					},
+					collections.ColumnZonePredicate{
+						Column: pk.colName,
+						Op:     collections.ColumnZoneOpLte,
+						IntVal: pk.maxInt,
+					},
+				)
+			}
+		} else {
+			if len(pk.strSlice) > 0 {
+				outZonePreds = append(outZonePreds, collections.ColumnZonePredicate{
+					Column:   pk.colName,
+					Op:       collections.ColumnZoneOpIn,
+					IsString: true,
+					StrSet:   pk.strSlice,
+				})
+			} else if len(pk.strSet) > 0 {
+				outZonePreds = append(outZonePreds,
+					collections.ColumnZonePredicate{
+						Column:   pk.colName,
+						Op:       collections.ColumnZoneOpGte,
+						IsString: true,
+						StrVal:   pk.minStr,
+					},
+					collections.ColumnZonePredicate{
+						Column:   pk.colName,
+						Op:       collections.ColumnZoneOpLte,
+						IsString: true,
+						StrVal:   pk.maxStr,
+					},
+				)
+			}
+		}
+		if _, exists := preFilterColIdx[pk.colName]; !exists {
+			preFilterColIdx[pk.colName] = len(preFilterCols)
+			preFilterCols = append(preFilterCols, pk.colName)
+		}
+	}
+	preFilterUnsigned := make([]bool, len(preFilterCols))
+	for i, cn := range preFilterCols {
+		preFilterUnsigned[i] = joinIsUnsignedColType(colByExact[cn].ValueType)
+	}
+	pksByPreIdx := make([][]*joinPushedKeySet, len(preFilterCols))
+	for i := range pushedKeys {
+		pi := preFilterColIdx[pushedKeys[i].colName]
+		pksByPreIdx[pi] = append(pksByPreIdx[pi], &pushedKeys[i])
+	}
+	preFilterFn = func(_ int, batch *collections.ProjectedColumnBatch, keepGranules []bool) (bool, error) {
+		checkRange := func(start, end int) bool {
+			for r := start; r < end; r++ {
+				if batch.Visible != nil && !batch.Visible[r] {
+					continue
+				}
+				allOk := true
+				for pi, pks := range pksByPreIdx {
+					if len(pks) == 0 {
+						continue
+					}
+					v := joinReadProjectedValue(&batch.Columns[pi], r, preFilterUnsigned[pi])
+					if v.IsNullOrMissing() {
+						allOk = false
+						break
+					}
+					for _, pk := range pks {
+						if pk.kind == query.KindInt64 {
+							if v.Kind != query.KindInt64 {
+								allOk = false
+								break
+							}
+							if _, hit := pk.intSet[v.I64]; !hit {
+								allOk = false
+								break
+							}
+						} else {
+							if v.Kind != query.KindString {
+								allOk = false
+								break
+							}
+							if _, hit := pk.strSet[v.AsString()]; !hit {
+								allOk = false
+								break
+							}
+						}
+					}
+					if !allOk {
+						break
+					}
+				}
+				if allOk {
+					return true
+				}
+			}
+			return false
+		}
+		if len(keepGranules) > 0 && len(batch.GranuleRowOffsets) == len(keepGranules)+1 {
+			any := false
+			for g := range keepGranules {
+				if !keepGranules[g] {
+					continue
+				}
+				if checkRange(batch.GranuleRowOffsets[g], batch.GranuleRowOffsets[g+1]) {
+					any = true
+				} else {
+					keepGranules[g] = false
+				}
+			}
+			return any, nil
+		}
+		return checkRange(0, batch.Rows), nil
+	}
+	return outZonePreds, preFilterCols, preFilterFn, pushedColNames
+}
+
+func joinRowMatchesPushedKeys(keys []joinPushedKeySet, row []query.Value) bool {
+	for i := range keys {
+		pk := &keys[i]
+		if pk.physSlot < 0 || pk.physSlot >= len(row) {
+			return false
+		}
+		v := row[pk.physSlot]
+		if v.IsNullOrMissing() {
+			return false
+		}
+		if pk.kind == query.KindInt64 {
+			if v.Kind != query.KindInt64 {
+				return false
+			}
+			if _, hit := pk.intSet[v.I64]; !hit {
+				return false
+			}
+		} else {
+			if v.Kind != query.KindString {
+				return false
+			}
+			if _, hit := pk.strSet[v.AsString()]; !hit {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, rnHint *rowNumberTopKHint) (*memTable, bool, error) {
 	j := stmt.Join
@@ -5051,19 +5519,14 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 		return nil, false, nil
 	}
 
-	// --- Branch A: Build side is in-memory and eligible for small-side IN pushdown ---
+	// --- Branch A: Build side is in-memory and eligible for budgeted IN pushdown ---
+	var buildPushedKeys []joinPushedKeySet
+	var buildPushedMaxDistinct int
+	var buildPushedBudgetDeclined bool
+	defer func() {
+		releaseJoinPushedKeys(ec.budget, buildPushedKeys)
+	}()
 	if buildMem != nil {
-		// Check each equijoin column for <= 8,192 distinct non-null keys.
-		type pushedKeySet struct {
-			physSlot int
-			colName  string
-			kind     query.ValueKind
-			intSet   map[int64]struct{}
-			strSet   map[string]struct{}
-			intSlice []int64
-			strSlice []string
-		}
-		var pushedKeys []pushedKeySet
 		nonNullBuildRows := 0
 		for _, bRow := range buildMem.rows {
 			allNonNull := true
@@ -5086,105 +5549,29 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 			return ec.finalizeEmptyPhysicalProbeJoin(stmt, rnHint, joinedSchema, physSchema, buildMem, physOnLeft, j.Kind == query.JoinLeft, postWhereCE, acc, hasAgg)
 		}
 
-		maxDistinct := 0
-		for ki := range pairs {
-			pSlot := physKeySlots[ki]
-			bSlot := buildKeySlots[ki]
-			wantKind, okKind := joinColPlainPushdownKind(meta, reqCols[pSlot], reqColTypes[pSlot])
-			if !okKind {
-				continue
-			}
-			if wantKind == query.KindInt64 {
-				seen := make(map[int64]struct{}, min(len(buildMem.rows), 64))
-				vals := make([]int64, 0, min(len(buildMem.rows), 64))
-				valid := true
+		var cErr error
+		buildPushedKeys, buildPushedMaxDistinct, _, _, buildPushedBudgetDeclined, cErr = ec.collectJoinPushedKeys(
+			meta, reqCols, reqColTypes, physKeySlots, buildKeySlots, false,
+			func(fn func([]query.Value) error) error {
 				for _, bRow := range buildMem.rows {
-					allNonNull := true
-					for _, bs := range buildKeySlots {
-						if bs >= len(bRow) || bRow[bs].IsNullOrMissing() {
-							allNonNull = false
-							break
-						}
+					if err := fn(bRow); err != nil {
+						return err
 					}
-					if !allNonNull {
-						continue
-					}
-					v := bRow[bSlot]
-					if v.Kind != query.KindInt64 {
-						valid = false
-						break
-					}
-					if _, dup := seen[v.I64]; dup {
-						continue
-					}
-					if len(vals) >= smallSideJoinPushdownMaxKeys {
-						valid = false
-						break
-					}
-					seen[v.I64] = struct{}{}
-					vals = append(vals, v.I64)
 				}
-				if valid && len(vals) > 0 {
-					if len(vals) > maxDistinct {
-						maxDistinct = len(vals)
-					}
-					pushedKeys = append(pushedKeys, pushedKeySet{
-						physSlot: pSlot,
-						colName:  reqCols[pSlot],
-						kind:     query.KindInt64,
-						intSet:   seen,
-						intSlice: vals,
-					})
-				}
-			} else if wantKind == query.KindString {
-				seen := make(map[string]struct{}, min(len(buildMem.rows), 64))
-				vals := make([]string, 0, min(len(buildMem.rows), 64))
-				valid := true
-				for _, bRow := range buildMem.rows {
-					allNonNull := true
-					for _, bs := range buildKeySlots {
-						if bs >= len(bRow) || bRow[bs].IsNullOrMissing() {
-							allNonNull = false
-							break
-						}
-					}
-					if !allNonNull {
-						continue
-					}
-					v := bRow[bSlot]
-					if v.Kind != query.KindString {
-						valid = false
-						break
-					}
-					s := v.AsString()
-					if _, dup := seen[s]; dup {
-						continue
-					}
-					if len(vals) >= smallSideJoinPushdownMaxKeys {
-						valid = false
-						break
-					}
-					seen[s] = struct{}{}
-					vals = append(vals, s)
-				}
-				if valid && len(vals) > 0 {
-					if len(vals) > maxDistinct {
-						maxDistinct = len(vals)
-					}
-					pushedKeys = append(pushedKeys, pushedKeySet{
-						physSlot: pSlot,
-						colName:  reqCols[pSlot],
-						kind:     query.KindString,
-						strSet:   seen,
-						strSlice: vals,
-					})
-				}
+				return nil
+			},
+		)
+		if cErr != nil {
+			if hasAgg {
+				acc.reset()
 			}
+			return nil, true, cErr
 		}
 
-		if len(pushedKeys) > 0 {
+		if len(buildPushedKeys) > 0 {
 			// Charge build-side hash table + matchedBuild before allocating; if
-			// heavy build duplicates exceed budget, fall through to Branch B Grace hash join.
+			// heavy build duplicates exceed budget, fall through to Branch B Grace hash join
+			// (reusing buildPushedKeys as the Branch B probe prefilter!).
 			hashEstBytes := int64(nonNullBuildRows)*48 + 64
 			if !physOnLeft && j.Kind == query.JoinLeft {
 				hashEstBytes += int64(len(buildMem.rows))
@@ -5196,6 +5583,7 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 					ec.budget.releaseBytes(hashEstBytes)
 					if ec.canUseJoinCTESpill() {
 						hashBudgetOK = false
+						buildPushedBudgetDeclined = true
 					} else {
 						if hasAgg {
 							acc.reset()
@@ -5232,47 +5620,10 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 				}
 
 				zonePreds := buildSimpleColumnZonePredicates(physOnlyWhere, meta, physTable, physAlias, lookupPhysCol, ec.params)
-				pushedColNames := make([]string, 0, len(pushedKeys))
-				preFilterColSet := make(map[string]bool, len(pushedKeys)+2)
-				var preFilterCols []string
-				for _, pk := range pushedKeys {
-					pushedColNames = append(pushedColNames, pk.colName)
-					if pk.kind == query.KindInt64 {
-						zonePreds = append(zonePreds, collections.ColumnZonePredicate{
-							Column: pk.colName,
-							Op:     collections.ColumnZoneOpIn,
-							IntSet: pk.intSlice,
-						})
-					} else {
-						zonePreds = append(zonePreds, collections.ColumnZonePredicate{
-							Column:   pk.colName,
-							Op:       collections.ColumnZoneOpIn,
-							IsString: true,
-							StrSet:   pk.strSlice,
-						})
-					}
-					if !preFilterColSet[pk.colName] {
-						preFilterColSet[pk.colName] = true
-						preFilterCols = append(preFilterCols, pk.colName)
-					}
-				}
-				// Build fast PreFilter over equijoin key columns to skip non-matching parts/granules.
-				preFilterUnsigned := make([]bool, len(preFilterCols))
-				for i, cn := range preFilterCols {
-					preFilterUnsigned[i] = joinIsUnsignedColType(colByExact[cn].ValueType)
-				}
-				pkByPreIdx := make([]*pushedKeySet, len(preFilterCols))
-				for i := range pushedKeys {
-					for pi, cn := range preFilterCols {
-						if cn == pushedKeys[i].colName {
-							pkByPreIdx[pi] = &pushedKeys[i]
-							break
-						}
-					}
-				}
+				zonePreds, preFilterCols, preFilterFn, pushedColNames := buildJoinPushedScanPredicates(zonePreds, buildPushedKeys, colByExact)
 
 				if hk := testJoinCTESpillHooks.Load(); hk != nil && hk.onSmallSidePushdown != nil {
-					hk.onSmallSidePushdown(physTable, pushedColNames, maxDistinct, false)
+					hk.onSmallSidePushdown(physTable, pushedColNames, buildPushedMaxDistinct, false)
 				}
 
 				nPhys := len(physSchema.columns)
@@ -5296,56 +5647,7 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 					SkipDictBytesMaterialization:  true,
 					AcceptDictCodesU32:            true,
 					EnforceRLS:                    true,
-					PreFilter: func(_ int, batch *collections.ProjectedColumnBatch, keepGranules []bool) (bool, error) {
-						checkRange := func(start, end int) bool {
-							for r := start; r < end; r++ {
-								if batch.Visible != nil && !batch.Visible[r] {
-									continue
-								}
-								allOk := true
-								for pi, pk := range pkByPreIdx {
-									if pk == nil {
-										continue
-									}
-									v := joinReadProjectedValue(&batch.Columns[pi], r, preFilterUnsigned[pi])
-									if v.IsNullOrMissing() {
-										allOk = false
-										break
-									}
-									if pk.kind == query.KindInt64 {
-										if _, hit := pk.intSet[v.I64]; !hit {
-											allOk = false
-											break
-										}
-									} else {
-										if _, hit := pk.strSet[v.AsString()]; !hit {
-											allOk = false
-											break
-										}
-									}
-								}
-								if allOk {
-									return true
-								}
-							}
-							return false
-						}
-						if len(keepGranules) > 0 && len(batch.GranuleRowOffsets) == len(keepGranules)+1 {
-							any := false
-							for g := range keepGranules {
-								if !keepGranules[g] {
-									continue
-								}
-								if checkRange(batch.GranuleRowOffsets[g], batch.GranuleRowOffsets[g+1]) {
-									any = true
-								} else {
-									keepGranules[g] = false
-								}
-							}
-							return any, nil
-						}
-						return checkRange(0, batch.Rows), nil
-					},
+					PreFilter:                     preFilterFn,
 				}
 
 				_, scanErr := col.ScanProjectedColumnsParallel(ec.ctx, reqCols, scanOpts, func(_ int, batch *collections.ProjectedColumnBatch) error {
@@ -5445,6 +5747,8 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 					}
 					return nil
 				})
+				releaseJoinPushedKeys(ec.budget, buildPushedKeys)
+				buildPushedKeys = nil
 				if scanErr != nil {
 					if !emittedAny && errors.Is(scanErr, collections.ErrColumnQueryPlanUnsupported) {
 						if hasAgg {
@@ -5511,15 +5815,71 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 	}
 
 	// --- Branch B: Build side is LARGE or SPILLED -> stream physical columnar scan
-	// into a co-partitioned internal/queryspill.Store and run Grace hash join! ---
+	// (prefiltered by budgeted build-side keys when they fit in memory!) into a
+	// co-partitioned internal/queryspill.Store and run Grace hash join! ---
 	if !ec.canUseJoinCTESpill() {
+		releaseJoinPushedKeys(ec.budget, buildPushedKeys)
+		buildPushedKeys = nil
 		rollbackBuildBudget()
 		return nil, false, nil
 	}
-	if buildSpill == nil && buildMem != nil && len(buildMem.rows) <= smallSideJoinPushdownMaxKeys {
+	if len(buildPushedKeys) == 0 && !buildPushedBudgetDeclined && buildSpill == nil && buildMem != nil && len(buildMem.rows) <= smallSideJoinPushdownMaxKeys {
 		// Small build side whose key column type wasn't pushdown-eligible: fall back cleanly.
+		releaseJoinPushedKeys(ec.budget, buildPushedKeys)
+		buildPushedKeys = nil
 		rollbackBuildBudget()
 		return nil, false, nil
+	}
+
+	// Collect budgeted probe prefilter keys from buildSpill (or reuse buildPushedKeys
+	// from Branch A if hash build exceeded budget) to prune granules and skip ~99% of
+	// non-matching probe rows BEFORE decoding payload columns or writing spill chunks.
+	probeFilterKeys := buildPushedKeys
+	probeMaxDistinct := buildPushedMaxDistinct
+	buildPushedKeys = nil
+	defer func() {
+		releaseJoinPushedKeys(ec.budget, probeFilterKeys)
+	}()
+	if len(probeFilterKeys) == 0 && buildSpill != nil {
+		if buildSpill.totalRows == 0 && j.Kind == query.JoinInner {
+			if hk := testJoinCTESpillHooks.Load(); hk != nil && hk.onSpillProbePrefilter != nil {
+				hk.onSpillProbePrefilter(physTable, physKeyColNames, 0, true)
+			}
+			return ec.finalizeEmptyPhysicalProbeJoin(stmt, rnHint, joinedSchema, physSchema, nil, physOnLeft, false, postWhereCE, acc, hasAgg)
+		}
+		if buildSpill.totalRows > 0 {
+			var emptySpillBuild bool
+			var pfErr error
+			probeFilterKeys, probeMaxDistinct, _, emptySpillBuild, _, pfErr = ec.collectJoinPushedKeys(
+				meta, reqCols, reqColTypes, physKeySlots, buildKeySlots, true,
+				func(fn func([]query.Value) error) error {
+					var scratch []byte
+					for p := 0; p < buildSpill.numParts; p++ {
+						if err := ec.ctx.Err(); err != nil {
+							return err
+						}
+						if err := buildSpill.forEachPartitionRow(ec.ctx, p, &scratch, fn); err != nil {
+							return err
+						}
+					}
+					return nil
+				},
+			)
+			if pfErr != nil {
+				if hasAgg {
+					acc.reset()
+				}
+				return nil, true, pfErr
+			}
+			if emptySpillBuild && j.Kind == query.JoinInner {
+				releaseJoinPushedKeys(ec.budget, probeFilterKeys)
+				probeFilterKeys = nil
+				if hk := testJoinCTESpillHooks.Load(); hk != nil && hk.onSpillProbePrefilter != nil {
+					hk.onSpillProbePrefilter(physTable, physKeyColNames, 0, true)
+				}
+				return ec.finalizeEmptyPhysicalProbeJoin(stmt, rnHint, joinedSchema, physSchema, nil, physOnLeft, false, postWhereCE, acc, hasAgg)
+			}
+		}
 	}
 
 	remBudget := ec.remainingSpillBudget()
@@ -5542,14 +5902,25 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 	var emittedAny bool
 
 	zonePreds := buildSimpleColumnZonePredicates(physOnlyWhere, meta, physTable, physAlias, lookupPhysCol, ec.params)
+	var preFilterCols []string
+	var preFilterFn func(int, *collections.ProjectedColumnBatch, []bool) (bool, error)
+	if len(probeFilterKeys) > 0 {
+		var pushedColNames []string
+		zonePreds, preFilterCols, preFilterFn, pushedColNames = buildJoinPushedScanPredicates(zonePreds, probeFilterKeys, colByExact)
+		if hk := testJoinCTESpillHooks.Load(); hk != nil && hk.onSpillProbePrefilter != nil {
+			hk.onSpillProbePrefilter(physTable, pushedColNames, probeMaxDistinct, false)
+		}
+	}
 	scanOpts := collections.ColumnarBatchScanOptions{
 		Workers:                       1,
 		ZonePredicates:                zonePreds,
+		PreFilterColumns:              preFilterCols,
 		ZeroCopyGranules:              true,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		AcceptDictCodesU32:            true,
 		EnforceRLS:                    true,
+		PreFilter:                     preFilterFn,
 	}
 	_, scanErr := col.ScanProjectedColumnsParallel(ec.ctx, reqCols, scanOpts, func(_ int, batch *collections.ProjectedColumnBatch) error {
 		emittedAny = true
@@ -5575,6 +5946,9 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 			if nullKey {
 				continue
 			}
+			if len(probeFilterKeys) > 0 && !joinRowMatchesPushedKeys(probeFilterKeys, physRowBuf) {
+				continue
+			}
 			for ci := range reqCols {
 				physRowBuf[ci] = joinReadProjectedValue(&batch.Columns[ci], r, reqUnsigned[ci])
 			}
@@ -5595,6 +5969,9 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 		}
 		return nil
 	})
+	// Free probe prefilter maps BEFORE Grace hash join allocates partition hash tables.
+	releaseJoinPushedKeys(ec.budget, probeFilterKeys)
+	probeFilterKeys = nil
 	if scanErr != nil {
 		physWriter.Release()
 		if !emittedAny && errors.Is(scanErr, collections.ErrColumnQueryPlanUnsupported) {

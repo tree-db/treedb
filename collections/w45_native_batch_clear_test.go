@@ -254,22 +254,99 @@ func TestW45_4_BatchSlicesZeroedOnCommitRollbackAndPanicUnwind(t *testing.T) {
 	verifyFreshZero("after real commit", nil, nil)
 
 	// 2. Rollback / Close without commit.
+	// Drain strong pools first so we can verify the exact primary and overflow
+	// buffers returned by releasePooled without reading through stale aliases.
+	w18DrainBatchStrongPools()
 	txRollback, err := mgr.nativeJSON.beginPooled("w45_lifecycle")
 	if err != nil {
 		t.Fatalf("rollback beginPooled: %v", err)
 	}
 	rRB := txRollback.allocBatchRows(ovN)
 	cRB := txRollback.allocBatchChanged(ovN)
-	rRBOv := txRollback.allocBatchRows(n)
-	cRBOv := txRollback.allocBatchChanged(n)
+	rRBOv := txRollback.allocBatchRows(ovN)
+	cRBOv := txRollback.allocBatchChanged(ovN)
+	if len(rRB) != ovN || len(cRB) != ovN || len(rRBOv) != ovN || len(cRBOv) != ovN {
+		_ = txRollback.releasePooled()
+		t.Fatalf("unexpected rollback slice lengths: rows=(%d,%d) changed=(%d,%d), want all %d", len(rRB), len(rRBOv), len(cRB), len(cRBOv), ovN)
+	}
+	if len(txRollback.batchRowsOverflow) != 1 || cap(txRollback.batchRowsOverflow[0]) <= ovN {
+		_ = txRollback.releasePooled()
+		t.Fatalf("expected rollback rows overflow buffer, got count=%d", len(txRollback.batchRowsOverflow))
+	}
+	if len(txRollback.batchChangedOverflow) != 1 || cap(txRollback.batchChangedOverflow[0]) <= ovN {
+		_ = txRollback.releasePooled()
+		t.Fatalf("expected rollback changed overflow buffer, got count=%d", len(txRollback.batchChangedOverflow))
+	}
 	dirtyNativeJSONRows(rRB, marker)
 	dirtyPreparedBatchUpdates(cRB, marker)
 	dirtyNativeJSONRows(rRBOv, marker)
 	dirtyPreparedBatchUpdates(cRBOv, marker)
+	rbRowsPrimaryPtr, rbRowsPrimaryLen := &rRB[0], len(rRB)
+	rbRowsOvPtr, rbRowsOvLen := &rRBOv[0], len(rRBOv)
+	rbChgPrimaryPtr, rbChgPrimaryLen := &cRB[0], len(cRB)
+	rbChgOvPtr, rbChgOvLen := &cRBOv[0], len(cRBOv)
+	if rbRowsPrimaryPtr == rbRowsOvPtr || rbChgPrimaryPtr == rbChgOvPtr {
+		_ = txRollback.releasePooled()
+		t.Fatalf("expected distinct primary and overflow buffers on rollback")
+	}
+	// Drop slice aliases before ownership returns to the pools.
+	rRB, rRBOv, cRB, cRBOv = nil, nil, nil, nil
 	if err := txRollback.releasePooled(); err != nil {
 		t.Fatalf("rollback releasePooled: %v", err)
 	}
-	verifyFreshZero("after rollback", nil, nil)
+	drainedRBRows := nativeJSONTxnBatchRowsStrongPool.drain()
+	drainedRBChg := nativeJSONTxnBatchChangedStrongPool.drain()
+	var seenRBRowsPrimary, seenRBRowsOv, seenRBChgPrimary, seenRBChgOv bool
+	for _, s := range drainedRBRows {
+		if cap(s) == 0 {
+			continue
+		}
+		ptr := &s[:1][0]
+		switch ptr {
+		case rbRowsPrimaryPtr:
+			if cap(s) < rbRowsPrimaryLen {
+				t.Fatalf("reclaimed rollback primary rows cap=%d < dirtiedLen=%d", cap(s), rbRowsPrimaryLen)
+			}
+			assertNativeJSONRowZero(t, "rollback primary rows", s[:rbRowsPrimaryLen])
+			assertNativeJSONRowZero(t, "rollback primary rows full cap", s[:cap(s)])
+			seenRBRowsPrimary = true
+		case rbRowsOvPtr:
+			if cap(s) < rbRowsOvLen {
+				t.Fatalf("reclaimed rollback overflow rows cap=%d < dirtiedLen=%d", cap(s), rbRowsOvLen)
+			}
+			assertNativeJSONRowZero(t, "rollback overflow rows", s[:rbRowsOvLen])
+			assertNativeJSONRowZero(t, "rollback overflow rows full cap", s[:cap(s)])
+			seenRBRowsOv = true
+		}
+	}
+	for _, s := range drainedRBChg {
+		if cap(s) == 0 {
+			continue
+		}
+		ptr := &s[:1][0]
+		switch ptr {
+		case rbChgPrimaryPtr:
+			if cap(s) < rbChgPrimaryLen {
+				t.Fatalf("reclaimed rollback primary changed cap=%d < dirtiedLen=%d", cap(s), rbChgPrimaryLen)
+			}
+			assertPreparedBatchUpdateZero(t, "rollback primary changed", s[:rbChgPrimaryLen])
+			assertPreparedBatchUpdateZero(t, "rollback primary changed full cap", s[:cap(s)])
+			seenRBChgPrimary = true
+		case rbChgOvPtr:
+			if cap(s) < rbChgOvLen {
+				t.Fatalf("reclaimed rollback overflow changed cap=%d < dirtiedLen=%d", cap(s), rbChgOvLen)
+			}
+			assertPreparedBatchUpdateZero(t, "rollback overflow changed", s[:rbChgOvLen])
+			assertPreparedBatchUpdateZero(t, "rollback overflow changed full cap", s[:cap(s)])
+			seenRBChgOv = true
+		}
+	}
+	if !seenRBRowsPrimary || !seenRBRowsOv {
+		t.Fatalf("did not reclaim exact rollback rows buffers from strong pool: primary=%v overflow=%v drained=%d", seenRBRowsPrimary, seenRBRowsOv, len(drainedRBRows))
+	}
+	if !seenRBChgPrimary || !seenRBChgOv {
+		t.Fatalf("did not reclaim exact rollback changed buffers from strong pool: primary=%v overflow=%v drained=%d", seenRBChgPrimary, seenRBChgOv, len(drainedRBChg))
+	}
 
 	// 3. Panic unwind path with deferred releasePooled.
 	var panicRowsPtr *nativeJSONRow

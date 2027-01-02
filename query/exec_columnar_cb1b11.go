@@ -16,8 +16,9 @@ import (
 )
 
 var (
-	// Test/benchmark observability & A/B toggle for CB1B-11 (#2568).
+	// Test/benchmark observability & A/B toggle for CB1B-11 (#2568) and CB1B-17 (#2583).
 	cb1b11ForceDisable          atomic.Bool
+	cb1b17ForceDisable          atomic.Bool
 	cb1b11GlobalFastAggExecHits atomic.Int64
 )
 
@@ -688,6 +689,7 @@ const (
 	cb1b11IntUnaryNeg
 	cb1b11IntUnaryAbs
 	cb1b11IntBinary // OpAdd, OpSub, OpMul, OpMod
+	cb1b11IntDiv    // fnDiv (SQL integer division truncating toward zero)
 	cb1b11IntCase
 )
 
@@ -942,6 +944,30 @@ func (sc *cb1b11SchemaCtx) compileCond(raw *CompiledExpr, depth int) (*cb1b11Con
 	}
 }
 
+// cb1b11SamePureIntExpr reports whether two infallible cb1b11IntExpr trees are
+// structurally identical pure deterministic expressions over the same row.
+func cb1b11SamePureIntExpr(a, b *cb1b11IntExpr) bool {
+	if a == nil || b == nil || a.kind != b.kind || a.allNull != b.allNull {
+		return false
+	}
+	switch a.kind {
+	case cb1b11IntConst:
+		return a.constVal == b.constVal
+	case cb1b11IntCol:
+		return a.slot == b.slot
+	case cb1b11IntExtract:
+		return a.slot == b.slot && a.extSrc == b.extSrc
+	case cb1b11IntUnaryNeg, cb1b11IntUnaryAbs:
+		return cb1b11SamePureIntExpr(a.left, b.left)
+	case cb1b11IntDiv:
+		return cb1b11SamePureIntExpr(a.left, b.left) && cb1b11SamePureIntExpr(a.right, b.right)
+	case cb1b11IntBinary:
+		return a.binOp == b.binOp && cb1b11SamePureIntExpr(a.left, b.left) && cb1b11SamePureIntExpr(a.right, b.right)
+	default:
+		return false
+	}
+}
+
 // cb1b11BigBoundsFitsInt64 reports whether [lo, hi] fits strictly within signed int64.
 func cb1b11BigBoundsFitsInt64(lo, hi *big.Int) (int64, int64, bool) {
 	if !lo.IsInt64() || !hi.IsInt64() {
@@ -1061,8 +1087,16 @@ func (sc *cb1b11SchemaCtx) compileIntExpr(raw *CompiledExpr, depth int) (*cb1b11
 				outLo = new(big.Int).Add(lLo, rLo)
 				outHi = new(big.Int).Add(lHi, rHi)
 			case OpSub:
-				outLo = new(big.Int).Sub(lLo, rHi)
-				outHi = new(big.Int).Sub(lHi, rLo)
+				if r.kind == cb1b11IntBinary && r.binOp == OpMod && cb1b11SamePureIntExpr(l, r.left) {
+					// Truncating remainder r = l % m always has the same sign as l and |r| <= |l|,
+					// so l - (l % m) lies inside [min(l.minVal, 0), max(l.maxVal, 0)] without overflow
+					// even when l spans the full signed int64 range [MinInt64, MaxInt64].
+					outLo = big.NewInt(min(l.minVal, 0))
+					outHi = big.NewInt(max(l.maxVal, 0))
+				} else {
+					outLo = new(big.Int).Sub(lLo, rHi)
+					outHi = new(big.Int).Sub(lHi, rLo)
+				}
 			case OpMul:
 				p1 := new(big.Int).Mul(lLo, rLo)
 				p2 := new(big.Int).Mul(lLo, rHi)
@@ -1139,6 +1173,11 @@ func (sc *cb1b11SchemaCtx) compileIntExpr(raw *CompiledExpr, depth int) (*cb1b11
 				return nil, false
 			}
 			return sc.compileModIntExpr(e.args[0], e.args[1], depth)
+		case fnDiv:
+			if len(e.args) != 2 {
+				return nil, false
+			}
+			return sc.compileDivIntExpr(e.args[0], e.args[1], depth)
 		case fnAbs:
 			if len(e.args) != 1 {
 				return nil, false
@@ -1324,6 +1363,45 @@ func (sc *cb1b11SchemaCtx) compileModIntExpr(leftRaw, rightRaw *CompiledExpr, de
 	}, true
 }
 
+func (sc *cb1b11SchemaCtx) compileDivIntExpr(leftRaw, rightRaw *CompiledExpr, depth int) (*cb1b11IntExpr, bool) {
+	if cb1b17ForceDisable.Load() {
+		return nil, false
+	}
+	re, rok := sc.resolveExpr(rightRaw, 0)
+	if !rok || re == nil || re.kind != ExprLiteral {
+		return nil, false
+	}
+	if re.lit.IsNullOrMissing() {
+		if ieL, lok := sc.compileIntExpr(leftRaw, depth+1); !lok || cb1b11IntExprCanError(ieL) {
+			return nil, false
+		}
+		return &cb1b11IntExpr{kind: cb1b11IntNull, allNull: true}, true
+	}
+	if re.lit.Kind != KindInt64 || re.lit.I64 == 0 {
+		return nil, false
+	}
+	d := re.lit.I64
+	l, lok := sc.compileIntExpr(leftRaw, depth+1)
+	if !lok {
+		return nil, false
+	}
+	if l.allNull {
+		return &cb1b11IntExpr{kind: cb1b11IntNull, allNull: true}, true
+	}
+	if d == -1 && l.minVal == math.MinInt64 {
+		return nil, false
+	}
+	q1, q2 := l.minVal/d, l.maxVal/d
+	lo, hi := min(q1, q2), max(q1, q2)
+	return &cb1b11IntExpr{
+		kind:   cb1b11IntDiv,
+		left:   l,
+		right:  &cb1b11IntExpr{kind: cb1b11IntConst, constVal: d, minVal: d, maxVal: d},
+		minVal: lo,
+		maxVal: hi,
+	}, true
+}
+
 func cb1b11IntExprCanError(e *cb1b11IntExpr) bool {
 	if e == nil {
 		return false
@@ -1333,7 +1411,7 @@ func cb1b11IntExprCanError(e *cb1b11IntExpr) bool {
 		return e.lenSpec.checkMaxLen
 	case cb1b11IntUnaryNeg, cb1b11IntUnaryAbs:
 		return cb1b11IntExprCanError(e.left)
-	case cb1b11IntBinary:
+	case cb1b11IntBinary, cb1b11IntDiv:
 		return cb1b11IntExprCanError(e.left) || cb1b11IntExprCanError(e.right)
 	case cb1b11IntCase:
 		for i := range e.branches {
@@ -1378,7 +1456,7 @@ func collectCB1B11IntSlots(e *cb1b11IntExpr, dst []bool) {
 		}
 	case cb1b11IntUnaryNeg, cb1b11IntUnaryAbs:
 		collectCB1B11IntSlots(e.left, dst)
-	case cb1b11IntBinary:
+	case cb1b11IntBinary, cb1b11IntDiv:
 		collectCB1B11IntSlots(e.left, dst)
 		collectCB1B11IntSlots(e.right, dst)
 	case cb1b11IntCase:
@@ -1388,6 +1466,183 @@ func collectCB1B11IntSlots(e *cb1b11IntExpr, dst []bool) {
 		}
 		collectCB1B11IntSlots(e.elseExpr, dst)
 	}
+}
+
+// compileSingleColRadixIntExpr compiles a single-column statically overflow-free
+// integer arithmetic or compound time-part expression (e.g. ClickBench q014
+// RemoteIP - RemoteIP % 256 and EXTRACT(HOUR FROM EventTime)*60 + EXTRACT(MINUTE FROM EventTime))
+// into a pure stack-evaluable cb1b11IntExpr for Radix GROUP BY.
+func compileSingleColRadixIntExpr(
+	ce *CompiledExpr,
+	nCols int,
+	colValid []bool,
+	colTypes []collections.ColumnStoreValueType,
+) (colSlot int, isStr bool, ie *cb1b11IntExpr, ok bool) {
+	if cb1b17ForceDisable.Load() || ce == nil || nCols <= 0 {
+		return -1, false, nil, false
+	}
+	sc := &cb1b11SchemaCtx{
+		numPhysCols: nCols,
+		colTypes:    colTypes,
+		colValid:    colValid,
+		semantics:   NullSemanticsSQL,
+	}
+	compiled, cok := sc.compileIntExpr(ce, 0)
+	if !cok || compiled == nil || compiled.allNull {
+		return -1, false, nil, false
+	}
+	foundSlot := -1
+	var walk func(e *cb1b11IntExpr) bool
+	walk = func(e *cb1b11IntExpr) bool {
+		if e == nil || e.allNull {
+			return false
+		}
+		switch e.kind {
+		case cb1b11IntConst:
+			return true
+		case cb1b11IntCol, cb1b11IntExtract:
+			if e.slot < 0 || e.slot >= nCols || !colValid[e.slot] {
+				return false
+			}
+			if foundSlot < 0 {
+				foundSlot = e.slot
+			} else if foundSlot != e.slot {
+				return false
+			}
+			return true
+		case cb1b11IntUnaryNeg, cb1b11IntUnaryAbs:
+			return walk(e.left)
+		case cb1b11IntBinary, cb1b11IntDiv:
+			return walk(e.left) && walk(e.right)
+		default:
+			return false
+		}
+	}
+	if !walk(compiled) || foundSlot < 0 {
+		return -1, false, nil, false
+	}
+	return foundSlot, colTypes[foundSlot] == collections.ColumnStoreValueString, compiled, true
+}
+
+func evalCB1B11SingleIntColVal(e *cb1b11IntExpr, colVal int64) (val int64, valid bool, fallback bool) {
+	switch e.kind {
+	case cb1b11IntConst:
+		return e.constVal, true, false
+	case cb1b11IntCol:
+		return colVal, true, false
+	case cb1b11IntExtract:
+		v, isNull, fb := evalRadixExtractInt64Transformed(e.extSrc.extractField, e.extSrc.extractTransform, colVal)
+		if fb {
+			return 0, false, true
+		}
+		return v, !isNull, false
+	case cb1b11IntUnaryNeg:
+		v, ok, fb := evalCB1B11SingleIntColVal(e.left, colVal)
+		if fb || !ok {
+			return 0, false, fb
+		}
+		return -v, true, false
+	case cb1b11IntUnaryAbs:
+		v, ok, fb := evalCB1B11SingleIntColVal(e.left, colVal)
+		if fb || !ok {
+			return 0, false, fb
+		}
+		if v < 0 {
+			v = -v
+		}
+		return v, true, false
+	case cb1b11IntDiv:
+		lv, lok, lfb := evalCB1B11SingleIntColVal(e.left, colVal)
+		if lfb || !lok {
+			return 0, false, lfb
+		}
+		rv, rok, rfb := evalCB1B11SingleIntColVal(e.right, colVal)
+		if rfb || !rok {
+			return 0, false, rfb
+		}
+		return lv / rv, true, false
+	case cb1b11IntBinary:
+		lv, lok, lfb := evalCB1B11SingleIntColVal(e.left, colVal)
+		if lfb || !lok {
+			return 0, false, lfb
+		}
+		rv, rok, rfb := evalCB1B11SingleIntColVal(e.right, colVal)
+		if rfb || !rok {
+			return 0, false, rfb
+		}
+		switch e.binOp {
+		case OpAdd:
+			return lv + rv, true, false
+		case OpSub:
+			return lv - rv, true, false
+		case OpMul:
+			return lv * rv, true, false
+		case OpMod:
+			return lv % rv, true, false
+		}
+	}
+	return 0, false, false
+}
+
+func evalCB1B11SingleStrColBytes(e *cb1b11IntExpr, b []byte, cache *radixDatePrefixCache) (int64, bool) {
+	switch e.kind {
+	case cb1b11IntConst:
+		return e.constVal, true
+	case cb1b11IntExtract:
+		var v int64
+		var isNull bool
+		if cache != nil {
+			v, isNull = evalRadixExtractBytesCached(e.extSrc.extractField, b, cache)
+		} else {
+			v, isNull = evalRadixExtractBytes(e.extSrc.extractField, b)
+		}
+		return v, !isNull
+	case cb1b11IntUnaryNeg:
+		v, ok := evalCB1B11SingleStrColBytes(e.left, b, cache)
+		if !ok {
+			return 0, false
+		}
+		return -v, true
+	case cb1b11IntUnaryAbs:
+		v, ok := evalCB1B11SingleStrColBytes(e.left, b, cache)
+		if !ok {
+			return 0, false
+		}
+		if v < 0 {
+			v = -v
+		}
+		return v, true
+	case cb1b11IntDiv:
+		lv, lok := evalCB1B11SingleStrColBytes(e.left, b, cache)
+		if !lok {
+			return 0, false
+		}
+		rv, rok := evalCB1B11SingleStrColBytes(e.right, b, cache)
+		if !rok {
+			return 0, false
+		}
+		return lv / rv, true
+	case cb1b11IntBinary:
+		lv, lok := evalCB1B11SingleStrColBytes(e.left, b, cache)
+		if !lok {
+			return 0, false
+		}
+		rv, rok := evalCB1B11SingleStrColBytes(e.right, b, cache)
+		if !rok {
+			return 0, false
+		}
+		switch e.binOp {
+		case OpAdd:
+			return lv + rv, true
+		case OpSub:
+			return lv - rv, true
+		case OpMul:
+			return lv * rv, true
+		case OpMod:
+			return lv % rv, true
+		}
+	}
+	return 0, false
 }
 
 func collectCB1B11CondSlots(c *cb1b11CondNode, dst []bool) {
@@ -1869,6 +2124,16 @@ func (w *cb1b11EvalWorker) evalIntRow(
 			v = -v
 		}
 		return v, true, nil
+	case cb1b11IntDiv:
+		lv, lok, err := w.evalIntRow(batch, e.left, r, maxMem, usedMem, peakMem)
+		if err != nil {
+			return 0, false, err
+		}
+		rv, rok, err := w.evalIntRow(batch, e.right, r, maxMem, usedMem, peakMem)
+		if err != nil || !lok || !rok {
+			return 0, false, err
+		}
+		return lv / rv, true, nil
 	case cb1b11IntBinary:
 		lv, lok, err := w.evalIntRow(batch, e.left, r, maxMem, usedMem, peakMem)
 		if err != nil {

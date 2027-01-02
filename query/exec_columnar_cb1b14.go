@@ -146,7 +146,7 @@ func (cp *CompiledPlan) compileCB1B14PartGroupByPlan(allowAllShapes bool) (cb1b1
 	if !cp.hasGroupBy || cp.col == nil || len(cp.columnarFields) == 0 || len(cp.groupKeys) == 0 || len(cp.groupKeys) > 4 || len(cp.groupAggs) == 0 {
 		return cb1b14PartPlan{}, false
 	}
-	if len(cp.preProject) != 0 || cp.opts.NullSemantics != NullSemanticsSQL || compiledExprHasDictRangePred(cp.filterExpr) {
+	if len(cp.preProject) != 0 || cp.opts.NullSemantics != NullSemanticsSQL || !cp.canEvalColumnarDictRangePreds(false) {
 		return cb1b14PartPlan{}, false
 	}
 	cachedLayout, err := cp.col.CachedTypedStorageLayout()

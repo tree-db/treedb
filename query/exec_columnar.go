@@ -2719,7 +2719,8 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		}
 		return cp.execColumnarFallbackWithPriorScan(ctx, stats, roaringPriorScanned)
 	}
-	if !compiledExprHasDictRangePred(cp.filterExpr) {
+	var phPriorScanned int64
+	if cp.canEvalColumnarDictRangePreds(true) {
 		if phPlan, ok := cp.compilePairHashCountDistinct(); ok {
 			var phSinkInvoked atomic.Bool
 			phCP := cp
@@ -2732,17 +2733,40 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				}
 				phCP = &cpCopy
 			}
-			rows, used, err := phCP.execColumnarPairHashCountDistinct(ctx, phPlan, workers, maxMem, maxScan, stats)
+			var phStats ExecutionStats
+			if stats != nil {
+				phStats = *stats
+			}
+			rows, used, err := phCP.execColumnarPairHashCountDistinct(ctx, phPlan, workers, maxMem, maxScan, &phStats)
 			if err != nil {
 				if !phSinkInvoked.Load() && errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+					if maxScan > 0 && phStats.RowsExamined > 0 {
+						if phStats.RowsExamined > maxScan {
+							return nil, ErrScanLimitExceeded
+						}
+						return cp.execColumnarFallbackWithPriorScan(ctx, stats, phStats.RowsExamined)
+					}
 					return cp.execColumnarFallback(ctx, stats)
+				}
+				if stats != nil && phSinkInvoked.Load() {
+					*stats = phStats
 				}
 				return nil, err
 			}
 			if used {
+				if stats != nil {
+					*stats = phStats
+				}
 				return rows, nil
 			}
+			phPriorScanned = phStats.RowsExamined
 		}
+	}
+	if maxScan > 0 && phPriorScanned > 0 {
+		if phPriorScanned > maxScan {
+			return nil, ErrScanLimitExceeded
+		}
+		return cp.execColumnarFallbackWithPriorScan(ctx, stats, phPriorScanned)
 	}
 	if rows, used, err := cp.tryExecColumnarDictTopKFreq(ctx, workers, maxMem, maxScan, stats); err != nil || used {
 		return rows, err

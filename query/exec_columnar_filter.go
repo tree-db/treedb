@@ -1117,6 +1117,71 @@ func compiledExprHasDictRangePred(ce *CompiledExpr) bool {
 	return false
 }
 
+// canEvalColumnarDictRangePreds reports whether every string-literal range
+// predicate (<, <=, >, >=) in cp.filterExpr targets a schema-validated string
+// column under SQL null semantics (and when requireDict is true, a dictionary-
+// encoded string column so per-part dictionary LUT evaluation succeeds without
+// triggering a wasted flat-string fallback scan).
+func (cp *CompiledPlan) canEvalColumnarDictRangePreds(requireDict bool) bool {
+	if !compiledExprHasDictRangePred(cp.filterExpr) {
+		return true
+	}
+	if cb1b17ForceDisable.Load() || cp.opts.NullSemantics != NullSemanticsSQL || cp.col == nil || len(cp.columnarFields) == 0 {
+		return false
+	}
+	cachedLayout, err := cp.col.CachedTypedStorageLayout()
+	if err != nil || cachedLayout == nil || !cachedLayout.Layout.Enabled || len(cachedLayout.Layout.Fields) == 0 {
+		return false
+	}
+	nCols := len(cp.columnarFields)
+	var walk func(e *CompiledExpr) bool
+	walk = func(e *CompiledExpr) bool {
+		if e == nil {
+			return true
+		}
+		if e.kind == ExprBinary {
+			if e.binOp == OpAnd {
+				return walk(e.left) && walk(e.right)
+			}
+			switch e.binOp {
+			case OpLt, OpLte, OpGt, OpGte:
+				if e.left != nil && e.right != nil {
+					slot := -1
+					hasFieldStrCmp := false
+					if e.left.kind == ExprFieldRef && e.right.kind == ExprLiteral && e.right.lit.Kind == KindString {
+						hasFieldStrCmp = true
+						if len(e.left.subPath) == 0 {
+							slot = e.left.slotIdx
+						}
+					} else if e.right.kind == ExprFieldRef && e.left.kind == ExprLiteral && e.left.lit.Kind == KindString {
+						hasFieldStrCmp = true
+						if len(e.right.subPath) == 0 {
+							slot = e.right.slotIdx
+						}
+					}
+					if hasFieldStrCmp {
+						if slot < 0 || slot >= nCols {
+							return false
+						}
+						f, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[slot])
+						if !ok && slot < len(cp.projectedFields) {
+							f, ok = cachedLayout.FieldByNameOrPath(cp.projectedFields[slot])
+						}
+						if !ok || f.Owner != collections.TypedStorageOwnerColumnPart || f.ValueType != collections.ColumnStoreValueString {
+							return false
+						}
+						if requireDict && !f.Dictionary {
+							return false
+						}
+					}
+				}
+			}
+		}
+		return true
+	}
+	return walk(cp.filterExpr)
+}
+
 func normalizeZonePredOp(op collections.ColumnZoneOp, neg bool) (collections.ColumnZoneOp, bool) {
 	if !neg {
 		return op, false

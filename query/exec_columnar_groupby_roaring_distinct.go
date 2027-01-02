@@ -193,7 +193,7 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 	if len(cp.groupKeys) > 8 {
 		return roaringCountDistinctPlan{}, false
 	}
-	if compiledExprHasDictRangePred(cp.filterExpr) {
+	if !cp.canEvalColumnarDictRangePreds(false) {
 		return roaringCountDistinctPlan{}, false
 	}
 	// Yield grouped small-domain (< 64) computed COUNT(DISTINCT expr) (e.g. q086)

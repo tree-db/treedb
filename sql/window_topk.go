@@ -1667,24 +1667,67 @@ func (r *cb1b4TopKReducer) flushToSpillStore(
 	store *queryspill.Store,
 	numParts int,
 	partKeyLen, ordKeyLen, payloadLen int,
+	curMem, pkMem *atomic.Int64,
+	maxMem int64,
+	liveBytes int64,
 ) error {
 	if r.rowCount == 0 {
 		return nil
 	}
-	const chunkFlushBytes = 64 << 10
+	chunkFlushBytes := int(64 << 10)
+	if maxMem > 0 && int(maxMem/16) < chunkFlushBytes {
+		chunkFlushBytes = int(maxMem / 16)
+		if chunkFlushBytes < 512 {
+			chunkFlushBytes = 512
+		}
+	}
 	bufs := make([][]byte, numParts)
+	bufCaps := make([]int64, numParts)
 	counts := make([]int, numParts)
+	releaseBuf := func(pIdx int) {
+		if bufCaps[pIdx] > 0 && curMem != nil {
+			curMem.Add(-bufCaps[pIdx])
+		}
+		bufCaps[pIdx] = 0
+		bufs[pIdx] = nil
+		counts[pIdx] = 0
+	}
+	defer func() {
+		for i := range bufs {
+			releaseBuf(i)
+		}
+	}()
 	flushPart := func(pIdx int) error {
 		if counts[pIdx] == 0 {
 			return nil
 		}
-		if err := store.AppendChunk(pIdx, bufs[pIdx], counts[pIdx]); err != nil {
-			return err
-		}
-		bufs[pIdx] = bufs[pIdx][:0]
-		counts[pIdx] = 0
-		return nil
+		err := store.AppendChunk(pIdx, bufs[pIdx], counts[pIdx])
+		releaseBuf(pIdx)
+		return err
 	}
+	evictLargestBuf := func() (bool, error) {
+		victim := -1
+		var best int64
+		for i := range bufs {
+			if counts[i] > 0 && bufCaps[i] > best {
+				best = bufCaps[i]
+				victim = i
+			}
+		}
+		if victim < 0 {
+			return false, nil
+		}
+		return true, flushPart(victim)
+	}
+	// Reserve staging buffer bytes against maxMem excluding liveBytes held by the reducer.
+	stageMax := int64(0)
+	if maxMem > 0 {
+		stageMax = maxMem - liveBytes
+		if stageMax <= 0 {
+			return fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, liveBytes, maxMem)
+		}
+	}
+	var recBuf []byte
 	for i := range r.parts {
 		ph := &r.parts[i]
 		var pIdx int
@@ -1692,22 +1735,69 @@ func (r *cb1b4TopKReducer) flushToSpillStore(
 			pIdx = int(query.HashValueTuple(ph.key) % uint64(numParts))
 		}
 		appendEntry := func(seq uint64, ordKey, pay []query.Value) error {
-			b := bufs[pIdx]
 			var seqBuf [8]byte
 			binary.LittleEndian.PutUint64(seqBuf[:], seq)
-			b = append(b, seqBuf[:]...)
+			recBuf = append(recBuf[:0], seqBuf[:]...)
 			if partKeyLen > 0 {
-				b = cb1b4AppendSpillTuple(b, ph.key)
+				recBuf = cb1b4AppendSpillTuple(recBuf, ph.key)
 			}
 			if ordKeyLen > 0 {
-				b = cb1b4AppendSpillTuple(b, ordKey)
+				recBuf = cb1b4AppendSpillTuple(recBuf, ordKey)
 			}
 			if payloadLen > 0 {
-				b = cb1b4AppendSpillTuple(b, pay)
+				recBuf = cb1b4AppendSpillTuple(recBuf, pay)
 			}
-			bufs[pIdx] = b
+			need := int64(len(bufs[pIdx]) + len(recBuf))
+			if need > bufCaps[pIdx] && counts[pIdx] > 0 && len(bufs[pIdx]) >= chunkFlushBytes {
+				if err := flushPart(pIdx); err != nil {
+					return err
+				}
+				need = int64(len(recBuf))
+			}
+			for need > bufCaps[pIdx] {
+				targetCap := bufCaps[pIdx] * 2
+				if targetCap < need {
+					targetCap = need
+				}
+				if targetCap > int64(chunkFlushBytes) && need <= int64(chunkFlushBytes) {
+					targetCap = int64(chunkFlushBytes)
+				}
+				delta := targetCap - bufCaps[pIdx]
+				if curMem == nil || queryspill.TryReserveAtomicMem(curMem, pkMem, delta, stageMax) {
+					nb := make([]byte, len(bufs[pIdx]), int(targetCap))
+					copy(nb, bufs[pIdx])
+					bufs[pIdx] = nb
+					bufCaps[pIdx] = targetCap
+					break
+				}
+				if targetCap > need {
+					delta = need - bufCaps[pIdx]
+					if queryspill.TryReserveAtomicMem(curMem, pkMem, delta, stageMax) {
+						nb := make([]byte, len(bufs[pIdx]), int(need))
+						copy(nb, bufs[pIdx])
+						bufs[pIdx] = nb
+						bufCaps[pIdx] = need
+						break
+					}
+				}
+				if counts[pIdx] > 0 {
+					if err := flushPart(pIdx); err != nil {
+						return err
+					}
+					need = int64(len(recBuf))
+					continue
+				}
+				evicted, evErr := evictLargestBuf()
+				if evErr != nil {
+					return evErr
+				}
+				if !evicted {
+					return fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, curMem.Load()+liveBytes+delta, maxMem)
+				}
+			}
+			bufs[pIdx] = append(bufs[pIdx], recBuf...)
 			counts[pIdx]++
-			if len(b) >= chunkFlushBytes {
+			if len(bufs[pIdx]) >= chunkFlushBytes {
 				return flushPart(pIdx)
 			}
 			return nil
@@ -2541,7 +2631,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 			queryspill.WithTempDirPrefix("treedb-win-topk-*"),
 			queryspill.WithErrMemoryLimit(query.ErrMemoryLimitExceeded),
 		)
-		if err := red.flushToSpillStore(spillStore, numParts, len(partCEs), len(orderCEs), len(payloadExprs)); err != nil {
+		if err := red.flushToSpillStore(spillStore, numParts, len(partCEs), len(orderCEs), len(payloadExprs), &spillCurMem, &spillPkMem, budgetLimit, red.bytesUsed); err != nil {
 			return err
 		}
 		red.reset()
@@ -2627,7 +2717,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 						return err
 					}
 				} else {
-					if err := red.flushToSpillStore(spillStore, numParts, len(partCEs), len(orderCEs), len(payloadExprs)); err != nil {
+					if err := red.flushToSpillStore(spillStore, numParts, len(partCEs), len(orderCEs), len(payloadExprs), &spillCurMem, &spillPkMem, budgetLimit, red.bytesUsed); err != nil {
 						return err
 					}
 					red.reset()
@@ -2635,8 +2725,8 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 				// Insert the triggering row into the empty mini-reducer, bypassing
 				// miniCap but still enforcing the hard remaining query budget.
 				hardCharge := func(delta int64) error {
-					if ec.budget != nil && ec.budget.limit > 0 && ec.budget.used+spillCurMem.Load()+delta > ec.budget.limit {
-						return fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used+spillCurMem.Load()+delta, ec.budget.limit)
+					if ec.budget != nil && ec.budget.limit > 0 && ec.budget.used+spillCurMem.Load()+red.bytesUsed+delta > ec.budget.limit {
+						return fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used+spillCurMem.Load()+red.bytesUsed+delta, ec.budget.limit)
 					}
 					return nil
 				}
@@ -2731,7 +2821,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 		}
 	} else {
 		// Flush remaining mini-reducer rows, seal, and reduce partition-by-partition.
-		if err := red.flushToSpillStore(spillStore, numParts, len(partCEs), len(orderCEs), len(payloadExprs)); err != nil {
+		if err := red.flushToSpillStore(spillStore, numParts, len(partCEs), len(orderCEs), len(payloadExprs), &spillCurMem, &spillPkMem, budgetLimit, red.bytesUsed); err != nil {
 			return nil, false, err
 		}
 		red.reset()
@@ -2746,6 +2836,12 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 		for p := 0; p < numParts; p++ {
 			if !spillStore.HasSpilled(p) {
 				continue
+			}
+			if ec.budget != nil && ec.budget.limit > 0 {
+				readNeed := int64(spillStore.ReaderBufSize()) + spillStore.PartitionMaxChunkBytes(p)
+				if ec.budget.used+spillCurMem.Load()+readNeed > ec.budget.limit {
+					return nil, false, fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used+spillCurMem.Load()+readNeed, ec.budget.limit)
+				}
 			}
 			partRed.reset()
 			var bucketCharged int64

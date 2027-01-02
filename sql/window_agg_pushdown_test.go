@@ -1145,3 +1145,46 @@ func TestWindowAggPushdown_ProjectionEvaluatedBeforeLimit(t *testing.T) {
 		t.Fatalf("expected CAST error on group excluded by LIMIT 1, got nil")
 	}
 }
+
+// P1 (autoreview PRRT_kwDOWSOVKs7LQjqm): Volatile partition-local window
+// expressions (e.g. LAG(v, 1, nextval(...))) must NOT spill/reorder
+// partitions; they stay in memory in first-seen partition order and fail
+// closed with ErrMemoryLimitExceeded under a tight budget.
+func TestWindowAggPushdown_VolatileLagDisablesPartitionSpill(t *testing.T) {
+	const nRows = 400
+	tbl := newMemTable([]string{"part_key", "val"})
+	for i := 0; i < nRows; i++ {
+		pk := fmt.Sprintf("partition_%03d_%064d", i%200, i%200)
+		tbl.rows = append(tbl.rows, []query.Value{
+			query.StringValue(pk),
+			query.Int64Value(int64(i + 1)),
+		})
+	}
+	lagWE := &WindowExpr{
+		Func: &FuncExpr{
+			Name: "LAG",
+			Args: []Expr{
+				&IdentExpr{Parts: []string{"val"}},
+				&LiteralExpr{Val: query.Int64Value(1)},
+				&FuncExpr{Name: "NEXTVAL", Args: []Expr{&LiteralExpr{Val: query.StringValue("cb1b4_lag_seq")}}},
+			},
+		},
+		Over: &WindowSpec{
+			PartitionBy: []Expr{&IdentExpr{Parts: []string{"part_key"}}},
+		},
+	}
+	var spilled atomic.Int64
+	prevHook := testCB1B4WindowSpillHook.Swap(func() *func(int64, int64) {
+		f := func(b, _ int64) { spilled.Add(b) }
+		return &f
+	}())
+	t.Cleanup(func() { testCB1B4WindowSpillHook.Store(prevHook) })
+
+	_, err := evalSingleWindow(tbl, lagWE, nil, &memBudget{limit: 40 << 10})
+	if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded when volatile LAG skips partition spill, got %v", err)
+	}
+	if spilled.Load() != 0 {
+		t.Fatalf("expected zero spill bytes for volatile LAG window, got %d", spilled.Load())
+	}
+}

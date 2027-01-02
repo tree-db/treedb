@@ -324,7 +324,7 @@ func tryEvalStreamingOuterGroupBy(
 			}
 		}
 		var ok2 bool
-		stage2Spill, ok2 = newStreamStage2Aggregator(ec.ctx, stage2Compiled, ec.params, stage2Budget, emitToOuter)
+		stage2Spill, ok2 = newStreamStage2Aggregator(ec.ctx, stage2Compiled, ec.params, stage2Budget, ec.budget, emitToOuter)
 		if !ok2 {
 			return nil, false, nil
 		}
@@ -1684,12 +1684,14 @@ type streamStage2Entry struct {
 }
 
 type streamStage2Aggregator struct {
-	ctx        context.Context
-	spec       *streamGroupStageSpec
-	budget     int64
-	emit       func([]query.Value) error
-	havingExpr *compiledMemExpr
-	projExprs  []*compiledMemExpr
+	ctx          context.Context
+	spec         *streamGroupStageSpec
+	budget       int64
+	sharedBudget *memBudget
+	sharedCharge int64
+	emit         func([]query.Value) error
+	havingExpr   *compiledMemExpr
+	projExprs    []*compiledMemExpr
 
 	inMem    bool
 	curMem   int64
@@ -1712,6 +1714,7 @@ func newStreamStage2Aggregator(
 	spec *streamGroupStageSpec,
 	params []ParamValue,
 	budget int64,
+	sharedBudget *memBudget,
 	emit func([]query.Value) error,
 ) (*streamStage2Aggregator, bool) {
 	var having *compiledMemExpr
@@ -1744,25 +1747,66 @@ func newStreamStage2Aggregator(
 		}
 	}
 	return &streamStage2Aggregator{
-		ctx:        ctx,
-		spec:       spec,
-		budget:     budget,
-		emit:       emit,
-		havingExpr: having,
-		projExprs:  proj,
-		inMem:      true,
-		buckets:    make(map[uint64][]*streamStage2Entry),
-		keyBuf:     make([]query.Value, len(spec.compiledKeys)),
-		argBuf:     make([]query.Value, len(spec.aggs)),
-		numParts:   numParts,
-		chunkCap:   chunkCap,
+		ctx:          ctx,
+		spec:         spec,
+		budget:       budget,
+		sharedBudget: sharedBudget,
+		emit:         emit,
+		havingExpr:   having,
+		projExprs:    proj,
+		inMem:        true,
+		buckets:      make(map[uint64][]*streamStage2Entry),
+		keyBuf:       make([]query.Value, len(spec.compiledKeys)),
+		argBuf:       make([]query.Value, len(spec.aggs)),
+		numParts:     numParts,
+		chunkCap:     chunkCap,
 	}, true
+}
+
+func (s *streamStage2Aggregator) canFitMem(curMem, delta int64) bool {
+	if delta <= 0 {
+		return true
+	}
+	if s.budget > 0 && curMem+delta > s.budget {
+		return false
+	}
+	if s.sharedBudget != nil && s.sharedBudget.limit > 0 && s.sharedBudget.used+delta > s.sharedBudget.limit {
+		return false
+	}
+	return true
+}
+
+func (s *streamStage2Aggregator) chargeShared(delta int64) {
+	if delta == 0 || s.sharedBudget == nil || s.sharedBudget.limit <= 0 {
+		return
+	}
+	s.sharedBudget.used += delta
+	s.sharedCharge += delta
+}
+
+func (s *streamStage2Aggregator) releaseShared(delta int64) {
+	if delta <= 0 || s.sharedBudget == nil || s.sharedBudget.limit <= 0 {
+		return
+	}
+	if delta > s.sharedCharge {
+		delta = s.sharedCharge
+	}
+	s.sharedBudget.used -= delta
+	s.sharedCharge -= delta
 }
 
 func (s *streamStage2Aggregator) close() {
 	if s.partMem > 0 {
 		s.spillCur.Add(-s.partMem)
+		s.releaseShared(s.partMem)
 		s.partMem = 0
+	}
+	if s.curMem > 0 {
+		s.releaseShared(s.curMem)
+		s.curMem = 0
+	}
+	if s.sharedCharge > 0 {
+		s.releaseShared(s.sharedCharge)
 	}
 	if s.spill != nil {
 		s.spill.Close()
@@ -1822,7 +1866,10 @@ func (s *streamStage2Aggregator) spillToDiskLocked() error {
 	s.inMem = false
 	s.groups = nil
 	s.buckets = nil
-	s.curMem = 0
+	if s.curMem > 0 {
+		s.releaseShared(s.curMem)
+		s.curMem = 0
+	}
 	return nil
 }
 
@@ -1836,6 +1883,11 @@ func (s *streamStage2Aggregator) chargeSpillBuf(delta int64) {
 		if nv <= pk || s.spillPk.CompareAndSwap(pk, nv) {
 			break
 		}
+	}
+	if delta > 0 {
+		s.chargeShared(delta)
+	} else {
+		s.releaseShared(-delta)
 	}
 }
 
@@ -1911,11 +1963,14 @@ func (s *streamStage2Aggregator) add(row []query.Value) error {
 		}
 		if e == nil {
 			need := s.entryBaseBytes(s.keyBuf)
-			if s.budget > 0 && len(s.groups) > 0 && s.curMem+need > s.budget {
-				if err := s.spillToDiskLocked(); err != nil {
-					return err
+			if !s.canFitMem(s.curMem, need) {
+				if s.budget > 0 && len(s.groups) > 0 {
+					if err := s.spillToDiskLocked(); err != nil {
+						return err
+					}
+					return s.spillRawCurrent()
 				}
-				return s.spillRawCurrent()
+				return query.ErrMemoryLimitExceeded
 			}
 			kCopy := make([]query.Value, len(s.keyBuf))
 			for i := range s.keyBuf {
@@ -1927,10 +1982,28 @@ func (s *streamStage2Aggregator) add(row []query.Value) error {
 			}
 			e = &streamStage2Entry{keys: kCopy, accs: accs}
 			s.curMem += need
+			s.chargeShared(need)
 			s.groups = append(s.groups, e)
 			if len(s.keyBuf) > 0 {
 				s.buckets[h] = append(s.buckets[h], e)
 			}
+		}
+		// Pre-check positive MIN/MAX state growth BEFORE mutating e.accs so
+		// spilling never double-applies the current input row.
+		var growth int64
+		for i, ag := range s.spec.aggs {
+			if !ag.star {
+				growth += windowAggGrowthDelta(&e.accs[i], s.argBuf[i])
+			}
+		}
+		if growth > 0 && !s.canFitMem(s.curMem, growth) {
+			if len(s.groups) > 1 && s.budget > 0 {
+				if err := s.spillToDiskLocked(); err != nil {
+					return err
+				}
+				return s.spillRawCurrent()
+			}
+			return query.ErrMemoryLimitExceeded
 		}
 		for i, ag := range s.spec.aggs {
 			if ag.star {
@@ -1939,6 +2012,7 @@ func (s *streamStage2Aggregator) add(row []query.Value) error {
 				if err := addWindowAggOwned(&e.accs[i], s.argBuf[i], func(delta int64) error {
 					if delta > 0 {
 						s.curMem += delta
+						s.chargeShared(delta)
 					}
 					return nil
 				}); err != nil {
@@ -2025,6 +2099,7 @@ func (s *streamStage2Aggregator) finish() error {
 	s.partRecs = nil
 	if s.partMem > 0 {
 		s.spillCur.Add(-s.partMem)
+		s.releaseShared(s.partMem)
 		s.partMem = 0
 	}
 	if err := s.spill.DropWriterBuffers(); err != nil {
@@ -2054,6 +2129,12 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 	buckets := make(map[uint64][]*streamStage2Entry)
 	var groups []*streamStage2Entry
 	var memUsed int64
+	defer func() {
+		if memUsed > 0 {
+			s.releaseShared(memUsed)
+			memUsed = 0
+		}
+	}()
 
 	var subStore *queryspill.Store
 	var subParts int
@@ -2064,6 +2145,7 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 	defer func() {
 		if subBufMem > 0 {
 			s.spillCur.Add(-subBufMem)
+			s.releaseShared(subBufMem)
 			subBufMem = 0
 		}
 		if subStore != nil {
@@ -2127,7 +2209,10 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 		}
 		groups = nil
 		buckets = nil
-		memUsed = 0
+		if memUsed > 0 {
+			s.releaseShared(memUsed)
+			memUsed = 0
+		}
 		splitting = true
 		return nil
 	}
@@ -2137,6 +2222,7 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 	defer func() {
 		if readScratchMem > 0 {
 			s.spillCur.Add(-readScratchMem)
+			s.releaseShared(readScratchMem)
 			readScratchMem = 0
 		}
 	}()
@@ -2217,8 +2303,8 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 			}
 			if e == nil {
 				need := s.entryBaseBytes(keys)
-				if s.budget > 0 && len(groups) > 0 && memUsed+need > s.budget {
-					if depth >= streamOuterSpillMaxDepth {
+				if !s.canFitMem(memUsed, need) {
+					if len(groups) == 0 || depth >= streamOuterSpillMaxDepth {
 						return query.ErrMemoryLimitExceeded
 					}
 					if err := startSubSplit(); err != nil {
@@ -2236,12 +2322,22 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 				}
 				e = &streamStage2Entry{keys: keys, accs: accs}
 				memUsed += need
+				s.chargeShared(need)
 				groups = append(groups, e)
 				if nKeys > 0 {
 					buckets[h] = append(buckets[h], e)
 				}
 			}
 			if tag == streamOuterSpillRecRaw {
+				var growth int64
+				for ai, ag := range s.spec.aggs {
+					if !ag.star {
+						growth += windowAggGrowthDelta(&e.accs[ai], rawArgs[ai])
+					}
+				}
+				if growth > 0 && !s.canFitMem(memUsed, growth) {
+					return query.ErrMemoryLimitExceeded
+				}
 				for ai, ag := range s.spec.aggs {
 					if ag.star {
 						e.accs[ai].count++
@@ -2249,6 +2345,7 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 						if err := addWindowAggOwned(&e.accs[ai], rawArgs[ai], func(delta int64) error {
 							if delta > 0 {
 								memUsed += delta
+								s.chargeShared(delta)
 							}
 							return nil
 						}); err != nil {
@@ -2257,9 +2354,17 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 					}
 				}
 			} else {
+				var growth int64
+				for ai := 0; ai < nAggs; ai++ {
+					growth += mergeWindowAggGrowthDelta(&e.accs[ai], &partAccs[ai])
+				}
+				if growth > 0 && !s.canFitMem(memUsed, growth) {
+					return query.ErrMemoryLimitExceeded
+				}
 				for ai := 0; ai < nAggs; ai++ {
 					if d := mergeWindowAggAcc(&e.accs[ai], &partAccs[ai]); d > 0 {
 						memUsed += d
+						s.chargeShared(d)
 					}
 				}
 			}
@@ -2284,6 +2389,7 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 		subRecs = nil
 		if subBufMem > 0 {
 			s.spillCur.Add(-subBufMem)
+			s.releaseShared(subBufMem)
 			subBufMem = 0
 		}
 		if err := subStore.DropWriterBuffers(); err != nil {
@@ -2314,6 +2420,56 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 		}
 	}
 	return nil
+}
+
+func windowAggGrowthDelta(acc *windowAggAcc, v query.Value) int64 {
+	if acc.star || v.IsNullOrMissing() {
+		return 0
+	}
+	switch acc.op {
+	case "MIN":
+		if !acc.hasMin {
+			return estimateValueBytes(v)
+		}
+		if cmp, ok := query.CompareValues(v, acc.minVal, query.NullSemanticsSQL); ok && cmp < 0 {
+			if d := estimateValueBytes(v) - estimateValueBytes(acc.minVal); d > 0 {
+				return d
+			}
+		}
+	case "MAX":
+		if !acc.hasMax {
+			return estimateValueBytes(v)
+		}
+		if cmp, ok := query.CompareValues(v, acc.maxVal, query.NullSemanticsSQL); ok && cmp > 0 {
+			if d := estimateValueBytes(v) - estimateValueBytes(acc.maxVal); d > 0 {
+				return d
+			}
+		}
+	}
+	return 0
+}
+
+func mergeWindowAggGrowthDelta(dst, src *windowAggAcc) int64 {
+	var added int64
+	if src.hasMin {
+		if !dst.hasMin {
+			added += estimateValueBytes(src.minVal)
+		} else if cmp, ok := query.CompareValues(src.minVal, dst.minVal, query.NullSemanticsSQL); ok && cmp < 0 {
+			if d := estimateValueBytes(src.minVal) - estimateValueBytes(dst.minVal); d > 0 {
+				added += d
+			}
+		}
+	}
+	if src.hasMax {
+		if !dst.hasMax {
+			added += estimateValueBytes(src.maxVal)
+		} else if cmp, ok := query.CompareValues(src.maxVal, dst.maxVal, query.NullSemanticsSQL); ok && cmp > 0 {
+			if d := estimateValueBytes(src.maxVal) - estimateValueBytes(dst.maxVal); d > 0 {
+				added += d
+			}
+		}
+	}
+	return added
 }
 
 func addWindowAggOwned(acc *windowAggAcc, v query.Value, chargeFn func(int64) error) error {

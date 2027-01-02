@@ -1658,6 +1658,9 @@ func (ec *extendedExecCtx) cb1b5EvalCTEScalarAggDirect(
 		alias = sub.From.Name
 	}
 	src := cte.cloneWithAlias(alias, sub.From.Name)
+	src.databaseName = DatabaseNameFromContext(ec.ctx)
+	src.catalogCtx = ec.ctx
+	src.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 	if !aggFn.Star && (aggFn.Name == "MIN" || aggFn.Name == "MAX") && exprHasMixedJSON(aggFn.Args[0], src.isDecodedJSONIdent) {
 		return nil, false, false, nil
 	}

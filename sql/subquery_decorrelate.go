@@ -3355,6 +3355,9 @@ func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, out
 	}
 
 	aliasedOuter := outerTbl.cloneWithAlias(origAlias, origName)
+	aliasedOuter.databaseName = DatabaseNameFromContext(ec.ctx)
+	aliasedOuter.catalogCtx = ec.ctx
+	aliasedOuter.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 	directDomain := cb1b5ExtractDirectOuterDomain(conjs, aliasedOuter.isUUIDColumn)
 	outerDomain, addedCand := ec.cb1b5ExtractMemTableCandidateDomain(outerTbl, aliasedOuter, outerCorrExprs, directDomain)
 	var domainPreds []Expr

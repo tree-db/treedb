@@ -4633,11 +4633,166 @@ func (cp *CompiledPlan) compareTopKGroup(aKeys []Value, aIdx int, bKeys []Value,
 	return 0
 }
 
+func (cp *CompiledPlan) canStreamGroupRows() bool {
+	return cp.opts.GroupRowSink != nil &&
+		cp.opts.MaxResultBytes <= 0 &&
+		len(cp.orderBy) == 0 &&
+		cp.plan.Limit <= 0 &&
+		cp.plan.Offset <= 0
+}
+
+func (cp *CompiledPlan) canStreamGroupRowsNoDistinct() bool {
+	return cp.canStreamGroupRows() && !cp.plan.Distinct
+}
+
+func (cp *CompiledPlan) emitSingleGroupRowToSink(tup []Value, rowArena *ByteArena) error {
+	var vals []Value
+	if len(cp.postProject) > 0 {
+		vals = make([]Value, len(cp.postProject))
+		for pi, pp := range cp.postProject {
+			v, err := pp.expr.Eval(tup, RowMeta{}, rowArena, cp.opts.NullSemantics)
+			rowArena.Reset()
+			if err != nil {
+				return err
+			}
+			vals[pi] = CloneValueOwned(v)
+		}
+	} else {
+		vals = tup
+	}
+	return cp.opts.GroupRowSink(Row{
+		Columns: cp.outputCols,
+		Values:  vals,
+	})
+}
+
+func (cp *CompiledPlan) streamGroupedEntriesToSink(
+	ctx context.Context,
+	totalGroups int,
+	tupleCols int,
+	fillBorrowed func(idx int, dst []Value),
+	materializeOwned func(idx int) []Value,
+	maxMem int64,
+	stats *ExecutionStats,
+) ([]Row, error) {
+	scratch := AcquireExecutorScratch(maxMem)
+	defer scratch.Release()
+
+	var tupScratch []Value
+	if cp.havingExpr != nil {
+		tupScratch = make([]Value, tupleCols)
+	}
+	var distinctSeen map[uint64][][]Value
+	var outMem int64
+	if cp.plan.Distinct {
+		distinctSeen = make(map[uint64][][]Value, min(totalGroups, 256))
+	}
+	for i := 0; i < totalGroups; i++ {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if cp.havingExpr != nil {
+			fillBorrowed(i, tupScratch)
+			ok, err := cp.havingExpr.EvalBool(tupScratch, RowMeta{}, &scratch.RowArena, cp.opts.NullSemantics)
+			scratch.RowArena.Reset()
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+		}
+		tup := materializeOwned(i)
+		var vals []Value
+		var rowBytes int64
+		if len(cp.postProject) > 0 {
+			vals = make([]Value, len(cp.postProject))
+			for pi, pp := range cp.postProject {
+				v, err := pp.expr.Eval(tup, RowMeta{}, &scratch.RowArena, cp.opts.NullSemantics)
+				scratch.RowArena.Reset()
+				if err != nil {
+					return nil, err
+				}
+				vals[pi] = CloneValueOwned(v)
+				if cp.plan.Distinct {
+					rowBytes += ValueApproxBytes(vals[pi])
+				}
+			}
+		} else {
+			vals = tup
+			if cp.plan.Distinct {
+				for vi := range vals {
+					rowBytes += ValueApproxBytes(vals[vi])
+				}
+			}
+		}
+		if cp.plan.Distinct {
+			h := HashValueTuple(vals)
+			dup := false
+			for _, prev := range distinctSeen[h] {
+				if len(prev) == len(vals) {
+					same := true
+					for vi := range vals {
+						if !ValuesEqualForGroup(prev[vi], vals[vi], cp.opts.NullSemantics) {
+							same = false
+							break
+						}
+					}
+					if same {
+						dup = true
+						break
+					}
+				}
+			}
+			if dup {
+				continue
+			}
+			rowBytes += 32
+			outMem += rowBytes
+			if maxMem > 0 && outMem > maxMem {
+				return nil, ErrMemoryLimitExceeded
+			}
+			distinctSeen[h] = append(distinctSeen[h], vals)
+			sinkVals := make([]Value, len(vals))
+			for vi := range vals {
+				sinkVals[vi] = CloneValueOwned(vals[vi])
+			}
+			if err := cp.opts.GroupRowSink(Row{Columns: cp.outputCols, Values: sinkVals}); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err := cp.opts.GroupRowSink(Row{Columns: cp.outputCols, Values: vals}); err != nil {
+			return nil, err
+		}
+	}
+	if stats != nil && outMem > stats.MemoryBytesUsed {
+		stats.MemoryBytesUsed = outMem
+	}
+	return nil, nil
+}
+
 // finalizeGroupedTable avoids materializing all group tuples when LIMIT (with
 // or without ORDER BY) selects a small subset of a large group table.
 func (cp *CompiledPlan) finalizeGroupedTable(ctx context.Context, tbl *arenaGroupTable, stats *ExecutionStats) ([]Row, error) {
 	n := len(tbl.entries)
-	if n == 0 || cp.plan.Distinct || cp.plan.Limit <= 0 {
+	if n == 0 {
+		return cp.finalizeGroupedTuples(ctx, tbl.Finalize(), stats)
+	}
+	if cp.canStreamGroupRows() {
+		return cp.streamGroupedEntriesToSink(
+			ctx,
+			n,
+			tbl.keyCount+len(tbl.aggSpecs),
+			tbl.fillEntryBorrowed,
+			tbl.materializeEntryOwned,
+			cp.opts.effectiveMaxMemoryBytes(),
+			stats,
+		)
+	}
+	if cp.plan.Distinct || cp.plan.Limit <= 0 {
 		return cp.finalizeGroupedTuples(ctx, tbl.Finalize(), stats)
 	}
 	offset := cp.plan.Offset
@@ -4733,7 +4888,7 @@ func (cp *CompiledPlan) finalizeGroupedTable(ctx context.Context, tbl *arenaGrou
 
 			if len(h) < keep {
 				owned := make([]Value, len(cp.orderBy))
-				entryBytes := int64(len(owned)) * valueElemSize
+				var entryBytes int64
 				for oi := range owned {
 					owned[oi] = CloneValueOwned(keyScratch[oi])
 					entryBytes += ValueApproxBytes(owned[oi])
@@ -4826,7 +4981,7 @@ func (cp *CompiledPlan) finalizeGroupedTuples(ctx context.Context, tuples [][]Va
 				}
 			}
 			k := make([]Value, len(cp.orderBy))
-			rowBytes := int64(len(cp.orderBy)) * valueElemSize
+			var rowBytes int64
 			for oi, ob := range cp.orderBy {
 				v, err := ob.expr.Eval(tup, RowMeta{}, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
@@ -4885,7 +5040,11 @@ func (cp *CompiledPlan) emitGroupedRows(ctx context.Context, filtered [][]Value,
 	defer scratch.Release()
 
 	// Apply PostProject (or emit group tuple directly) and optional Distinct.
-	rows := make([]Row, 0, len(filtered))
+	useSink := cp.canStreamGroupRows()
+	var rows []Row
+	if !useSink {
+		rows = make([]Row, 0, len(filtered))
+	}
 	var distinctSeen map[uint64][][]Value
 	var outMem int64
 	if cp.plan.Distinct {
@@ -4901,7 +5060,6 @@ func (cp *CompiledPlan) emitGroupedRows(ctx context.Context, filtered [][]Value,
 		var rowBytes int64
 		if len(cp.postProject) > 0 {
 			vals = make([]Value, len(cp.postProject))
-			rowBytes = int64(len(vals)) * valueElemSize
 			for pi, pp := range cp.postProject {
 				v, err := pp.expr.Eval(tup, RowMeta{}, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
@@ -4913,7 +5071,6 @@ func (cp *CompiledPlan) emitGroupedRows(ctx context.Context, filtered [][]Value,
 			}
 		} else {
 			vals = tup
-			rowBytes = int64(len(vals)) * valueElemSize
 			for vi := range vals {
 				rowBytes += ValueApproxBytes(vals[vi])
 			}
@@ -4940,11 +5097,31 @@ func (cp *CompiledPlan) emitGroupedRows(ctx context.Context, filtered [][]Value,
 				continue
 			}
 			rowBytes += 32
+			outMem += rowBytes
+			if maxMem > 0 && outMem > maxMem {
+				return nil, ErrMemoryLimitExceeded
+			}
 			distinctSeen[h] = append(distinctSeen[h], vals)
-		}
-		outMem += rowBytes
-		if maxMem > 0 && outMem > maxMem {
-			return nil, ErrMemoryLimitExceeded
+			if useSink {
+				sinkVals := make([]Value, len(vals))
+				for vi := range vals {
+					sinkVals[vi] = CloneValueOwned(vals[vi])
+				}
+				if err := cp.opts.GroupRowSink(Row{Columns: cp.outputCols, Values: sinkVals}); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		} else if useSink {
+			if err := cp.opts.GroupRowSink(Row{Columns: cp.outputCols, Values: vals}); err != nil {
+				return nil, err
+			}
+			continue
+		} else {
+			outMem += rowBytes
+			if maxMem > 0 && outMem > maxMem {
+				return nil, ErrMemoryLimitExceeded
+			}
 		}
 		rows = append(rows, Row{
 			Columns: cp.outputCols,
@@ -4953,6 +5130,9 @@ func (cp *CompiledPlan) emitGroupedRows(ctx context.Context, filtered [][]Value,
 	}
 	if stats != nil && outMem > stats.MemoryBytesUsed {
 		stats.MemoryBytesUsed = outMem
+	}
+	if useSink {
+		return nil, nil
 	}
 	if cp.plan.Distinct {
 		if cp.plan.Offset > 0 {

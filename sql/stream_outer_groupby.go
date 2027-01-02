@@ -867,6 +867,47 @@ func (c *compiledStreamProjStage) eval(row []query.Value) ([]query.Value, bool, 
 	return out, true, nil
 }
 
+func applyStreamExprColumnMeta(dst *memTable, colIdx int, expr Expr, ce *compiledMemExpr, src *memTable) {
+	if ce != nil && ce.slotOnly {
+		slot := ce.slotIdx
+		if slot < len(src.scalarTypes) {
+			setMemScalarType(&dst.scalarTypes, colIdx, src.scalarTypes[slot])
+		}
+		if src.isPopulateCol(slot) {
+			markAsPGArrayCol(&dst.populateCols, colIdx)
+		}
+		if src.isJSONB(slot) {
+			markAsPGArrayCol(&dst.asJSONBCols, colIdx)
+		}
+		if src.isDecodedJSON(slot) {
+			markAsPGArrayCol(&dst.decodedJSONCols, colIdx)
+		}
+		if src.isDocBackedCol(slot) {
+			markAsPGArrayCol(&dst.docBackedCols, colIdx)
+		}
+		if src.isPGArray(slot) {
+			markAsPGArrayCol(&dst.asPGArrayCols, colIdx)
+		}
+	} else {
+		t := InferExprType(expr, src.exprTypeScope())
+		setMemScalarType(&dst.scalarTypes, colIdx, sqlTypeToMemScalarString(t))
+		if t.IsJSONScalar() {
+			markAsPGArrayCol(&dst.asJSONBCols, colIdx)
+		}
+		if exprHasMixedJSON(expr, src.isDecodedJSONIdent) {
+			markAsPGArrayCol(&dst.asJSONBCols, colIdx)
+		} else if exprIsJSON(expr, src.isDecodedJSONIdent) {
+			markAsPGArrayCol(&dst.decodedJSONCols, colIdx)
+		}
+	}
+	if exprProducesPGArray(expr, func(id *IdentExpr) bool {
+		slot, subPath, ok := src.resolveIdent(id)
+		return ok && subPath == "" && src.isPGArray(slot)
+	}) {
+		markAsPGArrayCol(&dst.asPGArrayCols, colIdx)
+	}
+}
+
 func compileStreamProjStages(stages []streamProjStage, inSchema *memTable, params []ParamValue) ([]compiledStreamProjStage, *memTable, bool) {
 	cur := inSchema
 	out := make([]compiledStreamProjStage, len(stages))
@@ -883,13 +924,13 @@ func compileStreamProjStages(stages []streamProjStage, inSchema *memTable, param
 		cols := make([]string, len(st.items))
 		cs.exprs = make([]*compiledMemExpr, len(st.items))
 		nameTbl := newMemTable(nil)
-		scope := stageSrc.exprTypeScope()
-		var scalarTypes []string
-		var asPGArrayCols []bool
 		for j, item := range st.items {
 			ce, err := compileMemExpr(item.Expr, stageSrc, params)
 			if err != nil {
 				return nil, nil, false
+			}
+			if !ce.slotOnly && exprHasMixedJSON(item.Expr, stageSrc.isDecodedJSONIdent) {
+				ce = compileMixedJSONNormalizedExpr(item.Expr, stageSrc, params)
 			}
 			cs.exprs[j] = ce
 			if len(st.outCol) == len(st.items) {
@@ -899,21 +940,14 @@ func compileStreamProjStages(stages []streamProjStage, inSchema *memTable, param
 			} else {
 				cols[j] = nameTbl.defaultProjectionName(item.Expr, fmt.Sprintf("col%d", j))
 			}
-			t := InferExprType(item.Expr, scope)
-			setMemScalarType(&scalarTypes, j, sqlTypeToMemScalarString(t))
-			if exprProducesPGArray(item.Expr, func(id *IdentExpr) bool {
-				slot, subPath, ok := stageSrc.resolveIdent(id)
-				return ok && subPath == "" && stageSrc.isPGArray(slot)
-			}) {
-				markAsPGArrayCol(&asPGArrayCols, j)
-			}
 		}
 		next := newMemTable(cols)
 		next.databaseName = cur.databaseName
 		next.catalogCtx = cur.catalogCtx
 		next.sessionLookup = cur.sessionLookup
-		next.scalarTypes = scalarTypes
-		next.asPGArrayCols = asPGArrayCols
+		for j, item := range st.items {
+			applyStreamExprColumnMeta(next, j, item.Expr, cs.exprs[j], stageSrc)
+		}
 		if len(st.outCol) != len(st.items) && st.stmt != nil {
 			next = normalizeDerivedMemTable(next, st.stmt)
 		}
@@ -1317,6 +1351,9 @@ func compileStreamGroupStage(spec *streamGroupStageSpec, src *memTable, params [
 		if err != nil {
 			return nil, false
 		}
+		if !ck.slotOnly && exprHasMixedJSON(ge, src.isDecodedJSONIdent) {
+			ck = compileMixedJSONNormalizedExpr(ge, src, params)
+		}
 		out.compiledKeys[i] = ck
 	}
 	out.compiledArgs = make([]*compiledMemExpr, len(out.aggs))
@@ -1328,10 +1365,15 @@ func compileStreamGroupStage(spec *streamGroupStageSpec, src *memTable, params [
 		if err != nil {
 			return nil, false
 		}
+		if (a.op == "MIN" || a.op == "MAX") && exprHasMixedJSON(a.argExpr, src.isDecodedJSONIdent) {
+			ca = compileMixedJSONNormalizedExpr(a.argExpr, src, params)
+		}
 		out.compiledArgs[i] = ca
 	}
 
-	// Build schema for synthetic post-group memTable.
+	// Build schema for synthetic post-group memTable (preserving JSON/JSONB,
+	// doc-backed, populate, scalar type, and PG array provenance flags to match
+	// execMemGroupBy in sql/subquery.go).
 	out.grpTblCols = make([]string, 0, len(out.groupKeyAlias)+len(out.aggs))
 	out.grpTblCols = append(out.grpTblCols, out.groupKeyAlias...)
 	for _, a := range out.aggs {
@@ -1347,17 +1389,31 @@ func compileStreamGroupStage(spec *streamGroupStageSpec, src *memTable, params [
 		return ok && subPath == "" && src.isPGArray(slot)
 	}
 	for i, ge := range out.groupKeyExprs {
-		t := InferExprType(ge, srcScope)
-		setMemScalarType(&grpSchema.scalarTypes, i, sqlTypeToMemScalarString(t))
-		if exprProducesPGArray(ge, srcIsPGArray) {
-			markAsPGArrayCol(&grpSchema.asPGArrayCols, i)
-		}
+		applyStreamExprColumnMeta(grpSchema, i, ge, out.compiledKeys[i], src)
 	}
 	for i, a := range out.aggs {
 		t := InferExprType(a.fn, srcScope)
-		setMemScalarType(&grpSchema.scalarTypes, len(out.groupKeyExprs)+i, sqlTypeToMemScalarString(t))
+		if !t.IsJSONScalar() && !t.IsJSONArray() && t.Kind == SQLTypeUnknown && a.fn != nil && len(a.fn.Args) == 1 {
+			if a.op == "MIN" || a.op == "MAX" {
+				if shape := classifyJSONBBuildValShape(a.fn.Args[0], srcScope, src.lookupColumnType); shape.typ.IsJSONScalar() || shape.typ.IsJSONArray() {
+					t = shape.typ
+				}
+			}
+		}
+		colIdx := len(out.groupKeyExprs) + i
+		setMemScalarType(&grpSchema.scalarTypes, colIdx, sqlTypeToMemScalarString(t))
+		if t.IsJSONScalar() {
+			markAsPGArrayCol(&grpSchema.asJSONBCols, colIdx)
+		}
+		if (a.op == "MIN" || a.op == "MAX") && a.fn != nil && len(a.fn.Args) == 1 {
+			if exprHasMixedJSON(a.fn.Args[0], src.isDecodedJSONIdent) {
+				markAsPGArrayCol(&grpSchema.asJSONBCols, colIdx)
+			} else if exprIsJSON(a.fn.Args[0], src.isDecodedJSONIdent) {
+				markAsPGArrayCol(&grpSchema.decodedJSONCols, colIdx)
+			}
+		}
 		if exprProducesPGArray(a.fn, srcIsPGArray) {
-			markAsPGArrayCol(&grpSchema.asPGArrayCols, len(out.groupKeyExprs)+i)
+			markAsPGArrayCol(&grpSchema.asPGArrayCols, colIdx)
 		}
 	}
 	out.grpTblSchema = grpSchema
@@ -1370,17 +1426,14 @@ func (s *streamGroupStageSpec) outSchema() *memTable {
 	out.databaseName = s.srcSchema.databaseName
 	out.catalogCtx = s.srcSchema.catalogCtx
 	out.sessionLookup = s.srcSchema.sessionLookup
-	scope := s.grpTblSchema.exprTypeScope()
-	grpIsPGArray := func(id *IdentExpr) bool {
-		slot, subPath, ok := s.grpTblSchema.resolveIdent(id)
-		return ok && subPath == "" && s.grpTblSchema.isPGArray(slot)
-	}
 	for i, si := range s.selectItems {
-		t := InferExprType(si.Expr, scope)
-		setMemScalarType(&out.scalarTypes, i, sqlTypeToMemScalarString(t))
-		if exprProducesPGArray(si.Expr, grpIsPGArray) {
-			markAsPGArrayCol(&out.asPGArrayCols, i)
+		var ce *compiledMemExpr
+		if id, ok := si.Expr.(*IdentExpr); ok {
+			if slot, subPath, found := s.grpTblSchema.resolveIdent(id); found && subPath == "" {
+				ce = &compiledMemExpr{slotOnly: true, slotIdx: slot}
+			}
 		}
+		applyStreamExprColumnMeta(out, i, si.Expr, ce, s.grpTblSchema)
 	}
 	if !s.hasExplicitCTECols && s.stmt != nil {
 		out = normalizeDerivedMemTable(out, s.stmt)

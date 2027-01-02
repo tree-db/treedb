@@ -2721,16 +2721,25 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 		ctePartPlan := inferCTEPartitionHints(stmt)
 		for cteIdx, cte := range stmt.With {
 			if !zeroRowMode && outer == nil && tryDeferGroupByCTEForWindowTopKHook != nil && !ec.stmtTreeReferencesSpilledCTE(cte.Query) {
-				if deferredCTEs == nil {
-					deferredCTEs = make(map[string]*CTEDef)
+				refsStreamDeferred := false
+				for defName := range streamDeferred {
+					if countCTERefsInSelect(cte.Query, defName) != 0 {
+						refsStreamDeferred = true
+						break
+					}
 				}
-				deferCTE, dErr := tryDeferGroupByCTEForWindowTopKHook(ec, stmt, cteIdx, deferredCTEs)
-				if dErr != nil {
-					return nil, dErr
-				}
-				if deferCTE {
-					deferredCTEs[cte.Name] = cte
-					continue
+				if !refsStreamDeferred {
+					if deferredCTEs == nil {
+						deferredCTEs = make(map[string]*CTEDef)
+					}
+					deferCTE, dErr := tryDeferGroupByCTEForWindowTopKHook(ec, stmt, cteIdx, deferredCTEs)
+					if dErr != nil {
+						return nil, dErr
+					}
+					if deferCTE {
+						deferredCTEs[cte.Name] = cte
+						continue
+					}
 				}
 			}
 			if !ec.stmtTreeReferencesSpilledCTE(cte.Query) && tryDeferStreamCTE(ec, stmt, outer, zeroRowMode, cteIdx, streamDeferred) {

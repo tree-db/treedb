@@ -1462,6 +1462,13 @@ func (r *cb1b4TopKReducer) add(
 			return nil
 		}
 		if len(ph.rnItems) < r.maxRN {
+			// Charge before cloning so an oversized candidate cannot allocate past budget.
+			delta := r.entryBase + r.entryExtraBytes(ordKey, payload)
+			if charge != nil {
+				if err := charge(delta); err != nil {
+					return err
+				}
+			}
 			var ownedOrd, ownedPay []query.Value
 			if r.hasOrder {
 				if r.clonePay {
@@ -1476,12 +1483,6 @@ func (r *cb1b4TopKReducer) add(
 					ownedPay = cb1b4CloneTuple(payload)
 				} else {
 					ownedPay = payload
-				}
-			}
-			delta := r.entryBase + r.entryExtraBytes(ownedOrd, ownedPay)
-			if charge != nil {
-				if err := charge(delta); err != nil {
-					return err
 				}
 			}
 			r.bytesUsed += delta
@@ -2631,8 +2632,15 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 					}
 					red.reset()
 				}
-				// Insert the triggering row into the empty mini-reducer (bypassing miniCap if single row is huge).
-				if err := red.add(partBuf, ordBuf, seq, payBuf, nil, nil); err != nil {
+				// Insert the triggering row into the empty mini-reducer, bypassing
+				// miniCap but still enforcing the hard remaining query budget.
+				hardCharge := func(delta int64) error {
+					if ec.budget != nil && ec.budget.limit > 0 && ec.budget.used+spillCurMem.Load()+delta > ec.budget.limit {
+						return fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used+spillCurMem.Load()+delta, ec.budget.limit)
+					}
+					return nil
+				}
+				if err := red.add(partBuf, ordBuf, seq, payBuf, hardCharge, nil); err != nil {
 					return err
 				}
 				continue

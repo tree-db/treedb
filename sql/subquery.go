@@ -8036,6 +8036,18 @@ func (ec *extendedExecCtx) resolveInnerScope(sub *SelectStmt, outer *outerScope,
 }
 
 func (ec *extendedExecCtx) resolveInnerScopeWithUnnest(sub *SelectStmt, outer *outerScope, scopeCTEs map[string]*memTable, includeUnnest bool, unnestPathExpr Expr) (map[string]bool, map[string]bool, error) {
+	if len(ec.spilledCTEs) > 0 {
+		merged := make(map[string]*memTable, len(scopeCTEs)+len(ec.spilledCTEs))
+		for k, rel := range ec.spilledCTEs {
+			if rel != nil && rel.schema != nil {
+				merged[k] = rel.schema
+			}
+		}
+		for k, v := range scopeCTEs {
+			merged[k] = v
+		}
+		scopeCTEs = merged
+	}
 	innerAliases, innerCols := collectInnerScopeWithUnnest(sub, ec.mgr, scopeCTEs, includeUnnest)
 	if innerCols != nil {
 		return innerAliases, innerCols, nil

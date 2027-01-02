@@ -1398,4 +1398,19 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 			t.Fatalf("expected budget.used == 0 after acc.reset(), got %d", ec.budget.used)
 		}
 	})
+
+	// treedb-autoreview P1: speculative physical join must not evaluate nested
+	// nextval() side effects twice when falling back on a non-equality join.
+	t.Run("speculative_physical_join_no_double_nested_nextval", func(t *testing.T) {
+		q := `SELECT COUNT(*) AS cnt
+			FROM hits h
+			INNER JOIN (
+				SELECT v FROM (SELECT nextval('cb1b6_vol_seq') AS v) inner_s
+			) d ON h.RegionID > d.v`
+		_ = cb1b6QueryRows(t, tightDB, q)
+		cur := cb1b6QueryRows(t, refDB, `SELECT nextval('cb1b6_vol_seq')`)
+		if len(cur) != 1 || cur[0][0] != int64(2) {
+			t.Fatalf("expected nextval() to have executed exactly once during non-equality join (next=2), got %v", cur)
+		}
+	})
 }

@@ -2936,6 +2936,9 @@ func (g *streamingJoinGroupAcc) addRow(row []query.Value) error {
 			if v.IsNullOrMissing() {
 				continue
 			}
+			if gs.distinctSets[i] == nil {
+				gs.distinctSets[i] = make(map[uint64][]query.Value)
+			}
 			h := query.HashValue(v)
 			dup := false
 			for _, prev := range gs.distinctSets[i][h] {
@@ -3052,7 +3055,7 @@ func (g *streamingJoinGroupAcc) flushPartitionDistinctKeys() {
 			if !ok || gs.distinctSets[i] == nil {
 				continue
 			}
-			clear(gs.distinctSets[i])
+			gs.distinctSets[i] = nil
 			if gs.distinctMem[i] > 0 {
 				g.ec.budget.releaseBytes(gs.distinctMem[i])
 				g.groupMemBytes -= gs.distinctMem[i]
@@ -5273,12 +5276,36 @@ func selectHasVolatileExprs(stmt *SelectStmt) bool {
 	if stmt == nil {
 		return false
 	}
+	for _, cte := range stmt.With {
+		if selectHasVolatileExprs(cte.Query) {
+			return true
+		}
+	}
 	if stmt.From.TableFunc != nil || (stmt.Join != nil && stmt.Join.TableFunc != nil) {
+		return true
+	}
+	if stmt.From.Subquery != nil && selectHasVolatileExprs(stmt.From.Subquery) {
+		return true
+	}
+	if stmt.Join != nil && stmt.Join.Subquery != nil && selectHasVolatileExprs(stmt.Join.Subquery) {
 		return true
 	}
 	for _, ej := range stmt.ExtraJoins {
 		if ej.TableFunc != nil {
 			return true
+		}
+		if ej.Subquery != nil && selectHasVolatileExprs(ej.Subquery) {
+			return true
+		}
+	}
+	if stmt.recursive != nil && selectHasVolatileExprs(stmt.recursive.term) {
+		return true
+	}
+	if stmt.setOp != nil {
+		for _, br := range stmt.setOp.branches {
+			if selectHasVolatileExprs(br.rhs) {
+				return true
+			}
 		}
 	}
 	found := false
@@ -5296,6 +5323,12 @@ func selectHasVolatileExprs(stmt *SelectStmt) bool {
 			for _, a := range n.Args {
 				walk(a)
 			}
+			for _, ob := range n.OrderBy {
+				walk(ob.Expr)
+			}
+			for _, ob := range n.WithinGroup {
+				walk(ob.Expr)
+			}
 		case *WindowExpr:
 			if n.Func != nil {
 				walk(n.Func)
@@ -5306,6 +5339,10 @@ func selectHasVolatileExprs(stmt *SelectStmt) bool {
 				}
 				for _, ob := range n.Over.OrderBy {
 					walk(ob.Expr)
+				}
+				if n.Over.Frame != nil {
+					walk(n.Over.Frame.Start.Offset)
+					walk(n.Over.Frame.End.Offset)
 				}
 			}
 		case *SubqueryExpr:
@@ -5340,6 +5377,8 @@ func selectHasVolatileExprs(stmt *SelectStmt) bool {
 			walk(n.Pattern)
 		case *CastExpr:
 			walk(n.Expr)
+		case *arrayToStringCastExpr:
+			walk(n.Expr)
 		case *CaseExpr:
 			walk(n.Operand)
 			walk(n.Else)
@@ -5360,6 +5399,8 @@ func selectHasVolatileExprs(stmt *SelectStmt) bool {
 	}
 	walk(stmt.Where)
 	walk(stmt.Having)
+	walk(stmt.Limit)
+	walk(stmt.Offset)
 	if stmt.Join != nil {
 		walk(stmt.Join.OnExpr)
 	}
@@ -5376,6 +5417,11 @@ func selectHasVolatileExprs(stmt *SelectStmt) bool {
 	}
 	for _, ob := range stmt.OrderBy {
 		walk(ob.Expr)
+	}
+	for _, row := range stmt.Values {
+		for _, cell := range row {
+			walk(cell)
+		}
 	}
 	return found
 }
@@ -5839,7 +5885,7 @@ func (ec *extendedExecCtx) resolveJoinSpillSource(
 		len(sub.GroupBy) == 0 && sub.Having == nil && len(sub.OrderBy) == 0 && sub.Limit == nil && sub.Offset == nil &&
 		!sub.Distinct && sub.setOp == nil && len(sub.With) == 0 && sub.Unnest == nil && sub.Locking == nil &&
 		sub.Values == nil && sub.recursive == nil &&
-		!selectHasWindowExprs(sub) && !selectHasSubqueryExprs(sub) && !selectHasAdvisoryLocks(sub) {
+		!selectHasWindowExprs(sub) && !selectHasSubqueryExprs(sub) && !selectHasAdvisoryLocks(sub) && !selectHasVolatileExprs(sub) {
 		if srcRel := ec.activeSpilledCTE(sub.From.Name); srcRel != nil {
 			for _, item := range sub.Select {
 				if item.Star || item.Expr == nil || containsNonWindowAggregate(item.Expr) {
@@ -5850,6 +5896,11 @@ func (ec *extendedExecCtx) resolveJoinSpillSource(
 			aliasedSrc.databaseName = DatabaseNameFromContext(ec.ctx)
 			aliasedSrc.catalogCtx = ec.ctx
 			aliasedSrc.sessionLookup = SessionParamLookupFromContext(ec.ctx)
+			for _, item := range sub.Select {
+				if exprHasMixedJSON(item.Expr, aliasedSrc.isDecodedJSONIdent) {
+					return nil, nil, false, nil
+				}
+			}
 			var whereCE *compiledMemExpr
 			if sub.Where != nil {
 				whereCE, err = compileMemExpr(sub.Where, aliasedSrc, ec.params)

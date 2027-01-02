@@ -961,8 +961,9 @@ func (ec *extendedExecCtx) materializeSpilledCTE(rel *spilledCTERel, alias, tabl
 // --- CTE Co-Partition Hint Discovery ---
 
 type ctePartitionPlan struct {
-	partCol  map[string]string // cteName -> preferred partition column name
-	refCount map[string]int    // cteName -> reference count across statement
+	partCol                map[string]string // cteName -> preferred partition column name
+	refCount               map[string]int    // cteName -> reference count across statement
+	hasJoinOrSetOpOrExists bool              // true when statement contains a JOIN, set-op, or EXISTS
 }
 
 func inferCTEPartitionHints(stmt *SelectStmt) ctePartitionPlan {
@@ -1025,6 +1026,7 @@ func inferCTEPartitionHints(stmt *SelectStmt) ctePartitionPlan {
 		}
 		switch n := e.(type) {
 		case *ExistsExpr:
+			plan.hasJoinOrSetOpOrExists = true
 			if n.Query != nil {
 				// Detect correlated equijoin predicate inside EXISTS/NOT EXISTS (e.g., q098).
 				if n.Query.From.Subquery == nil && cteSet[n.Query.From.Name] && n.Query.Where != nil {
@@ -1111,6 +1113,7 @@ func inferCTEPartitionHints(stmt *SelectStmt) ctePartitionPlan {
 			return
 		}
 		if s.setOp != nil {
+			plan.hasJoinOrSetOpOrExists = true
 			// For SELECT ip FROM early EXCEPT SELECT ip FROM late (q022), partition both on col 0.
 			collectBranchHint := func(br *SelectStmt) {
 				if br != nil && br.From.Subquery == nil && cteSet[br.From.Name] && len(br.Select) > 0 && !br.Select[0].Star {
@@ -1157,6 +1160,9 @@ func inferCTEPartitionHints(stmt *SelectStmt) ctePartitionPlan {
 		}
 
 		// Record equijoin key hints for any CTE participating in a join.
+		if len(joins) > 0 {
+			plan.hasJoinOrSetOpOrExists = true
+		}
 		for _, j := range joins {
 			var pairs []joinEquiKeyPair
 			if j.OnExpr == nil {
@@ -1672,10 +1678,16 @@ func (ec *extendedExecCtx) tryEvalSpillableCTE(
 		}
 	}
 
-	// Shape C2: Single-spilled-CTE GROUP BY partitioned on its key (e.g., q014 stats over per_min).
+	// Shape C2: Single-spilled-CTE GROUP BY partitioned on its join/anti-join key
+	// (e.g., q014 stats over per_min). Linear non-join multi-stage CTE aggregate
+	// chains (e.g., q039) are owned by streaming outer GROUP BY (#2504), so only
+	// activate Shape C2 when either the source or derived CTE carries a join/setop
+	// partition hint.
 	if cte.Query.Join == nil && len(cte.Query.ExtraJoins) == 0 && cte.Query.From.Subquery == nil && cte.Query.From.TableFunc == nil {
-		if srcRel := ec.activeSpilledCTE(cte.Query.From.Name); srcRel != nil {
-			return ec.tryEvalGroupByOverSpilledCTE(cte.Query, cte.Name, cte.Columns, srcRel, partHint)
+		if plan.hasJoinOrSetOpOrExists && (partHint != "" || plan.partCol[cte.Query.From.Name] != "") {
+			if srcRel := ec.activeSpilledCTE(cte.Query.From.Name); srcRel != nil {
+				return ec.tryEvalGroupByOverSpilledCTE(cte.Query, cte.Name, cte.Columns, srcRel, partHint)
+			}
 		}
 	}
 
@@ -3980,6 +3992,13 @@ func (ec *extendedExecCtx) tryExecSpilledCTENotExists(stmt *SelectStmt, rnHint *
 		if exprHasAnySubquery(c) || exprHasAdvisoryLockFunc(c) || exprHasWindow(c) || containsNonWindowAggregate(c) || selectHasVolatileExprs(&SelectStmt{Where: c}) {
 			return nil, false, nil
 		}
+		// If a pre-EXISTS conjunct can evaluate to UNKNOWN (NULL), SQL AND
+		// short-circuits only on FALSE — not UNKNOWN — so a fallible post-EXISTS
+		// conjunct could still raise an error. Require postOuterConjs to be
+		// infallible whenever preOuterConjs is non-empty.
+		if len(preOuterConjs) > 0 && !exprIsInfallibleNoSideEffects(c) {
+			return nil, false, nil
+		}
 	}
 
 	sub := ex.Query
@@ -4434,6 +4453,12 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 			addDeclaredPhysCol(f.Name)
 		}
 	}
+	// Include synthetic physical columns (_id, _doc) that the standard table
+	// loader exposes when requested, so an unqualified _id/_doc on a left
+	// physical table triggers fallback instead of silently binding to the right
+	// build side.
+	addDeclaredPhysCol("_id")
+	addDeclaredPhysCol("_doc")
 	if len(colByExact) == 0 {
 		return nil, false, nil
 	}
@@ -4704,6 +4729,12 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 			for _, a := range n.Args {
 				walkIdentRefs(a)
 			}
+			for _, ob := range n.OrderBy {
+				walkIdentRefs(ob.Expr)
+			}
+			for _, ob := range n.WithinGroup {
+				walkIdentRefs(ob.Expr)
+			}
 		case *WindowExpr:
 			walkIdentRefs(n.Func)
 			if n.Over != nil {
@@ -4712,6 +4743,10 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 				}
 				for _, ob := range n.Over.OrderBy {
 					walkIdentRefs(ob.Expr)
+				}
+				if n.Over.Frame != nil {
+					walkIdentRefs(n.Over.Frame.Start.Offset)
+					walkIdentRefs(n.Over.Frame.End.Offset)
 				}
 			}
 		default:

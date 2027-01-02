@@ -1220,9 +1220,13 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 				       MAX(EventTime) AS t1
 				FROM hits
 				GROUP BY UserID
+			),
+			u AS (
+				SELECT DISTINCT UserID FROM hits WHERE RegionID = 1
 			)
-			SELECT MIN(toUnixTimestamp(ts_us)) AS min_sec, MAX(toUnixTimestamp(ts_us)) AS max_sec
-			FROM ts_cte`
+			SELECT MIN(toUnixTimestamp(ts_cte.ts_us)) AS min_sec, MAX(toUnixTimestamp(ts_cte.ts_us)) AS max_sec
+			FROM ts_cte
+			INNER JOIN u ON ts_cte.UserID = u.UserID`
 		want := cb1b6QueryRows(t, refDB, q)
 		got := cb1b6QueryRows(t, microDB, q)
 		cb1b6AssertRowsEqual(t, "micro_ts_spill", got, want)
@@ -1538,5 +1542,36 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 		want := cb1b6QueryRows(t, refDB, q)
 		got := cb1b6QueryRows(t, tightDB, q)
 		cb1b6AssertRowsEqual(t, "spilled_cte_limit_zero", got, want)
+	})
+
+	// treedb-autoreview P1: unqualified _id on a left physical table must
+	// preserve left-side synthetic _id precedence rather than binding to the right CTE.
+	t.Run("projected_join_unqualified_synthetic_id_left_precedence", func(t *testing.T) {
+		q := `WITH c AS (
+				SELECT DISTINCT RegionID, 'wrong_right_id' AS _id FROM hits WHERE RegionID <= 2
+			)
+			SELECT _id, hits.WatchID
+			FROM hits
+			INNER JOIN c ON hits.RegionID = c.RegionID
+			ORDER BY hits.WatchID
+			LIMIT 5`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, tightDB, q)
+		cb1b6AssertRowsEqual(t, "projected_join_synthetic_id_left_precedence", got, want)
+	})
+
+	// treedb-autoreview P2: projected physical join must collect columns used
+	// only in window frame bound offsets.
+	t.Run("projected_join_window_frame_offset_col", func(t *testing.T) {
+		q := `WITH c AS (SELECT DISTINCT RegionID AS k FROM hits WHERE RegionID <= 2)
+			SELECT h.WatchID,
+			       SUM(h.Age) OVER (ORDER BY h.WatchID ROWS BETWEEN h.RegionID PRECEDING AND CURRENT ROW) AS win_sum
+			FROM hits h
+			INNER JOIN c ON h.RegionID = c.k
+			ORDER BY h.WatchID
+			LIMIT 10`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, tightDB, q)
+		cb1b6AssertRowsEqual(t, "projected_join_window_frame_offset", got, want)
 	})
 }

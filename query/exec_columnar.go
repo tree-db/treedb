@@ -2683,6 +2683,20 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 				return cp.execColumnarFallbackWithPriorScan(ctx, stats, roaringScanCount.Load())
 			}
+			if errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= pairDistinctMinSpillBudgetBytes && maxScan <= 0 {
+				// Spill multi-column / wide-int64 COUNT(DISTINCT) natively via queryspill.Store (q095)
+				// before falling back to generic tuple-level arenaGroupTable.
+				var spillStats ExecutionStats
+				if stats != nil {
+					spillStats = *stats
+				}
+				if sRows, sUsed, sErr := roaringCP.tryExecColumnarCB1B14PartitionedGroupBy(ctx, workers, maxMem, 0, true, &spillStats); sErr != nil || sUsed {
+					if stats != nil && (sErr == nil || roaringSinkInvoked.Load()) {
+						*stats = spillStats
+					}
+					return sRows, sErr
+				}
+			}
 			if !(errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes && maxScan <= 0) {
 				if stats != nil {
 					*stats = roaringStats
@@ -2811,7 +2825,35 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 					return rows, err
 				}
 				if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-					return cp.execColumnarFallbackWithPriorScan(ctx, stats, priorScanned)
+					return cp.execColumnarFallbackWithPriorScan(ctx, stats, priorScanned+fastStats.RowsExamined)
+				}
+				if !(errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes && maxScan <= 0) {
+					if stats != nil {
+						*stats = fastStats
+						if err == nil && priorScanned > 0 {
+							stats.RowsExamined += priorScanned
+						}
+					}
+					return rows, err
+				}
+			}
+		}
+		// Spill high-cardinality GROUP BY with string/date MIN/MAX (q064) or multi-column
+		// COUNT(DISTINCT) (q095) natively via queryspill.Store when MultiKey declines / exceeds RAM.
+		if !sinkInvoked.Load() && (priorScanned == 0 || maxScan == 0) {
+			fastStats = ExecutionStats{}
+			if stats != nil {
+				fastStats = *stats
+			}
+			if rows, used, err := attemptCP.tryExecColumnarCB1B14PartitionedGroupBy(ctx, workers, maxMem, remMaxScan, false, &fastStats); err != nil || used {
+				if err != nil && sinkInvoked.Load() {
+					if stats != nil {
+						*stats = fastStats
+					}
+					return rows, err
+				}
+				if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+					return cp.execColumnarFallbackWithPriorScan(ctx, stats, priorScanned+fastStats.RowsExamined)
 				}
 				if !(errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes && maxScan <= 0) {
 					if stats != nil {

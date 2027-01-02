@@ -641,6 +641,8 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 	}
 	numCols := len(cp.columnarFields)
 	slotKinds := make([]mkValKind, numCols)
+	slotOwnerOK := make([]bool, numCols)
+	slotValTypes := make([]collections.ColumnStoreValueType, numCols)
 	if numCols <= 8 {
 		for s := 0; s < numCols; s++ {
 			colName := cp.columnarFields[s]
@@ -655,6 +657,8 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 				f := &layout.Fields[fi]
 				if (f.Name != "" && f.Name == colName) || (f.Path != "" && f.Path == colName) {
 					slotKinds[s] = mkValKindForSchemaType(f.ValueType)
+					slotOwnerOK[s] = f.Owner == collections.TypedStorageOwnerColumnPart
+					slotValTypes[s] = f.ValueType
 					found = true
 					break
 				}
@@ -665,6 +669,8 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 			}
 			if !found && hasFallback {
 				slotKinds[s] = mkValKindForSchemaType(fallback.ValueType)
+				slotOwnerOK[s] = fallback.Owner == collections.TypedStorageOwnerColumnPart
+				slotValTypes[s] = fallback.ValueType
 			}
 		}
 	} else {
@@ -684,8 +690,16 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 			}
 			if ok {
 				slotKinds[s] = mkValKindForSchemaType(f.ValueType)
+				slotOwnerOK[s] = f.Owner == collections.TypedStorageOwnerColumnPart
+				slotValTypes[s] = f.ValueType
 			}
 		}
+	}
+	mkColTypeAt := func(slot int) (collections.ColumnStoreValueType, bool) {
+		if slot < 0 || slot >= numCols || !slotOwnerOK[slot] {
+			return "", false
+		}
+		return slotValTypes[slot], true
 	}
 
 	// Build PreProject lookup map only when preProject expressions exist.
@@ -1047,6 +1061,10 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 			}
 		case cb1b11VColIntExpr:
 			collectCB1B11IntSlots(spec.intExpr, vColPhysSeen)
+		case cb1b11VColCastFloat64:
+			if spec.castSlot >= 0 && spec.castSlot < numCols {
+				vColPhysSeen[spec.castSlot] = true
+			}
 		}
 		if spec.filterCond != nil {
 			collectCB1B11CondSlots(spec.filterCond, vColPhysSeen)
@@ -1271,6 +1289,15 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 				wordOff++
 				continue
 			}
+			if cSlot, _, _, cok := unwrapCB1B14NumericAggCast(ae, numCols, mkColTypeAt, cp.opts.NullSemantics); cok {
+				sk := slotKinds[cSlot]
+				if !recordSlot(cSlot, sk) {
+					return nil, false
+				}
+				aggs[i] = mkAggSpec{kind: mkAggCountCol, slot: cSlot, colKind: sk, wordOff: wordOff, strAggIdx: -1}
+				wordOff++
+				continue
+			}
 			sc, sok := getCB1B11SC()
 			if !sok {
 				return nil, false
@@ -1324,39 +1351,80 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 			var sk mkValKind
 			isVirtualSlot := false
 			if fk == aggFastNone || fslot < 0 || fslot >= numCols {
-				sc, sok := getCB1B11SC()
-				if !sok {
-					return nil, false
-				}
-				if (a.op == AggMin || a.op == AggMax) && sc != nil {
-					if ts, tok := sc.matchTrimExpr(ae); tok {
-						vSlot, vok := addVirtualCol(cb1b11VColSpec{kind: cb1b11VColTrimString, trimSpec: ts})
+				if cSlot, cMode, isFltOut, cok := unwrapCB1B14NumericAggCast(ae, numCols, mkColTypeAt, cp.opts.NullSemantics); cok {
+					if cMode == cb1b14AggCastIdentity {
+						fk = aggFastField
+						fslot = cSlot
+						sk = slotKinds[cSlot]
+						if isFltOut {
+							sk = mkValFloat64
+						}
+					} else if len(cp.preProject) == 0 {
+						vSlot, vok := addVirtualCol(cb1b11VColSpec{
+							kind:     cb1b11VColCastFloat64,
+							castSlot: cSlot,
+							castMode: cMode,
+						})
 						if !vok {
 							return nil, false
 						}
 						fk = aggFastField
 						fslot = vSlot
-						sk = mkValString
+						sk = mkValFloat64
 						isVirtualSlot = true
 					}
 				}
-				if !isVirtualSlot {
-					ie, iok := sc.compileIntExpr(ae, 0)
-					if !iok {
+			}
+			if !isVirtualSlot {
+				if fk == aggFastNone || fslot < 0 || fslot >= numCols {
+					sc, sok := getCB1B11SC()
+					if !sok {
 						return nil, false
 					}
-					vSlot, vok := addVirtualCol(cb1b11VColSpec{kind: cb1b11VColIntExpr, intExpr: ie})
-					if !vok {
-						return nil, false
+					if (a.op == AggMin || a.op == AggMax) && sc != nil {
+						if target, fCond, hasF, uok := sc.unwrapFilteredDistinct(ae); uok && hasF {
+							if ts, tok := sc.matchStrOperand(target); tok {
+								vSlot, vok := addVirtualCol(cb1b11VColSpec{kind: cb1b11VColTrimString, trimSpec: ts, filterCond: fCond})
+								if !vok {
+									return nil, false
+								}
+								fk = aggFastField
+								fslot = vSlot
+								sk = mkValString
+								isVirtualSlot = true
+							}
+						}
+						if !isVirtualSlot {
+							if ts, tok := sc.matchTrimExpr(ae); tok {
+								vSlot, vok := addVirtualCol(cb1b11VColSpec{kind: cb1b11VColTrimString, trimSpec: ts})
+								if !vok {
+									return nil, false
+								}
+								fk = aggFastField
+								fslot = vSlot
+								sk = mkValString
+								isVirtualSlot = true
+							}
+						}
 					}
-					fk = aggFastField
-					fslot = vSlot
-					fconst = 0
-					sk = mkValInt64
-					isVirtualSlot = true
+					if !isVirtualSlot {
+						ie, iok := sc.compileIntExpr(ae, 0)
+						if !iok {
+							return nil, false
+						}
+						vSlot, vok := addVirtualCol(cb1b11VColSpec{kind: cb1b11VColIntExpr, intExpr: ie})
+						if !vok {
+							return nil, false
+						}
+						fk = aggFastField
+						fslot = vSlot
+						fconst = 0
+						sk = mkValInt64
+						isVirtualSlot = true
+					}
+				} else {
+					sk = slotKinds[fslot]
 				}
-			} else {
-				sk = slotKinds[fslot]
 			}
 			// Arithmetic fast exprs (col +/-/* const) only apply to int64 SUM/AVG under non-Mongo semantics.
 			if fk != aggFastField {

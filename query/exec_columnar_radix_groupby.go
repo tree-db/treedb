@@ -511,6 +511,16 @@ keysClassified:
 					ae = ppExpr
 				}
 			}
+			if ae.kind != ExprFieldRef {
+				if cSlot, cMode, _, cok := unwrapCB1B14NumericAggCast(ae, nCols, func(s int) (collections.ColumnStoreValueType, bool) {
+					if s < 0 || s >= nCols || !colValid[s] {
+						return "", false
+					}
+					return colTypes[s], true
+				}, cp.opts.NullSemantics); cok && cMode == cb1b14AggCastIdentity {
+					ae = &CompiledExpr{kind: ExprFieldRef, slotIdx: cSlot}
+				}
+			}
 			if ae.kind != ExprFieldRef || ae.slotIdx < 0 || ae.slotIdx >= nCols || len(ae.subPath) != 0 || !colValid[ae.slotIdx] {
 				return nil, false
 			}

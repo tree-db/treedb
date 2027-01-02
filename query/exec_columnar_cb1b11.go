@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"treedb.dev/collections"
 )
@@ -2123,6 +2124,7 @@ type cb1b11VColKind uint8
 const (
 	cb1b11VColTrimString cb1b11VColKind = iota + 1
 	cb1b11VColIntExpr
+	cb1b11VColCastFloat64
 )
 
 type cb1b11VColSpec struct {
@@ -2130,6 +2132,8 @@ type cb1b11VColSpec struct {
 	trimSpec   cb1b11TrimSpec
 	intExpr    *cb1b11IntExpr
 	filterCond *cb1b11CondNode // optional filter (for filtered COUNT(DISTINCT CASE WHEN ...))
+	castSlot   int
+	castMode   cb1b14AggCastMode
 }
 
 type cb1b11VColBuf struct {
@@ -2146,9 +2150,10 @@ type cb1b11VColBuf struct {
 	flatStrs         []string
 	flatPayloadBytes int64
 
-	// For cb1b11VColIntExpr & filtered cb1b11VColTrimString:
-	ints  []int64
-	valid []bool
+	// For cb1b11VColIntExpr, cb1b11VColCastFloat64, & filtered cb1b11VColTrimString:
+	ints   []int64
+	floats []float64
+	valid  []bool
 
 	accounted int64
 }
@@ -2192,7 +2197,8 @@ func (vs *cb1b11VColWorkerState) prepareBatch(
 ) ([]collections.ProjectedColumnSlice, error) {
 	totalCols := numPhys + len(specs)
 	if cap(vs.cols) < totalCols || cap(vs.bufs) < len(specs) {
-		needColsBytes := int64(max(cap(vs.cols), totalCols))*int64(256) + int64(max(cap(vs.bufs), len(specs)))*int64(128)
+		needColsBytes := int64(max(cap(vs.cols), totalCols))*int64(unsafe.Sizeof(collections.ProjectedColumnSlice{})) +
+			int64(max(cap(vs.bufs), len(specs)))*int64(unsafe.Sizeof(cb1b11VColBuf{}))
 		delta := needColsBytes - vs.colsBytes
 		if delta > 0 && usedMem != nil && !pairHashChargeMem(usedMem, peakMem, maxMem, delta) {
 			return nil, ErrMemoryLimitExceeded
@@ -2538,6 +2544,56 @@ func (vs *cb1b11VColWorkerState) prepareBatch(
 				Kind:   collections.ProjectedColumnInt64,
 				Valid:  vb.valid[:rows],
 				Int64s: vb.ints[:rows],
+			}
+
+		case cb1b11VColCastFloat64:
+			srcCol := &batch.Columns[sp.castSlot]
+			if cap(vb.floats) < rows {
+				newCap := max(rows, cap(vb.floats)*2)
+				reserveBytes := int64(newCap) * 8
+				if usedMem != nil && !pairHashChargeMem(usedMem, peakMem, maxMem, reserveBytes) {
+					return nil, ErrMemoryLimitExceeded
+				}
+				oldFloatBytes := int64(cap(vb.floats)) * 8
+				vb.floats = make([]float64, rows, newCap)
+				actual := int64(cap(vb.floats)) * 8
+				if usedMem != nil {
+					usedMem.Add(actual - reserveBytes - oldFloatBytes)
+				}
+				vb.accounted += actual - oldFloatBytes
+			} else {
+				vb.floats = vb.floats[:rows]
+			}
+			ints := srcCol.Int64s
+			toF32 := sp.castMode == cb1b14AggCastIntToFloat32
+			convRow := func(r int) {
+				if columnarRowIsNullOrMissing(srcCol, r) || r >= len(ints) {
+					return
+				}
+				if toF32 {
+					vb.floats[r] = float64(float32(ints[r]))
+				} else {
+					vb.floats[r] = float64(ints[r])
+				}
+			}
+			if useMatched {
+				for _, r := range matched {
+					convRow(r)
+				}
+			} else {
+				vis := batch.Visible
+				for r := 0; r < rows; r++ {
+					if vis != nil && !vis[r] {
+						continue
+					}
+					convRow(r)
+				}
+			}
+			vs.cols[dstSlot] = collections.ProjectedColumnSlice{
+				Kind:     collections.ProjectedColumnFloat64,
+				Valid:    srcCol.Valid,
+				Missing:  srcCol.Missing,
+				Float64s: vb.floats[:rows],
 			}
 		}
 	}

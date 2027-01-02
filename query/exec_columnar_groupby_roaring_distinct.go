@@ -376,19 +376,73 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 				continue
 			}
 			if !allowCB1B11 || ae == nil {
+				if ae != nil {
+					colTypeAt := func(slot int) (collections.ColumnStoreValueType, bool) {
+						if slot < 0 || slot >= numPhys {
+							return "", false
+						}
+						sf, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[slot])
+						if !ok && slot < len(cp.projectedFields) {
+							sf, ok = cachedLayout.FieldByNameOrPath(cp.projectedFields[slot])
+						}
+						if !ok || sf.Owner != collections.TypedStorageOwnerColumnPart {
+							return "", false
+						}
+						return sf.ValueType, true
+					}
+					if cSlot, cMode, isFltOut, cok := unwrapCB1B14NumericAggCast(ae, numPhys, colTypeAt, cp.opts.NullSemantics); cok {
+						if isFltOut && (a.op == AggSum || a.op == AggAvg) {
+							hasFloatSumAvg = true
+						}
+						plan.siblingAggs = append(plan.siblingAggs, distinctSiblingAggSpec{
+							aggIdx:   i,
+							op:       a.op,
+							colSlot:  cSlot,
+							castMode: cMode,
+						})
+						continue
+					}
+				}
 				return roaringCountDistinctPlan{}, false
 			}
-			if a.op == AggCount {
+			colTypeAt := func(slot int) (collections.ColumnStoreValueType, bool) {
+				if slot < 0 || slot >= numPhys {
+					return "", false
+				}
+				sf, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[slot])
+				if !ok && slot < len(cp.projectedFields) {
+					sf, ok = cachedLayout.FieldByNameOrPath(cp.projectedFields[slot])
+				}
+				if !ok || sf.Owner != collections.TypedStorageOwnerColumnPart {
+					return "", false
+				}
+				return sf.ValueType, true
+			}
+			if cSlot, cMode, isFltOut, cok := unwrapCB1B14NumericAggCast(ae, numPhys, colTypeAt, cp.opts.NullSemantics); cok {
+				if isFltOut && (a.op == AggSum || a.op == AggAvg) {
+					hasFloatSumAvg = true
+				}
+				plan.siblingAggs = append(plan.siblingAggs, distinctSiblingAggSpec{
+					aggIdx:   i,
+					op:       a.op,
+					colSlot:  cSlot,
+					castMode: cMode,
+				})
+				continue
+			}
+			if a.op == AggCount || a.op == AggMin || a.op == AggMax {
 				if target, fCond, hasF, uok := sc.unwrapFilteredDistinct(ae); uok && hasF {
 					if ts, tok := sc.matchStrOperand(target); tok {
 						vSlot := addVCol(cb1b11VColSpec{kind: cb1b11VColTrimString, trimSpec: ts, filterCond: fCond})
 						plan.siblingAggs = append(plan.siblingAggs, distinctSiblingAggSpec{aggIdx: i, op: a.op, colSlot: vSlot})
 						continue
 					}
-					if ie, iok := sc.compileIntExpr(target, 0); iok {
-						vSlot := addVCol(cb1b11VColSpec{kind: cb1b11VColIntExpr, intExpr: ie, filterCond: fCond})
-						plan.siblingAggs = append(plan.siblingAggs, distinctSiblingAggSpec{aggIdx: i, op: a.op, colSlot: vSlot})
-						continue
+					if a.op == AggCount {
+						if ie, iok := sc.compileIntExpr(target, 0); iok {
+							vSlot := addVCol(cb1b11VColSpec{kind: cb1b11VColIntExpr, intExpr: ie, filterCond: fCond})
+							plan.siblingAggs = append(plan.siblingAggs, distinctSiblingAggSpec{aggIdx: i, op: a.op, colSlot: vSlot})
+							continue
+						}
 					}
 				}
 			}
@@ -1483,6 +1537,13 @@ func classifyRoaringBatchSchema(
 			sibKinds[si] = sibKindCountOnly
 			continue
 		}
+		if sp.castMode != cb1b14AggCastIdentity {
+			if sc.Kind != collections.ProjectedColumnInt64 || len(sc.Int64s) != n {
+				return nil, nil, false, false
+			}
+			sibKinds[si] = sibKindFloat64
+			continue
+		}
 		switch sc.Kind {
 		case collections.ProjectedColumnInt64:
 			if len(sc.Int64s) != n {
@@ -1592,7 +1653,11 @@ func validateRoaringBatchSchema(
 				return false
 			}
 		case sibKindFloat64:
-			if sc.Kind != collections.ProjectedColumnFloat64 || len(sc.Float64s) != n {
+			if sp.castMode != cb1b14AggCastIdentity {
+				if sc.Kind != collections.ProjectedColumnInt64 || len(sc.Int64s) != n {
+					return false
+				}
+			} else if sc.Kind != collections.ProjectedColumnFloat64 || len(sc.Float64s) != n {
 				return false
 			}
 		case sibKindString:

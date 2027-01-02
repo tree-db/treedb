@@ -988,6 +988,17 @@ func TestWindowAggPushdown_ReviewFixes_P1_P2(t *testing.T) {
 		if h, ok := matchSingleRowNumberCTE(cb1b4ParseSelect(t, q2), 0, nil); ok {
 			t.Fatalf("expected collision decline for FROM ranked AS r JOIN other AS ranked, got %+v", h)
 		}
+
+		// Fallible first JOIN ON clause must stop extraction from later JOIN ON clauses.
+		qFallible := `WITH ranked AS (
+			SELECT a, b, ROW_NUMBER() OVER (PARTITION BY a ORDER BY b DESC) AS rn FROM cb1b4_p1
+		)
+		SELECT r.a FROM ranked AS r
+		JOIN cb1b4_p1 AS j1 ON mod(1, j1.a) = 0 AND j1.a = r.a
+		JOIN cb1b4_p1 AS j2 ON j2.a = r.a AND r.rn = 1`
+		if h, ok := matchSingleRowNumberCTE(cb1b4ParseSelect(t, qFallible), 0, nil); ok {
+			t.Fatalf("expected fallible earlier JOIN ON to block later JOIN ON pushdown, got %+v", h)
+		}
 	})
 
 	// HIGH (autoreview PRRT_kwDOWSOVKs7LPJJX & PRRT_kwDOWSOVKs7LPJJo):

@@ -723,8 +723,14 @@ func matchSingleRowNumberCTE(stmt *SelectStmt, cteIdx int, params []ParamValue) 
 		// might still be emitted as a preserved row even when ON is false.
 		if allInner {
 			for _, j := range allJoins {
-				if joinIsStrictInner(j) {
-					tighten(extractRowNumberMaxRNWithMode(j.OnExpr, outerSchema, rnIdx, params, false))
+				if !joinIsStrictInner(j) {
+					break
+				}
+				tighten(extractRowNumberMaxRNWithMode(j.OnExpr, outerSchema, rnIdx, params, false))
+				// Stop scanning later JOIN ON clauses once an earlier ON clause is
+				// not proven non-fallible so pushdown never suppresses its errors.
+				if !exprIsNonFallibleForTopK(j.OnExpr) {
+					break
 				}
 			}
 		}

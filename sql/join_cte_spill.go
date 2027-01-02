@@ -630,10 +630,11 @@ type spillRowCollector struct {
 	spillTrigger int64
 	prefix       string
 
-	spilled   bool
-	rows      [][]query.Value
-	bufBytes  int64
-	totalRows int64
+	spilled     bool
+	rows        [][]query.Value
+	bufBytes    int64
+	rowsCharged int64
+	totalRows   int64
 
 	store     *queryspill.Store
 	writer    *joinSpillPartitionWriter
@@ -723,7 +724,12 @@ func (c *spillRowCollector) closeOnError() {
 		c.store.Close()
 		c.store = nil
 	}
+	if c.budget != nil && c.rowsCharged > 0 {
+		c.budget.releaseBytes(c.rowsCharged)
+		c.rowsCharged = 0
+	}
 	c.rows = nil
+	c.bufBytes = 0
 }
 
 func (c *spillRowCollector) partitionForRow(row []query.Value) int {
@@ -745,7 +751,15 @@ func (c *spillRowCollector) activateSpill() error {
 	buffered := c.rows
 	c.rows = nil
 	c.bufBytes = 0
-	for _, r := range buffered {
+	// Release buffered-row budget before draining into the spill writer so
+	// OOM-triggered spill transitions have headroom for writer staging buffers.
+	if c.budget != nil && c.rowsCharged > 0 {
+		c.budget.releaseBytes(c.rowsCharged)
+		c.rowsCharged = 0
+	}
+	defer clear(buffered)
+	for i, r := range buffered {
+		buffered[i] = nil
 		if err := c.appendToSpill(r); err != nil {
 			return err
 		}
@@ -805,6 +819,19 @@ func (c *spillRowCollector) addRow(row []query.Value) error {
 		}
 		return c.appendToSpill(row)
 	}
+	if c.budget != nil && est > 0 {
+		if err := c.budget.addBytes(est); err != nil {
+			c.budget.releaseBytes(est)
+			if errors.Is(err, query.ErrMemoryLimitExceeded) && c.spillTrigger > 0 {
+				if sErr := c.activateSpill(); sErr != nil {
+					return sErr
+				}
+				return c.appendToSpill(row)
+			}
+			return err
+		}
+		c.rowsCharged += est
+	}
 	c.bufBytes += est
 	c.rows = append(c.rows, row)
 	return nil
@@ -812,14 +839,35 @@ func (c *spillRowCollector) addRow(row []query.Value) error {
 
 func (c *spillRowCollector) finish(budget *memBudget) (*memTable, *spilledCTERel, error) {
 	if !c.spilled {
-		if budget != nil && c.bufBytes > 0 {
-			if err := budget.addBytes(c.bufBytes); err != nil {
-				return nil, nil, err
+		if budget != nil {
+			if budget == c.budget {
+				if rem := c.bufBytes - c.rowsCharged; rem > 0 {
+					if err := budget.addBytes(rem); err != nil {
+						budget.releaseBytes(rem)
+						return nil, nil, err
+					}
+				}
+				c.rowsCharged = 0
+			} else {
+				if c.budget != nil && c.rowsCharged > 0 {
+					c.budget.releaseBytes(c.rowsCharged)
+					c.rowsCharged = 0
+				}
+				if c.bufBytes > 0 {
+					if err := budget.addBytes(c.bufBytes); err != nil {
+						budget.releaseBytes(c.bufBytes)
+						return nil, nil, err
+					}
+				}
 			}
+		} else if c.budget != nil && c.rowsCharged > 0 {
+			c.budget.releaseBytes(c.rowsCharged)
+			c.rowsCharged = 0
 		}
 		tbl := c.schema.cloneWithAlias("", "")
 		tbl.rows = c.rows
 		c.rows = nil
+		c.bufBytes = 0
 		return tbl, nil, nil
 	}
 	if err := c.writer.FlushAll(c.ctx); err != nil {
@@ -2270,6 +2318,7 @@ type streamingGroupState struct {
 	accs         []windowAggAcc
 	distinctSets []map[uint64][]query.Value
 	distinctMem  []int64
+	minmaxMem    []int64
 }
 
 type streamingJoinGroupAcc struct {
@@ -2562,6 +2611,10 @@ func (ec *extendedExecCtx) newStreamingJoinGroupAcc(
 						unsupported = true
 						return nil, nil
 					}
+					if (n.Name == "MIN" || n.Name == "MAX") && (exprHasMixedJSON(n.Args[0], srcSchema.isDecodedJSONIdent) || exprIsJSON(n.Args[0], srcSchema.isDecodedJSONIdent)) {
+						unsupported = true
+						return nil, nil
+					}
 					var err error
 					argCE, err = compileMemExpr(n.Args[0], srcSchema, ec.params)
 					if err != nil {
@@ -2818,6 +2871,7 @@ func (g *streamingJoinGroupAcc) reset() {
 		g.groupMemBytes = 0
 	}
 	clear(g.buckets)
+	clear(g.groups)
 	g.groups = g.groups[:0]
 	g.rowCount = 0
 }
@@ -2899,11 +2953,45 @@ func (g *streamingJoinGroupAcc) addRow(row []query.Value) error {
 				inc += 32
 			}
 			if err := g.ec.budget.addBytes(inc); err != nil {
+				g.ec.budget.releaseBytes(inc)
 				return err
 			}
 			g.groupMemBytes += inc
 			gs.distinctMem[i] += inc
 			gs.distinctSets[i][h] = append(gs.distinctSets[i][h], vOwned)
+			v = vOwned
+		} else if !v.IsNullOrMissing() && (a.fn.Name == "MIN" || a.fn.Name == "MAX") {
+			willReplace := false
+			if a.fn.Name == "MIN" {
+				if !gs.accs[i].hasMin {
+					willReplace = true
+				} else if cmp, ok := query.CompareValues(v, gs.accs[i].minVal, query.NullSemanticsSQL); ok && cmp < 0 {
+					willReplace = true
+				}
+			} else {
+				if !gs.accs[i].hasMax {
+					willReplace = true
+				} else if cmp, ok := query.CompareValues(v, gs.accs[i].maxVal, query.NullSemanticsSQL); ok && cmp > 0 {
+					willReplace = true
+				}
+			}
+			if willReplace {
+				vOwned := joinSpillCloneValue(v)
+				newBytes := estimateValueBytes(vOwned)
+				oldBytes := gs.minmaxMem[i]
+				if delta := newBytes - oldBytes; delta > 0 {
+					if err := g.ec.budget.addBytes(delta); err != nil {
+						g.ec.budget.releaseBytes(delta)
+						return err
+					}
+					g.groupMemBytes += delta
+				} else if delta < 0 {
+					g.ec.budget.releaseBytes(-delta)
+					g.groupMemBytes += delta
+				}
+				gs.minmaxMem[i] = newBytes
+				v = vOwned
+			}
 		}
 		gs.accs[i].add(v)
 	}
@@ -2913,12 +3001,14 @@ func (g *streamingJoinGroupAcc) addRow(row []query.Value) error {
 func (g *streamingJoinGroupAcc) newGroup(keys []query.Value) (*streamingGroupState, error) {
 	charge := g.perGroupBaseBytes + estimateRowBytes(keys)
 	if err := g.ec.budget.addBytes(charge); err != nil {
+		g.ec.budget.releaseBytes(charge)
 		return nil, err
 	}
 	g.groupMemBytes += charge
 	accs := make([]windowAggAcc, len(g.aggs))
 	var dSets []map[uint64][]query.Value
 	var dMem []int64
+	var mmMem []int64
 	for i, a := range g.aggs {
 		accs[i] = windowAggAcc{op: a.fn.Name, star: a.fn.Star}
 		if a.distinct {
@@ -2927,9 +3017,13 @@ func (g *streamingJoinGroupAcc) newGroup(keys []query.Value) (*streamingGroupSta
 				dMem = make([]int64, len(g.aggs))
 			}
 			dSets[i] = make(map[uint64][]query.Value)
+		} else if a.fn.Name == "MIN" || a.fn.Name == "MAX" {
+			if mmMem == nil {
+				mmMem = make([]int64, len(g.aggs))
+			}
 		}
 	}
-	return &streamingGroupState{keys: keys, accs: accs, distinctSets: dSets, distinctMem: dMem}, nil
+	return &streamingGroupState{keys: keys, accs: accs, distinctSets: dSets, distinctMem: dMem, minmaxMem: mmMem}, nil
 }
 
 // flushPartitionDistinctKeys clears per-partition distinct hash sets for any
@@ -3184,6 +3278,10 @@ func (ec *extendedExecCtx) tryEvalGroupByOverSpilledCTE(
 	projCEs := make([]*compiledMemExpr, len(acc.newSel))
 	outCols := make([]string, len(acc.newSel))
 	for i, item := range acc.newSel {
+		if exprHasMixedJSON(item.Expr, grpSchema.isDecodedJSONIdent) {
+			acc.reset()
+			return nil, nil, false, nil
+		}
 		ce, cErr := compileMemExpr(item.Expr, grpSchema, ec.params)
 		if cErr != nil {
 			return nil, nil, true, cErr
@@ -4846,6 +4944,10 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 						if hasAgg {
 							acc.reset()
 						}
+						if hashCharged > 0 {
+							ec.budget.releaseBytes(hashCharged)
+							hashCharged = 0
+						}
 						rollbackBuildBudget()
 						return nil, false, nil
 					}
@@ -6197,8 +6299,17 @@ func (ec *extendedExecCtx) tryExecSpilledCTEJoinSelect(stmt *SelectStmt, rnHint 
 					return nil, true, lErr
 				}
 				if len(rRows) == 0 && st.join.Kind == query.JoinInner {
-					skipPart = true
-					break
+					earlierSafe := true
+					for ei := 0; ei < si; ei++ {
+						if steps[ei].join.OnExpr != nil && !exprIsInfallibleNoSideEffects(steps[ei].join.OnExpr) {
+							earlierSafe = false
+							break
+						}
+					}
+					if earlierSafe {
+						skipPart = true
+						break
+					}
 				}
 				htEst := int64(len(rRows))*48 + 64
 				stepCharge := rUsed + htEst
@@ -7244,6 +7355,7 @@ func (ec *extendedExecCtx) execChunkedBlockHashJoin(
 			ec.budget.releaseBytes(blockCharged)
 			blockCharged = 0
 		}
+		clear(block)
 		block = block[:0]
 	}
 	defer releaseBlock()

@@ -1359,4 +1359,43 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 		got := cb1b6QueryRows(t, tightDB, q)
 		cb1b6AssertRowsEqual(t, "mixed_json_groupby", got, want)
 	})
+
+	// treedb-autoreview P1: streaming MIN/MAX must charge retained payload bytes
+	// to ec.budget and release/adjust them when extrema are replaced or reset.
+	t.Run("streaming_minmax_payload_budget_enforced_and_released", func(t *testing.T) {
+		ec := &extendedExecCtx{
+			ctx:    context.Background(),
+			budget: &memBudget{limit: 4096},
+		}
+		src := newMemTable([]string{"k", "s"})
+		parsed, err := Parse(`SELECT k, MIN(s) AS ms FROM t GROUP BY k`)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		stmt := parsed.(*SelectStmt)
+		acc, ok, err := ec.newStreamingJoinGroupAcc(src, stmt, nil, nil)
+		if err != nil || !ok {
+			t.Fatalf("newStreamingJoinGroupAcc: ok=%v err=%v", ok, err)
+		}
+		if err := acc.addRow([]query.Value{query.Int64Value(1), query.StringValue(strings.Repeat("b", 1000))}); err != nil {
+			t.Fatalf("addRow initial: %v", err)
+		}
+		usedAfterFirst := ec.budget.used
+		// Replacing with a shorter winner should reduce charged payload bytes.
+		if err := acc.addRow([]query.Value{query.Int64Value(1), query.StringValue("a")}); err != nil {
+			t.Fatalf("addRow shorter winner: %v", err)
+		}
+		if ec.budget.used >= usedAfterFirst {
+			t.Fatalf("expected budget.used to drop after shorter MIN winner: before=%d after=%d", usedAfterFirst, ec.budget.used)
+		}
+		// Exceeding budget with a wide extremum on a new group must fail closed.
+		err = acc.addRow([]query.Value{query.Int64Value(2), query.StringValue(strings.Repeat("z", 5000))})
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded for oversized MIN payload, got %v", err)
+		}
+		acc.reset()
+		if ec.budget.used != 0 {
+			t.Fatalf("expected budget.used == 0 after acc.reset(), got %d", ec.budget.used)
+		}
+	})
 }

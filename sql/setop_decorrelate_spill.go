@@ -2101,9 +2101,229 @@ func (ec *extendedExecCtx) cb1b5EvalInnerCorrKeysSpillable(
 		tbl, err := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
 		return tbl, nil, err
 	}
-	if _, isCTE := ec.ctes[sub.From.Name]; isCTE {
+	if ec.activeSpilledCTE(sub.From.Name) != nil {
 		tbl, err := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
 		return tbl, nil, err
+	}
+	if cteTbl, isCTE := ec.ctes[sub.From.Name]; isCTE {
+		if len(sub.From.ColumnAliases) > 0 || sub.From.Lateral {
+			tbl, err := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
+			return tbl, nil, err
+		}
+		if cteTbl == nil || len(cteTbl.rows) == 0 {
+			return newMemTable(make([]string, len(innerCorrExprs))), nil, nil
+		}
+		if len(cteTbl.recordSlots) > 0 || len(cteTbl.syntheticDocSlots) > 0 || len(cteTbl.syntheticBSONDocSlots) > 0 {
+			tbl, err := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
+			return tbl, nil, err
+		}
+		// Stream in-memory CTE inner rows directly into a budgeted buffer or
+		// hash-partitioned cb1b5TupleSpill (internal/queryspill.Store) so
+		// large CTE self-EXISTS/NOT EXISTS (e.g., q027 `d`) never duplicates
+		// the full CTE via ec.evalSelect and never OOMs near ec.budget.limit.
+		aliasedInner := cteTbl.cloneWithAlias(sub.From.Alias, sub.From.Name)
+		aliasedInner.databaseName = DatabaseNameFromContext(ec.ctx)
+		aliasedInner.catalogCtx = ec.ctx
+		aliasedInner.sessionLookup = SessionParamLookupFromContext(ec.ctx)
+		var innerFilterCE *compiledMemExpr
+		var filterConjs []Expr
+		if len(innerOnly) > 0 {
+			filterConjs = append(filterConjs, innerOnly...)
+		}
+		if len(domainPreds) > 0 {
+			filterConjs = append(filterConjs, domainPreds...)
+		}
+		if len(filterConjs) > 0 {
+			ce, cErr := compileMemExpr(combineAndConjuncts(filterConjs), aliasedInner, ec.params)
+			if cErr != nil {
+				tbl, err := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
+				return tbl, nil, err
+			}
+			innerFilterCE = ce
+		}
+		k := len(innerCorrExprs)
+		corrCEs := make([]*compiledMemExpr, k)
+		cols := make([]string, k)
+		for i, ie := range innerCorrExprs {
+			ce, cErr := compileMemExpr(ie, aliasedInner, ec.params)
+			if cErr != nil {
+				tbl, err := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
+				return tbl, nil, err
+			}
+			corrCEs[i] = ce
+			cols[i] = fmt.Sprintf("__corr_%d", i)
+		}
+		rem := ec.budget.limit - ec.budget.used
+		if rem < cb1b5MinSpillChunkBytes*4 {
+			// Extremely tight remaining headroom: hand off directly to spilled
+			// CTE NOT EXISTS fallback (or let caller's budget fallback trigger).
+			return nil, nil, fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used, ec.budget.limit)
+		}
+		spillTrigger := rem / 4
+		if spillTrigger < 24<<10 {
+			spillTrigger = 24 << 10
+		}
+		if spillTrigger > rem/2 {
+			spillTrigger = rem / 2
+		}
+		numParts, maxOpen, chunkTarget := cb1b5SpillParamsForBudget(rem / 2)
+		var (
+			bufRows    [][]query.Value
+			bufBytes   int64
+			seenBytes  int64
+			seen       = make(map[uint64][]int)
+			spillStore *cb1b5TupleSpill
+		)
+		releaseBuf := func() {
+			if bufBytes > 0 {
+				ec.budget.releaseBytes(bufBytes)
+				bufBytes = 0
+			}
+			if seenBytes > 0 {
+				ec.budget.releaseBytes(seenBytes)
+				seenBytes = 0
+			}
+			bufRows = nil
+			seen = nil
+		}
+		activateSpill := func() error {
+			st := cb1b5NewTupleSpillWithBudget(numParts, maxOpen, chunkTarget, rem/2, "treedb-cb1b10-inner-keys-*")
+			for _, br := range bufRows {
+				part := int(query.HashValueTuple(br) % uint64(numParts))
+				if err := st.Append(part, br); err != nil {
+					st.Close()
+					return err
+				}
+			}
+			releaseBuf()
+			spillStore = st
+			return nil
+		}
+		keyBuf := make([]query.Value, k)
+		for i, row := range cteTbl.rows {
+			if i&4095 == 0 {
+				if err := ec.ctx.Err(); err != nil {
+					releaseBuf()
+					if spillStore != nil {
+						spillStore.Close()
+					}
+					return nil, nil, err
+				}
+			}
+			if innerFilterCE != nil {
+				okF, fErr := innerFilterCE.evalBool(row)
+				if fErr != nil {
+					releaseBuf()
+					if spillStore != nil {
+						spillStore.Close()
+					}
+					return nil, nil, fErr
+				}
+				if !okF {
+					continue
+				}
+			}
+			hasNull := false
+			for j, ce := range corrCEs {
+				v, vErr := ce.eval(row)
+				if vErr != nil {
+					releaseBuf()
+					if spillStore != nil {
+						spillStore.Close()
+					}
+					return nil, nil, vErr
+				}
+				if v.IsNullOrMissing() {
+					hasNull = true
+					break
+				}
+				keyBuf[j] = v
+			}
+			if hasNull {
+				continue
+			}
+			h := query.HashValueTuple(keyBuf)
+			if spillStore != nil {
+				part := int(h % uint64(numParts))
+				if err := spillStore.Append(part, keyBuf); err != nil {
+					spillStore.Close()
+					return nil, nil, err
+				}
+				continue
+			}
+			// Deduplicate retained distinct correlation tuples in memory before
+			// triggering a spill, matching the GROUP BY fallback cardinality.
+			dup := false
+			for _, idx := range seen[h] {
+				if valueTuplesEqual(bufRows[idx], keyBuf) {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			tup := make([]query.Value, k)
+			for j := range keyBuf {
+				tup[j] = cb1b5CloneValueOwned(keyBuf[j])
+			}
+			rowCost := estimateRowBytes(tup)
+			seenCost := int64(24)
+			if len(seen[h]) == 0 {
+				seenCost += 32
+			}
+			totalCost := rowCost + seenCost
+			if bufBytes+seenBytes+totalCost > spillTrigger {
+				if err := activateSpill(); err != nil {
+					releaseBuf()
+					return nil, nil, err
+				}
+				part := int(h % uint64(numParts))
+				if err := spillStore.Append(part, tup); err != nil {
+					spillStore.Close()
+					return nil, nil, err
+				}
+				continue
+			}
+			if bErr := ec.budget.addBytes(totalCost); bErr != nil {
+				ec.budget.releaseBytes(totalCost)
+				if errors.Is(bErr, query.ErrMemoryLimitExceeded) {
+					if err := activateSpill(); err != nil {
+						releaseBuf()
+						return nil, nil, err
+					}
+					part := int(h % uint64(numParts))
+					if err := spillStore.Append(part, tup); err != nil {
+						spillStore.Close()
+						return nil, nil, err
+					}
+					continue
+				}
+				releaseBuf()
+				return nil, nil, bErr
+			}
+			bufBytes += rowCost
+			seenBytes += seenCost
+			idx := len(bufRows)
+			bufRows = append(bufRows, tup)
+			seen[h] = append(seen[h], idx)
+		}
+		if spillStore != nil {
+			if err := spillStore.SealForRead(); err != nil {
+				spillStore.Close()
+				return nil, nil, err
+			}
+			cb1b10InnerCorrKeysSpillOps.Add(1)
+			return nil, spillStore, nil
+		}
+		if seenBytes > 0 {
+			ec.budget.releaseBytes(seenBytes)
+			seenBytes = 0
+		}
+		seen = nil
+		out := newMemTable(cols)
+		out.rows = bufRows
+		return out, nil, nil
 	}
 
 	k := len(innerCorrExprs)

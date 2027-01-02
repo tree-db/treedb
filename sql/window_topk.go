@@ -2572,26 +2572,145 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 	preResolvedWhere Expr,
 	rnHint *rowNumberTopKHint,
 ) (*memTable, bool, error) {
+	var outTbl *memTable
+	handled, err := ec.evalColumnarWindowTopKCore(stmt, preResolvedWhere, rnHint, 0,
+		func(schema *memTable) error {
+			outTbl = schema
+			return nil
+		},
+		func(outRow []query.Value) error {
+			if err := ec.budget.addValues(outRow); err != nil {
+				return err
+			}
+			outTbl.rows = append(outTbl.rows, outRow)
+			return nil
+		},
+	)
+	if err != nil || !handled {
+		return nil, handled, err
+	}
+	return outTbl, true, nil
+}
+
+// tryEvalColumnarWindowTopKSpillable runs single-table columnar Window Top-K
+// and streams reduced Top-K rows directly into a spillRowCollector partitioned
+// on partColHint (e.g., q007 `firsts` partitioned on UserID to align with
+// spilled `utot`). Returns an in-memory *memTable when output stays under
+// spillTrigger, or a hash-partitioned *spilledCTERel backed by
+// internal/queryspill.Store when output exceeds spillTrigger.
+func (ec *extendedExecCtx) tryEvalColumnarWindowTopKSpillable(
+	stmt *SelectStmt,
+	cteName string,
+	colAliases []string,
+	rnHint *rowNumberTopKHint,
+	partColHint string,
+) (*memTable, *spilledCTERel, bool, error) {
+	if !ec.canUseJoinCTESpill() || stmt == nil || rnHint == nil || rnHint.maxRN <= 0 {
+		return nil, nil, false, nil
+	}
+	remBudget := ec.remainingSpillBudget()
+	if remBudget <= 0 {
+		return nil, nil, true, fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used, ec.budget.limit)
+	}
+	// Reserve disjoint memory slices for the Top-K reducer and the output
+	// spillRowCollector so overlapping replay + emit allocations never exceed ec.budget.
+	workBudget := remBudget / 2
+	collectorBudget := remBudget - workBudget
+	if workBudget < 16<<10 {
+		workBudget = remBudget
+		collectorBudget = remBudget
+	}
+	numParts, maxOpen := chooseJoinSpillLayout(collectorBudget)
+	spillTrigger := chooseJoinSpillTrigger(collectorBudget)
+
+	var collector *spillRowCollector
+	handled, err := ec.evalColumnarWindowTopKCore(stmt, nil, rnHint, workBudget,
+		func(baseSchema *memTable) error {
+			schema := normalizeDerivedMemTable(baseSchema, stmt)
+			if len(colAliases) > 0 {
+				if len(colAliases) != len(schema.columns) {
+					return fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cteName, len(colAliases), len(schema.columns))
+				}
+				renamed := newMemTable(colAliases)
+				renamed.inheritColumnMetadata(schema)
+				schema = renamed
+			}
+			partSlot := -1
+			if partColHint != "" {
+				for i, cn := range schema.columns {
+					if strings.EqualFold(cn, partColHint) {
+						partSlot = i
+						break
+					}
+				}
+			}
+			if partSlot < 0 && len(schema.columns) > 0 {
+				partSlot = 0
+			}
+			collector = newSpillRowCollector(ec.ctx, schema, ec.budget, partSlot, numParts, maxOpen, collectorBudget, spillTrigger, "treedb-topk-cte-spill-*")
+			return nil
+		},
+		func(outRow []query.Value) error {
+			return collector.addRow(outRow)
+		},
+	)
+	if err != nil {
+		if collector != nil {
+			collector.closeOnError()
+		}
+		return nil, nil, handled, err
+	}
+	if !handled || collector == nil {
+		if collector != nil {
+			collector.closeOnError()
+		}
+		return nil, nil, false, nil
+	}
+	tbl, spilledRel, fErr := collector.finish(ec.budget)
+	if fErr != nil {
+		return nil, nil, true, fErr
+	}
+	if spilledRel != nil {
+		if hk := testJoinCTESpillHooks.Load(); hk != nil && hk.onCTESpill != nil {
+			pCol := ""
+			if spilledRel.partKeySlot >= 0 && spilledRel.partKeySlot < len(spilledRel.schema.columns) {
+				pCol = spilledRel.schema.columns[spilledRel.partKeySlot]
+			}
+			hk.onCTESpill(cteName, pCol, spilledRel.totalRows, spilledRel.store.SpilledBytes())
+		}
+		return nil, spilledRel, true, nil
+	}
+	return tbl, nil, true, nil
+}
+
+func (ec *extendedExecCtx) evalColumnarWindowTopKCore(
+	stmt *SelectStmt,
+	preResolvedWhere Expr,
+	rnHint *rowNumberTopKHint,
+	maxWorkBudget int64,
+	onSchema func(*memTable) error,
+	emitRow func([]query.Value) error,
+) (bool, error) {
 	if ec == nil || stmt == nil || rnHint == nil || rnHint.maxRN <= 0 || ec.loadTable != nil {
-		return nil, false, nil
+		return false, nil
 	}
 	if len(stmt.With) > 0 || stmt.setOp != nil || stmt.recursive != nil || stmt.Values != nil {
-		return nil, false, nil
+		return false, nil
 	}
 	if ec.opts.MaxScanDocs > 0 {
-		return nil, false, nil
+		return false, nil
 	}
 	if stmt.From.Name == "" || stmt.From.Subquery != nil || stmt.From.TableFunc != nil || stmt.From.Lateral {
-		return nil, false, nil
+		return false, nil
 	}
 	if stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.Unnest != nil {
-		return nil, false, nil
+		return false, nil
 	}
 	if stmt.Distinct || stmt.Limit != nil || stmt.Offset != nil || len(stmt.GroupBy) > 0 || stmt.Having != nil || len(stmt.OrderBy) > 0 {
-		return nil, false, nil
+		return false, nil
 	}
-	if _, isCTE := ec.ctes[stmt.From.Name]; isCTE {
-		return nil, false, nil
+	if ec.hasCTE(stmt.From.Name) {
+		return false, nil
 	}
 
 	whereExpr := stmt.Where
@@ -2599,7 +2718,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 		whereExpr = preResolvedWhere
 	}
 	if cb1b9ExprHasSubquery(whereExpr) {
-		return nil, false, nil
+		return false, nil
 	}
 
 	// Verify sole top-level simple Top-K window matching rnHint.
@@ -2607,54 +2726,54 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 	var winExpr *WindowExpr
 	for i, item := range stmt.Select {
 		if item.Star || cb1b9ExprHasSubquery(item.Expr) || containsNonWindowAggregate(item.Expr) {
-			return nil, false, nil
+			return false, nil
 		}
 		if we, isWin := item.Expr.(*WindowExpr); isWin {
 			wk, ok := matchSimpleTopKWindow(we)
 			if rnIdx >= 0 || !ok || wk != rnHint.kind {
-				return nil, false, nil
+				return false, nil
 			}
 			rnIdx = i
 			winExpr = we
 			continue
 		}
 		if exprHasWindow(item.Expr) || !exprIsNonFallibleForTopK(item.Expr) {
-			return nil, false, nil
+			return false, nil
 		}
 	}
 	if rnIdx < 0 || winExpr == nil {
-		return nil, false, nil
+		return false, nil
 	}
 	if rnHint.rnColIdx >= 0 && rnIdx != rnHint.rnColIdx {
-		return nil, false, nil
+		return false, nil
 	}
 	for _, ob := range stmt.OrderBy {
 		if exprHasWindow(ob.Expr) || cb1b9ExprHasSubquery(ob.Expr) || containsNonWindowAggregate(ob.Expr) {
-			return nil, false, nil
+			return false, nil
 		}
 	}
 
 	selIsPart, pErr := selectInvolvesPartitionedParent(ec.mgr, stmt)
 	if pErr != nil {
-		return nil, false, pErr
+		return false, pErr
 	}
 	if selIsPart {
-		return nil, false, nil
+		return false, nil
 	}
 
 	col, err := ec.mgr.OpenCollection(stmt.From.Name)
 	if err != nil {
 		if errors.Is(err, collections.ErrCollectionNotFound) {
-			return nil, false, nil
+			return false, nil
 		}
-		return nil, false, err
+		return false, err
 	}
 	meta := col.Meta()
 	if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled {
-		return nil, false, nil
+		return false, nil
 	}
 	if selectHasMixedJSONWithLookup(stmt, meta, nil) {
-		return nil, false, nil
+		return false, nil
 	}
 
 	colTypeByLower := make(map[string]collections.ColumnStoreColumn, len(meta.Options.ColumnStore.Columns))
@@ -2664,7 +2783,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 		// Decline streaming Top-K when declared column names collide under
 		// case folding (e.g. "AMOUNT" and "amount") so exact bindings survive.
 		if allDeclaredLower[low] {
-			return nil, false, nil
+			return false, nil
 		}
 		allDeclaredLower[low] = true
 		if !collections.ColumnarProjectedScanSupportsType(f.ValueType) {
@@ -2676,7 +2795,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 		colTypeByLower[low] = f
 	}
 	if len(colTypeByLower) == 0 {
-		return nil, false, nil
+		return false, nil
 	}
 
 	// Collect minimal set of referenced declared columns.
@@ -2766,7 +2885,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 		collectCols(ob.Expr)
 	}
 	if !collectOk || len(reqCols) == 0 {
-		return nil, false, nil
+		return false, nil
 	}
 
 	// Build minimal schema memTable for expression compilation, preserving
@@ -2786,21 +2905,21 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 	if whereExpr != nil {
 		whereCE, err = compileMemExpr(whereExpr, schemaTbl, ec.params)
 		if err != nil {
-			return nil, false, nil
+			return false, nil
 		}
 	}
 	partCEs := make([]*compiledMemExpr, len(winExpr.Over.PartitionBy))
 	for i, pe := range winExpr.Over.PartitionBy {
 		partCEs[i], err = compileMemExpr(pe, schemaTbl, ec.params)
 		if err != nil {
-			return nil, false, nil
+			return false, nil
 		}
 	}
 	orderCEs := make([]*compiledMemExpr, len(winExpr.Over.OrderBy))
 	for i, oe := range winExpr.Over.OrderBy {
 		orderCEs[i], err = compileMemExpr(oe.Expr, schemaTbl, ec.params)
 		if err != nil {
-			return nil, false, nil
+			return false, nil
 		}
 	}
 	// Non-window payload projections in original SELECT order (excluding rnIdx).
@@ -2817,7 +2936,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 		}
 		ce, cErr := compileMemExpr(item.Expr, schemaTbl, ec.params)
 		if cErr != nil {
-			return nil, false, nil
+			return false, nil
 		}
 		payloadExprs = append(payloadExprs, ce)
 	}
@@ -2833,7 +2952,10 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 	if ec.budget != nil && ec.budget.limit > 0 {
 		remaining := ec.budget.limit - ec.budget.used
 		if remaining <= 0 {
-			return nil, true, fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used, ec.budget.limit)
+			return true, fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used, ec.budget.limit)
+		}
+		if maxWorkBudget > 0 && maxWorkBudget < remaining {
+			remaining = maxWorkBudget
 		}
 		budgetLimit = remaining
 		spillTrigger = remaining / 2
@@ -2959,6 +3081,9 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 			windowTopKPreFilterActive.Add(1)
 		}
 	}
+	// whereCols is the exact prefix reqCols[:nWhere]; decode only those columns
+	// before evaluating whereCE so filtered-out rows skip decoding payload columns.
+	nWhere := len(whereCols)
 	windowTopKColumnarHits.Add(1)
 	_, scanErr := col.ScanProjectedColumnsParallel(ec.ctx, reqCols, scanOpts, func(_ int, batch *collections.ProjectedColumnBatch) error {
 		emittedAny = true
@@ -2971,16 +3096,32 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 			if batch.Visible != nil && !batch.Visible[r] {
 				continue
 			}
-			for ci := range reqCols {
-				rowBuf[ci] = cb1b4ReadProjectedValue(&batch.Columns[ci], r, reqUnsigned[ci], &strBuf)
-			}
-			if whereCE != nil {
+			if whereCE != nil && nWhere > 0 && nWhere < len(reqCols) {
+				for ci := 0; ci < nWhere; ci++ {
+					rowBuf[ci] = cb1b4ReadProjectedValue(&batch.Columns[ci], r, reqUnsigned[ci], &strBuf)
+				}
 				ok, err := whereCE.evalBool(rowBuf)
 				if err != nil {
 					return err
 				}
 				if !ok {
 					continue
+				}
+				for ci := nWhere; ci < len(reqCols); ci++ {
+					rowBuf[ci] = cb1b4ReadProjectedValue(&batch.Columns[ci], r, reqUnsigned[ci], &strBuf)
+				}
+			} else {
+				for ci := range reqCols {
+					rowBuf[ci] = cb1b4ReadProjectedValue(&batch.Columns[ci], r, reqUnsigned[ci], &strBuf)
+				}
+				if whereCE != nil {
+					ok, err := whereCE.evalBool(rowBuf)
+					if err != nil {
+						return err
+					}
+					if !ok {
+						continue
+					}
 				}
 			}
 			for i, ce := range partCEs {
@@ -3046,9 +3187,9 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 	})
 	if scanErr != nil {
 		if !emittedAny && errors.Is(scanErr, collections.ErrColumnQueryPlanUnsupported) {
-			return nil, false, nil
+			return false, nil
 		}
-		return nil, false, scanErr
+		return false, scanErr
 	}
 
 	outTbl := newMemTable(outCols)
@@ -3077,6 +3218,11 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 			}
 		}
 	}
+	if onSchema != nil {
+		if err := onSchema(outTbl); err != nil {
+			return true, err
+		}
+	}
 
 	emitFromReducer := func(rd *cb1b4TopKReducer) error {
 		for i := range rd.parts {
@@ -3091,11 +3237,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 						pIdx++
 					}
 				}
-				if err := ec.budget.addValues(outRow); err != nil {
-					return err
-				}
-				outTbl.rows = append(outTbl.rows, outRow)
-				return nil
+				return emitRow(outRow)
 			})
 			rd.parts[i] = cb1b4TopKPartition{}
 			if err != nil {
@@ -3111,7 +3253,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 			if err := ec.budget.addBytes(redBytes); err != nil {
 				ec.budget.releaseBytes(redBytes)
 				red.reset()
-				return nil, false, err
+				return false, err
 			}
 		}
 		emitErr := emitFromReducer(red)
@@ -3120,16 +3262,16 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 			ec.budget.releaseBytes(redBytes)
 		}
 		if emitErr != nil {
-			return nil, false, emitErr
+			return false, emitErr
 		}
 	} else {
 		// Flush remaining mini-reducer rows, seal, and reduce partition-by-partition.
 		if err := red.flushToSpillStore(spillStore, numParts, len(partCEs), len(orderCEs), len(payloadExprs), &spillCurMem, &spillPkMem, budgetLimit, red.bytesUsed); err != nil {
-			return nil, false, err
+			return false, err
 		}
 		red.reset()
 		if err := spillStore.SealForRead(); err != nil {
-			return nil, false, err
+			return false, err
 		}
 		if hk := testCB1B4TopKSpillHook.Load(); hk != nil && *hk != nil {
 			(*hk)(spillStore.SpilledBytes(), spillStore.SpilledChunks())
@@ -3143,7 +3285,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 			if ec.budget != nil && ec.budget.limit > 0 {
 				readNeed := int64(spillStore.ReaderBufSize()) + spillStore.PartitionMaxChunkBytes(p)
 				if ec.budget.used+spillCurMem.Load()+readNeed > ec.budget.limit {
-					return nil, false, fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used+spillCurMem.Load()+readNeed, ec.budget.limit)
+					return false, fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used+spillCurMem.Load()+readNeed, ec.budget.limit)
 				}
 			}
 			partRed.reset()
@@ -3208,17 +3350,17 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 			if readErr != nil {
 				partRed.reset()
 				releaseBucket()
-				return nil, false, readErr
+				return false, readErr
 			}
 			emitErr := emitFromReducer(partRed)
 			partRed.reset()
 			releaseBucket()
 			if emitErr != nil {
-				return nil, false, emitErr
+				return false, emitErr
 			}
 		}
 		partRed.reset()
 	}
 
-	return outTbl, true, nil
+	return true, nil
 }

@@ -2237,3 +2237,622 @@ func TestCB1B10_BudgetedJoinPushdownOver8192_AndSpillProbePrefilter(t *testing.T
 		}
 	}
 }
+
+func TestCB1B13_Q027_Q014_Q007_Q073_Q100(t *testing.T) {
+	mgr, refDB, cleanup := cb1b6OpenTestDB(t)
+	defer cleanup()
+
+	cb1b6CreateAndSeedHits(t, mgr, refDB, 2400)
+
+	rawLoads := cb1b6TrackRawLoads(t)
+	var spillDirsMu sync.Mutex
+	var spillDirs []string
+	var cteSpillMu sync.Mutex
+	cteSpillPartCol := make(map[string]string)
+	var cteSpillCount atomic.Int64
+	var tinyNativeGBHits atomic.Int64
+
+	hooks := &joinCTESpillTestHooks{
+		onSpillDir: func(dir string) {
+			spillDirsMu.Lock()
+			spillDirs = append(spillDirs, dir)
+			spillDirsMu.Unlock()
+		},
+		onCTESpill: func(cteName, partCol string, _ int64, _ int64) {
+			cteSpillCount.Add(1)
+			cteSpillMu.Lock()
+			cteSpillPartCol[cteName] = partCol
+			cteSpillMu.Unlock()
+		},
+		onTinyJoinNativeGroupBy: func(table string, _ int) {
+			if table == "hits" || table == "cb1b13_num_edge" {
+				tinyNativeGBHits.Add(1)
+			}
+		},
+	}
+	prevHooks := testJoinCTESpillHooks.Swap(hooks)
+	defer testJoinCTESpillHooks.Store(prevHooks)
+
+	t.Run("t1_q027_in_mem_cte_not_exists_tight_budget_spill_no_oom", func(t *testing.T) {
+		// Pre-populate an in-memory CTE `d` consuming most of a tight 512 KiB
+		// budget (exact q027 failure mode where duplicating `d` in RAM OOMs by
+		// bytes), and verify both 2-key (b.dy = a.dy - 1) and 1-key + local
+		// filter NOT EXISTS queries succeed via queryspill with exact parity.
+		const nUsers = 600
+		dRows := make([][]query.Value, 0, nUsers*3)
+		for u := int64(1); u <= nUsers; u++ {
+			dRows = append(dRows,
+				[]query.Value{query.Int64Value(u), query.Int64Value(1)},
+				[]query.Value{query.Int64Value(u), query.Int64Value(2)},
+			)
+			if u%2 == 0 {
+				dRows = append(dRows, []query.Value{query.Int64Value(u), query.Int64Value(3)})
+			}
+		}
+		dTbl := newMemTable([]string{"UserID", "dy"})
+		dTbl.rows = dRows
+
+		queries := []struct {
+			name string
+			q    string
+		}{
+			{
+				name: "two_key_dy_minus_1",
+				q: `SELECT a.dy, COUNT(*) AS cnt
+					FROM d a
+					WHERE NOT EXISTS (
+						SELECT 1 FROM d b WHERE b.UserID = a.UserID AND b.dy = a.dy - 1
+					)
+					GROUP BY a.dy
+					ORDER BY a.dy`,
+			},
+			{
+				name: "one_key_plus_right_local_filter",
+				q: `SELECT a.dy, COUNT(*) AS cnt
+					FROM d a
+					WHERE NOT EXISTS (
+						SELECT 1 FROM d b WHERE b.UserID = a.UserID AND b.dy = 3
+					)
+					GROUP BY a.dy
+					ORDER BY a.dy`,
+			},
+		}
+		for _, tc := range queries {
+			t.Run(tc.name, func(t *testing.T) {
+				parsed, err := Parse(tc.q)
+				if err != nil {
+					t.Fatalf("Parse: %v", err)
+				}
+				resolved, err := resolveSelectWithSearchPath(context.Background(), mgr, nil, parsed.(*SelectStmt))
+				if err != nil {
+					t.Fatalf("resolveSelect: %v", err)
+				}
+				refOpts := query.QueryOptions{NullSemantics: query.NullSemanticsSQL}
+				refEC := &extendedExecCtx{
+					ctx:    context.Background(),
+					mgr:    mgr,
+					opts:   refOpts,
+					budget: newMemBudget(refOpts),
+					ctes:   map[string]*memTable{"d": dTbl},
+				}
+				wantTbl, err := refEC.evalSelect(resolved, nil)
+				if err != nil {
+					t.Fatalf("ref evalSelect: %v", err)
+				}
+
+				tightOpts := query.QueryOptions{
+					NullSemantics:  query.NullSemanticsSQL,
+					MaxMemoryBytes: 512 << 10,
+				}
+				tightBudget := newMemBudget(tightOpts)
+				tightBudget.used = 360 << 10 // only 152 KiB remaining while d has 1,500 rows
+				tightEC := &extendedExecCtx{
+					ctx:    context.Background(),
+					mgr:    mgr,
+					opts:   tightOpts,
+					budget: tightBudget,
+					ctes:   map[string]*memTable{"d": dTbl},
+				}
+				gotTbl, err := tightEC.evalSelect(resolved, nil)
+				if err != nil {
+					t.Fatalf("tight evalSelect(%s) failed: %v", tc.name, err)
+				}
+				if len(gotTbl.rows) != len(wantTbl.rows) || len(wantTbl.rows) == 0 {
+					t.Fatalf("%s row count mismatch: got=%d want=%d", tc.name, len(gotTbl.rows), len(wantTbl.rows))
+				}
+				for i := range wantTbl.rows {
+					if !valueTuplesEqual(gotTbl.rows[i], wantTbl.rows[i]) {
+						t.Fatalf("%s row %d mismatch: got=%v want=%v", tc.name, i, gotTbl.rows[i], wantTbl.rows[i])
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("t2_q014_production_budget_no_premature_spill", func(t *testing.T) {
+		if got := chooseJoinSpillTrigger(100 << 20); got != 75<<20 {
+			t.Fatalf("chooseJoinSpillTrigger(100 MiB) = %d, want %d", got, 75<<20)
+		}
+		if got := chooseJoinSpillTrigger(512 << 10); got != 128<<10 {
+			t.Fatalf("chooseJoinSpillTrigger(512 KiB) = %d, want %d", got, 128<<10)
+		}
+		q014 := `WITH per_min AS (
+				SELECT RemoteIP - RemoteIP % 256 AS net24,
+				       EXTRACT(HOUR FROM EventTime) * 60 + EXTRACT(MINUTE FROM EventTime) AS minute_of_day,
+				       COUNT(*) AS c
+				FROM hits
+				GROUP BY RemoteIP - RemoteIP % 256, EXTRACT(HOUR FROM EventTime) * 60 + EXTRACT(MINUTE FROM EventTime)
+			),
+			stats AS (
+				SELECT net24, COUNT(*) AS active_minutes, SUM(c) AS total_hits, MAX(c) AS peak
+				FROM per_min
+				GROUP BY net24
+				HAVING COUNT(*) >= 2
+			),
+			peaks AS (
+				SELECT p.net24, p.minute_of_day,
+				       ROW_NUMBER() OVER (PARTITION BY p.net24 ORDER BY p.c DESC, p.minute_of_day ASC) AS rn
+				FROM per_min p
+				JOIN stats s ON p.net24 = s.net24
+			)
+			SELECT s.net24, s.active_minutes, s.total_hits, s.peak, pk.minute_of_day
+			FROM stats s
+			JOIN peaks pk ON s.net24 = pk.net24
+			WHERE pk.rn = 1
+			ORDER BY s.total_hits DESC, s.net24
+			LIMIT 20`
+		want := cb1b6QueryRows(t, refDB, q014)
+
+		prodDB := OpenDB(mgr, WithMaxMemoryBytes(16<<20))
+		defer func() { _ = prodDB.Close() }()
+		cteSpillCount.Store(0)
+		gotProd := cb1b6QueryRows(t, prodDB, q014)
+		if n := cteSpillCount.Load(); n != 0 {
+			t.Fatalf("q014 under 16 MiB budget spilled %d CTE(s), expected 0 premature spills", n)
+		}
+		cb1b6AssertRowsEqual(t, "q014_prod_no_premature_spill", gotProd, want)
+
+		tightDB := OpenDB(mgr, WithMaxMemoryBytes(512<<10))
+		defer func() { _ = tightDB.Close() }()
+		gotTight := cb1b6QueryRows(t, tightDB, q014)
+		cb1b6AssertRowsEqual(t, "q014_tight_spill_parity", gotTight, want)
+	})
+
+	t.Run("t3_q007_firsts_topk_spill_aligned_with_utot", func(t *testing.T) {
+		q007 := `WITH firsts AS (
+				SELECT UserID, TraficSourceID,
+				       ROW_NUMBER() OVER (PARTITION BY UserID ORDER BY EventTime, WatchID) AS rn
+				FROM hits
+				WHERE EventDate >= '2013-07-01' AND EventDate <= '2013-07-07'
+			),
+			utot AS (
+				SELECT UserID, COUNT(*) AS total_hits, COUNT(DISTINCT EventDate) AS active_days
+				FROM hits
+				WHERE EventDate >= '2013-07-01' AND EventDate <= '2013-07-07'
+				GROUP BY UserID
+			)
+			SELECT f.TraficSourceID AS first_source, COUNT(*) AS users,
+			       AVG(u.total_hits) AS avg_hits, AVG(u.active_days) AS avg_days
+			FROM firsts f
+			JOIN utot u ON f.UserID = u.UserID
+			WHERE f.rn = 1
+			GROUP BY f.TraficSourceID
+			HAVING COUNT(*) >= 5
+			ORDER BY users DESC, first_source
+			LIMIT 20`
+		want := cb1b6QueryRows(t, refDB, q007)
+
+		tightDB := OpenDB(mgr, WithMaxMemoryBytes(384<<10))
+		defer func() { _ = tightDB.Close() }()
+		rawLoads.Store(0)
+		cteSpillMu.Lock()
+		clear(cteSpillPartCol)
+		cteSpillMu.Unlock()
+		got := cb1b6QueryRows(t, tightDB, q007)
+		if n := rawLoads.Load(); n != 0 {
+			t.Fatalf("q007: expected 0 raw loads on hits, got %d", n)
+		}
+		cteSpillMu.Lock()
+		firstsPartCol := cteSpillPartCol["firsts"]
+		cteSpillMu.Unlock()
+		if !strings.EqualFold(firstsPartCol, "UserID") {
+			t.Fatalf("q007: expected firsts Top-K CTE to spill co-partitioned on UserID under 384 KiB, got %q", firstsPartCol)
+		}
+		cb1b6AssertRowsEqual(t, "q007_firsts_spill_aligned", got, want)
+	})
+
+	t.Run("t4_q100_q073_tiny_unique_join_native_columnar_groupby", func(t *testing.T) {
+		evalStd := func(q string) [][]any {
+			parsed, err := Parse(q)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			resolved, err := resolveSelectWithSearchPath(context.Background(), mgr, nil, parsed.(*SelectStmt))
+			if err != nil {
+				t.Fatalf("resolveSelect: %v", err)
+			}
+			opts := query.QueryOptions{NullSemantics: query.NullSemanticsSQL}
+			var ec *extendedExecCtx
+			ec = &extendedExecCtx{
+				ctx:    context.Background(),
+				mgr:    mgr,
+				opts:   opts,
+				budget: newMemBudget(opts),
+				ctes:   make(map[string]*memTable),
+				loadTable: func(_ context.Context, col *collections.Collection, name, alias string, _ *memBudget) (*memTable, error) {
+					if col == nil {
+						return nil, collections.ErrCollectionNotFound
+					}
+					return ec.loadCollectionToMemTable(col, name, alias)
+				},
+			}
+			tbl, err := ec.evalSelect(resolved, nil)
+			if err != nil {
+				t.Fatalf("std evalSelect: %v", err)
+			}
+			out := make([][]any, len(tbl.rows))
+			for i, r := range tbl.rows {
+				row := make([]any, len(r))
+				for j, v := range r {
+					switch v.Kind {
+					case query.KindNull, query.KindMissing:
+						row[j] = nil
+					case query.KindInt64:
+						row[j] = v.I64
+					case query.KindUint64:
+						row[j] = v.U64
+					case query.KindFloat64:
+						row[j] = v.F64
+					case query.KindBool:
+						row[j] = v.Bool
+					default:
+						row[j] = v.AsString()
+					}
+				}
+				out[i] = row
+			}
+			return out
+		}
+
+		// 1. q100: single-key unique build CTE with v.users in GROUP BY + AVG(CAST(...))
+		q100 := `WITH versions AS (
+				SELECT SilverlightVersion3 AS sv, COUNT(DISTINCT UserID) AS users
+				FROM hits
+				WHERE SilverlightVersion3 <> 0
+				GROUP BY SilverlightVersion3
+				HAVING COUNT(DISTINCT UserID) >= 10
+			)
+			SELECT h.SilverlightVersion3 AS sv3, v.users, COUNT(*) AS views, SUM(h.JavaEnable) AS java_views,
+			       AVG(CAST(h.ResolutionDepth AS DOUBLE PRECISION)) AS avg_depth
+			FROM hits h
+			JOIN versions v ON h.SilverlightVersion3 = v.sv
+			GROUP BY h.SilverlightVersion3, v.users
+			ORDER BY views DESC, sv3
+			LIMIT 20`
+		want100 := evalStd(q100)
+		rawLoads.Store(0)
+		tinyNativeGBHits.Store(0)
+		got100 := cb1b6QueryRows(t, refDB, q100)
+		if n := rawLoads.Load(); n != 0 {
+			t.Fatalf("q100: expected 0 raw loads on hits, got %d", n)
+		}
+		if n := tinyNativeGBHits.Load(); n != 1 {
+			t.Fatalf("q100: expected tryExecTinyUniqueJoinNativeGroupBy to activate once, got %d", n)
+		}
+		cb1b6AssertRowsEqual(t, "q100_native_gb", got100, want100)
+
+		// 2. q073: composite (RegionID, CounterClass) semi-join + COUNT(DISTINCT h.RegionID)
+		q073 := `SELECT h.NetMajor, COUNT(*) AS hit_count, COUNT(DISTINCT h.RegionID) AS regions, SUM(h.IsRefresh) AS refreshes
+			FROM hits h
+			JOIN (
+				SELECT RegionID, CounterClass
+				FROM hits
+				WHERE IsRefresh = 1
+				GROUP BY RegionID, CounterClass
+				HAVING COUNT(*) >= 8
+			) rc ON h.RegionID = rc.RegionID AND h.CounterClass = rc.CounterClass
+			GROUP BY h.NetMajor
+			ORDER BY hit_count DESC, h.NetMajor
+			LIMIT 20`
+		want073 := evalStd(q073)
+		rawLoads.Store(0)
+		tinyNativeGBHits.Store(0)
+		got073 := cb1b6QueryRows(t, refDB, q073)
+		if n := rawLoads.Load(); n != 0 {
+			t.Fatalf("q073: expected 0 raw loads on hits, got %d", n)
+		}
+		if n := tinyNativeGBHits.Load(); n != 1 {
+			t.Fatalf("q073: expected tryExecTinyUniqueJoinNativeGroupBy to activate once, got %d", n)
+		}
+		cb1b6AssertRowsEqual(t, "q073_native_gb", got073, want073)
+
+		// 3. Ungrouped aggregates (COUNT/SUM/AVG/MIN/MAX) over unique build key
+		qUngrp := `WITH v(sv) AS (VALUES (1), (2))
+			SELECT COUNT(*) AS cnt, SUM(h.Age) AS sum_a, AVG(h.Age) AS avg_a, MIN(h.Age) AS min_a, MAX(h.Age) AS max_a
+			FROM hits h
+			INNER JOIN v ON h.SilverlightVersion3 = v.sv`
+		wantUngrp := evalStd(qUngrp)
+		rawLoads.Store(0)
+		tinyNativeGBHits.Store(0)
+		gotUngrp := cb1b6QueryRows(t, refDB, qUngrp)
+		if n := tinyNativeGBHits.Load(); n != 1 {
+			t.Fatalf("ungrouped unique join: expected native GROUP BY rewrite activation, got %d", n)
+		}
+		cb1b6AssertRowsEqual(t, "ungrouped_native_gb", gotUngrp, wantUngrp)
+
+		// 4. Duplicate build keys MUST decline native GROUP BY rewrite (multiplicity safety).
+		qDup := `WITH dup_v(sv, tag) AS (VALUES (1, 'a'), (1, 'b'))
+			SELECT h.SilverlightVersion3, COUNT(*) AS cnt
+			FROM hits h
+			INNER JOIN dup_v v ON h.SilverlightVersion3 = v.sv
+			GROUP BY h.SilverlightVersion3`
+		wantDup := evalStd(qDup)
+		tinyNativeGBHits.Store(0)
+		gotDup := cb1b6QueryRows(t, refDB, qDup)
+		if n := tinyNativeGBHits.Load(); n != 0 {
+			t.Fatalf("duplicate-key build MUST decline native GROUP BY rewrite, got %d activations", n)
+		}
+		cb1b6AssertRowsEqual(t, "dup_build_declined", gotDup, wantDup)
+
+		// 5. LEFT JOIN MUST decline native GROUP BY rewrite (NULL extension safety).
+		qLeft := `WITH small_l(sv, tag) AS (VALUES (1, 'hit'), (999, 'miss'))
+			SELECT l.tag, COUNT(h.WatchID) AS matched_hits
+			FROM small_l l
+			LEFT JOIN hits h ON l.sv = h.SilverlightVersion3
+			GROUP BY l.tag
+			ORDER BY l.tag`
+		wantLeft := evalStd(qLeft)
+		tinyNativeGBHits.Store(0)
+		gotLeft := cb1b6QueryRows(t, refDB, qLeft)
+		if n := tinyNativeGBHits.Load(); n != 0 {
+			t.Fatalf("LEFT JOIN MUST decline native GROUP BY rewrite, got %d activations", n)
+		}
+		cb1b6AssertRowsEqual(t, "left_join_declined", gotLeft, wantLeft)
+
+		// 6. Constant integer GROUP BY alias (e.g. `SELECT 99 AS tag ... GROUP BY tag`)
+		// must NOT fail with ErrSyntax ordinal error in preStmt.GroupBy.
+		qConstGrp := `WITH v(sv) AS (VALUES (1), (2))
+			SELECT 99 AS tag, COUNT(*) AS cnt
+			FROM hits h
+			INNER JOIN v ON h.SilverlightVersion3 = v.sv
+			GROUP BY tag`
+		wantConstGrp := evalStd(qConstGrp)
+		gotConstGrp := cb1b6QueryRows(t, refDB, qConstGrp)
+		cb1b6AssertRowsEqual(t, "const_int_alias_groupby", gotConstGrp, wantConstGrp)
+
+		// 7. Derived CTE subquery with swapped ColumnAliases ((SELECT * FROM d) AS y(b, a))
+		// must preserve aliased column mapping in NOT EXISTS inner correlation evaluation.
+		qColAliasSwap := `WITH d(a, b) AS (VALUES (1, 10), (2, 20), (10, 99))
+			SELECT x.a, x.b
+			FROM d x
+			WHERE NOT EXISTS (
+				SELECT 1 FROM (SELECT * FROM d) AS y(b, a) WHERE y.a = x.a
+			)
+			ORDER BY x.a`
+		wantSwap := evalStd(qColAliasSwap)
+		gotSwap := cb1b6QueryRows(t, refDB, qColAliasSwap)
+		cb1b6AssertRowsEqual(t, "cte_derived_column_aliases_swap_not_exists", gotSwap, wantSwap)
+	})
+
+	t.Run("r1_review_regressions_overflow_nan_fallible_dedup", func(t *testing.T) {
+		ctx := context.Background()
+		tightDB := OpenDB(mgr, WithMaxMemoryBytes(384<<10))
+		defer func() { _ = tightDB.Close() }()
+
+		// Create a dedicated columnar table with BIGINT and DOUBLE columns for
+		// exact >64-bit integer SUM/AVG overflow cancellation and float NaN/+Inf/-Inf parity.
+		cb1b6ExecMust(t, refDB, `CREATE TABLE cb1b13_num_edge (
+			k BIGINT NOT NULL,
+			bigv BIGINT NOT NULL,
+			fv DOUBLE PRECISION NOT NULL
+		) ENGINE = column`)
+		const maxI = int64(math.MaxInt64)
+		insertStmts := []string{
+			// Key 1: 3*MaxInt64 (overflows int64/uint64 in native SUM -> must decline and preserve exact sumBig)
+			fmt.Sprintf("INSERT INTO cb1b13_num_edge (_id, k, bigv, fv) VALUES ('e0', 1, %d, 1.0)", maxI),
+			fmt.Sprintf("INSERT INTO cb1b13_num_edge (_id, k, bigv, fv) VALUES ('e1', 1, %d, 2.0)", maxI),
+			fmt.Sprintf("INSERT INTO cb1b13_num_edge (_id, k, bigv, fv) VALUES ('e2', 1, %d, 3.0)", maxI),
+			// Key 2: 3*-MaxInt64 + 1 (exact total SUM across keys 1+2 = 1)
+			fmt.Sprintf("INSERT INTO cb1b13_num_edge (_id, k, bigv, fv) VALUES ('e3', 2, %d, 1.0)", -maxI),
+			fmt.Sprintf("INSERT INTO cb1b13_num_edge (_id, k, bigv, fv) VALUES ('e4', 2, %d, 2.0)", -maxI),
+			fmt.Sprintf("INSERT INTO cb1b13_num_edge (_id, k, bigv, fv) VALUES ('e5', 2, %d, 3.0)", -maxI),
+			"INSERT INTO cb1b13_num_edge (_id, k, bigv, fv) VALUES ('e6', 2, 1, 4.0)",
+		}
+		for i, ins := range insertStmts {
+			if _, eErr := refDB.Exec(ins); eErr != nil {
+				t.Fatalf("INSERT edge row %d: %v", i, eErr)
+			}
+		}
+
+		evalStdEdge := func(q string) [][]any {
+			parsed, pErr := Parse(q)
+			if pErr != nil {
+				t.Fatalf("Parse: %v", pErr)
+			}
+			resolved, rErr := resolveSelectWithSearchPath(ctx, mgr, nil, parsed.(*SelectStmt))
+			if rErr != nil {
+				t.Fatalf("resolveSelect: %v", rErr)
+			}
+			opts := query.QueryOptions{NullSemantics: query.NullSemanticsSQL}
+			var ec *extendedExecCtx
+			ec = &extendedExecCtx{
+				ctx:    ctx,
+				mgr:    mgr,
+				opts:   opts,
+				budget: newMemBudget(opts),
+				ctes:   make(map[string]*memTable),
+				loadTable: func(_ context.Context, col *collections.Collection, name, alias string, _ *memBudget) (*memTable, error) {
+					if col == nil {
+						return nil, collections.ErrCollectionNotFound
+					}
+					return ec.loadCollectionToMemTable(col, name, alias)
+				},
+			}
+			tbl, eErr := ec.evalSelect(resolved, nil)
+			if eErr != nil {
+				t.Fatalf("std evalSelect: %v", eErr)
+			}
+			out := make([][]any, len(tbl.rows))
+			for i, r := range tbl.rows {
+				row := make([]any, len(r))
+				for j, v := range r {
+					switch v.Kind {
+					case query.KindNull, query.KindMissing:
+						row[j] = nil
+					case query.KindInt64:
+						row[j] = v.I64
+					case query.KindUint64:
+						row[j] = v.U64
+					case query.KindFloat64:
+						row[j] = v.F64
+					case query.KindBool:
+						row[j] = v.Bool
+					default:
+						row[j] = v.AsString()
+					}
+				}
+				out[i] = row
+			}
+			return out
+		}
+
+		// 1. Exact >64-bit integer SUM/AVG overflow cancellation across matched build keys.
+		qIntOverflow := `WITH keys(k) AS (VALUES (1), (2))
+			SELECT SUM(e.bigv) AS total_big, COUNT(e.bigv) AS cnt_big, AVG(e.bigv) AS avg_big
+			FROM cb1b13_num_edge e
+			INNER JOIN keys ON e.k = keys.k`
+		wantOv := evalStdEdge(qIntOverflow)
+		tinyNativeGBHits.Store(0)
+		gotOv := cb1b6QueryRows(t, refDB, qIntOverflow)
+		if n := tinyNativeGBHits.Load(); n != 0 {
+			t.Fatalf("overflowing integer SUM must decline native GROUP BY rewrite, got %d activations", n)
+		}
+		cb1b6AssertRowsEqual(t, "tiny_join_int_overflow_exact", gotOv, wantOv)
+
+		// 2. Float AVG with NaN (10.0, NaN, 10.0 -> AVG = 10.0, not 20/3) and
+		// opposite infinities (+Inf, -Inf -> SUM = NaN, AVG = NaN, not NULL).
+		qFloatNaN := `WITH keys(k) AS (VALUES (1))
+			SELECT SUM(CASE WHEN e.fv = 2.0 THEN CAST('NaN' AS DOUBLE PRECISION) ELSE 10.0 END) AS s,
+			       AVG(CASE WHEN e.fv = 2.0 THEN CAST('NaN' AS DOUBLE PRECISION) ELSE 10.0 END) AS a
+			FROM cb1b13_num_edge e
+			INNER JOIN keys ON e.k = keys.k`
+		wantFNaN := evalStdEdge(qFloatNaN)
+		tinyNativeGBHits.Store(0)
+		gotFNaN := cb1b6QueryRows(t, refDB, qFloatNaN)
+		if n := tinyNativeGBHits.Load(); n != 0 {
+			t.Fatalf("float SUM/AVG must decline native GROUP BY rewrite, got %d activations", n)
+		}
+		cb1b6AssertRowsEqual(t, "tiny_join_float_nan_avg", gotFNaN, wantFNaN)
+
+		qFloatInf := `WITH keys(k) AS (VALUES (2))
+			SELECT SUM(CASE WHEN e.fv = 1.0 THEN CAST('Infinity' AS DOUBLE PRECISION) WHEN e.fv = 2.0 THEN CAST('-Infinity' AS DOUBLE PRECISION) ELSE 0.0 END) AS s,
+			       AVG(CASE WHEN e.fv = 1.0 THEN CAST('Infinity' AS DOUBLE PRECISION) WHEN e.fv = 2.0 THEN CAST('-Infinity' AS DOUBLE PRECISION) ELSE 0.0 END) AS a
+			FROM cb1b13_num_edge e
+			INNER JOIN keys ON e.k = keys.k`
+		wantFInf := evalStdEdge(qFloatInf)
+		gotFInf := cb1b6QueryRows(t, refDB, qFloatInf)
+		if len(gotFInf) != 1 || len(wantFInf) != 1 {
+			t.Fatalf("float +Inf/-Inf row count mismatch: got=%v want=%v", gotFInf, wantFInf)
+		}
+		for ci := 0; ci < 2; ci++ {
+			gf, gok := gotFInf[0][ci].(float64)
+			wf, wok := wantFInf[0][ci].(float64)
+			if !gok || !wok || !math.IsNaN(gf) || !math.IsNaN(wf) {
+				t.Fatalf("float +Inf/-Inf col %d: expected NaN on both, got=%v want=%v", ci, gotFInf[0][ci], wantFInf[0][ci])
+			}
+		}
+
+		// 3. Domain-filtered fallible inner key in streamed CTE NOT EXISTS
+		// (`r.id = 999` excluded by candidate domain `r.id IN (1, 2)` before
+		// `CAST(r.code_s AS BIGINT)` runs -> succeeds with [[2]]).
+		qDomainFilterFallible := `WITH l(id, code) AS (VALUES (1, 10), (2, 20)),
+			r(id, code_s) AS (VALUES (1, '10'), (999, 'not_a_number'))
+			SELECT l.id
+			FROM l
+			WHERE NOT EXISTS (
+				SELECT 1 FROM r WHERE r.id = l.id AND CAST(r.code_s AS BIGINT) = l.code
+			)
+			ORDER BY l.id`
+		wantDF := [][]any{{int64(2)}}
+		gotDFRef := cb1b6QueryRows(t, refDB, qDomainFilterFallible)
+		cb1b6AssertRowsEqual(t, "not_exists_domain_filtered_fallible_ref", gotDFRef, wantDF)
+		gotDFTight := cb1b6QueryRows(t, tightDB, qDomainFilterFallible)
+		cb1b6AssertRowsEqual(t, "not_exists_domain_filtered_fallible_tight", gotDFTight, wantDF)
+
+		// 4. Direct tryExecCTENotExistsSpilled infallibility checks:
+		//    (a) Fallible right correlation key MUST decline (handled=false).
+		//    (b) Fallible secondary left correlation key short-circuits on primary
+		//        key match so unmatched `(2, 'not_a_number')` does not error.
+		runDirectSpilledNotExists := func(q string, lCols []string, lRows [][]query.Value, rCols []string, rRows [][]query.Value) (*memTable, bool, error) {
+			parsed, pErr := Parse(q)
+			if pErr != nil {
+				t.Fatalf("Parse direct spilled NOT EXISTS: %v", pErr)
+			}
+			opts := query.QueryOptions{NullSemantics: query.NullSemanticsSQL, MaxMemoryBytes: 512 << 10}
+			lTbl := newMemTable(lCols)
+			lTbl.rows = lRows
+			rTbl := newMemTable(rCols)
+			rTbl.rows = rRows
+			ec := &extendedExecCtx{
+				ctx:    ctx,
+				mgr:    mgr,
+				opts:   opts,
+				budget: newMemBudget(opts),
+				ctes:   map[string]*memTable{"l": lTbl, "r": rTbl},
+			}
+			return ec.tryExecCTENotExistsSpilled(parsed.(*SelectStmt), nil, true)
+		}
+		_, handledFR, errFR := runDirectSpilledNotExists(
+			`SELECT l.id FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.id = l.id AND CAST(r.code_s AS BIGINT) = l.code) ORDER BY l.id`,
+			[]string{"id", "code"},
+			[][]query.Value{{query.Int64Value(1), query.Int64Value(10)}, {query.Int64Value(2), query.Int64Value(20)}},
+			[]string{"id", "code_s"},
+			[][]query.Value{{query.Int64Value(1), query.StringValue("10")}, {query.Int64Value(999), query.StringValue("not_a_number")}},
+		)
+		if errFR != nil || handledFR {
+			t.Fatalf("fallible right correlation key must decline tryExecCTENotExistsSpilled: handled=%v err=%v", handledFR, errFR)
+		}
+
+		tblFL, handledFL, errFL := runDirectSpilledNotExists(
+			`SELECT l.id FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.id = l.id AND r.code = CAST(l.code_s AS BIGINT)) ORDER BY l.id`,
+			[]string{"id", "code_s"},
+			[][]query.Value{{query.Int64Value(1), query.StringValue("10")}, {query.Int64Value(2), query.StringValue("not_a_number")}},
+			[]string{"id", "code"},
+			[][]query.Value{{query.Int64Value(1), query.Int64Value(10)}},
+		)
+		if errFL != nil || !handledFL {
+			t.Fatalf("fallible secondary left correlation key should short-circuit on primary key: handled=%v err=%v", handledFL, errFL)
+		}
+		if len(tblFL.rows) != 1 || tblFL.rows[0][0].I64 != 2 {
+			t.Fatalf("fallible secondary left correlation key: expected [[2]], got %v", tblFL.rows)
+		}
+
+		// 5. Streamed CTE NOT EXISTS with many repeated inner keys (small distinct set)
+		// must deduplicate in memory before triggering an inner-key spill.
+		qDedup := `WITH d AS (
+				SELECT (WatchID % 4) AS k FROM hits
+			)
+			SELECT COUNT(*) AS cnt
+			FROM d a
+			WHERE NOT EXISTS (
+				SELECT 1 FROM d b WHERE b.k = a.k AND b.k < 2
+			)`
+		wantDedup := evalStdEdge(qDedup)
+		beforeSpills := cb1b10InnerCorrKeysSpillOps.Load()
+		gotDedup := cb1b6QueryRows(t, tightDB, qDedup)
+		afterSpills := cb1b10InnerCorrKeysSpillOps.Load()
+		if afterSpills != beforeSpills {
+			t.Fatalf("repeated-key CTE NOT EXISTS (4 distinct keys) should deduplicate in memory without inner-key spill, got %d spills", afterSpills-beforeSpills)
+		}
+		cb1b6AssertRowsEqual(t, "streamed_cte_inner_key_dedup_no_spill", gotDedup, wantDedup)
+	})
+
+	spillDirsMu.Lock()
+	dirsCopy := append([]string(nil), spillDirs...)
+	spillDirsMu.Unlock()
+	for _, dir := range dirsCopy {
+		if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+			t.Fatalf("leaked join spill temp dir: %s", dir)
+		}
+	}
+}

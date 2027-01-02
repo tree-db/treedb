@@ -1,0 +1,568 @@
+package sql
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+
+	"treedb.dev/collections"
+	"treedb.dev/query"
+)
+
+// tryEvalWindowOverNativeGroupBy splits a single-table SELECT that contains both
+// GROUP BY / aggregates and window functions into:
+//  1. A native columnar GROUP BY query (evalNativeSelect) honoring WHERE and
+//     HAVING with zero raw-table loadCollectionToMemTable materialization.
+//  2. Window evaluation (including rnHint Top-K via evalWindowTopK), final
+//     SELECT projection, DISTINCT, ORDER BY, and LIMIT/OFFSET over the tiny
+//     aggregated memTable.
+//
+// It returns (nil, false, nil) whenever the query shape is ineligible or the
+// native compiler declines it, preserving full fallback compatibility.
+func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
+	stmt *SelectStmt,
+	preResolvedWhere Expr,
+	preResolvedHaving Expr,
+	rnHint *rowNumberTopKHint,
+) (*memTable, bool, error) {
+	if stmt == nil || ec == nil || ec.mgr == nil || ec.loadTable != nil {
+		return nil, false, nil
+	}
+	if len(stmt.With) > 0 || stmt.setOp != nil || stmt.recursive != nil || stmt.Values != nil {
+		return nil, false, nil
+	}
+	if stmt.From.Name == "" || stmt.From.Subquery != nil || stmt.From.TableFunc != nil || stmt.From.Lateral {
+		return nil, false, nil
+	}
+	if stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.Unnest != nil {
+		return nil, false, nil
+	}
+	if _, isCTE := ec.ctes[stmt.From.Name]; isCTE {
+		return nil, false, nil
+	}
+
+	// Must have at least one window expression in SELECT/ORDER BY, and none in
+	// WHERE/GROUP BY/HAVING.
+	hasWindow := false
+	for _, item := range stmt.Select {
+		if item.Star {
+			return nil, false, nil
+		}
+		if exprHasWindow(item.Expr) {
+			hasWindow = true
+		}
+	}
+	if orderByHasWindow(stmt.OrderBy) {
+		hasWindow = true
+	}
+	if !hasWindow {
+		return nil, false, nil
+	}
+	if exprHasWindow(stmt.Where) || exprHasWindow(stmt.Having) {
+		return nil, false, nil
+	}
+	for _, g := range stmt.GroupBy {
+		if exprHasWindow(g) {
+			return nil, false, nil
+		}
+	}
+
+	// Must have GROUP BY, HAVING, or at least one non-window aggregate.
+	hasAgg := len(stmt.GroupBy) > 0 || stmt.Having != nil
+	if !hasAgg {
+		for _, item := range stmt.Select {
+			if containsNonWindowAggregate(item.Expr) {
+				hasAgg = true
+				break
+			}
+		}
+	}
+	if !hasAgg {
+		for _, ob := range stmt.OrderBy {
+			if containsNonWindowAggregate(ob.Expr) {
+				hasAgg = true
+				break
+			}
+		}
+	}
+	if !hasAgg {
+		return nil, false, nil
+	}
+
+	whereExpr := stmt.Where
+	if preResolvedWhere != nil {
+		whereExpr = preResolvedWhere
+	}
+	havingExpr := stmt.Having
+	if preResolvedHaving != nil {
+		havingExpr = preResolvedHaving
+	}
+	if exprHasSubquery(whereExpr) || exprHasSubquery(havingExpr) {
+		return nil, false, nil
+	}
+	for _, item := range stmt.Select {
+		if exprHasSubquery(item.Expr) || exprHasAdvisoryLockFunc(item.Expr) {
+			return nil, false, nil
+		}
+	}
+	for _, g := range stmt.GroupBy {
+		if exprHasSubquery(g) || exprHasAdvisoryLockFunc(g) {
+			return nil, false, nil
+		}
+	}
+	for _, ob := range stmt.OrderBy {
+		if exprHasSubquery(ob.Expr) || exprHasAdvisoryLockFunc(ob.Expr) {
+			return nil, false, nil
+		}
+	}
+
+	selIsPart, pErr := selectInvolvesPartitionedParent(ec.mgr, stmt)
+	if pErr != nil {
+		return nil, false, pErr
+	}
+	if selIsPart {
+		return nil, false, nil
+	}
+
+	col, err := ec.mgr.OpenCollection(stmt.From.Name)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	meta := col.Meta()
+	if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled || meta.Options.DocumentFormat == collections.DocumentFormatBSON {
+		return nil, false, nil
+	}
+	schemaCols := collectionDeclaredColumnNames(meta)
+	schemaColSet := make(map[string]bool, len(schemaCols))
+	for _, cn := range schemaCols {
+		schemaColSet[strings.ToLower(cn)] = true
+	}
+
+	const synthCTEName = "__cb1b4_win_agg_src"
+	if _, collides := ec.ctes[synthCTEName]; collides {
+		return nil, false, nil
+	}
+
+	// Build native GROUP BY SELECT list with collision-free synthetic aliases.
+	type nativeSlot struct {
+		expr  Expr
+		alias string
+	}
+	var nativeSlots []nativeSlot
+	var nativeSelect []SelectItem
+	nextSlot := 0
+	allocNativeSlot := func(e Expr) string {
+		alias := fmt.Sprintf("__wg_%d", nextSlot)
+		nextSlot++
+		nativeSlots = append(nativeSlots, nativeSlot{expr: e, alias: alias})
+		nativeSelect = append(nativeSelect, SelectItem{Expr: e, Alias: alias})
+		return alias
+	}
+	findSlot := func(e Expr) (string, bool) {
+		for _, sl := range nativeSlots {
+			if reflect.DeepEqual(sl.expr, e) {
+				return sl.alias, true
+			}
+		}
+		return "", false
+	}
+
+	// Resolve GROUP BY expressions (supporting positional ints and SELECT aliases
+	// when not shadowed by a real table column).
+	fromAlias := stmt.From.Alias
+	if fromAlias == "" {
+		fromAlias = stmt.From.Name
+	}
+	nativeGroupBy := make([]Expr, len(stmt.GroupBy))
+	grpSlots := make([]nativeSlot, 0, len(stmt.GroupBy))
+	grpByColLower := make(map[string]string, len(stmt.GroupBy))
+	grpByAliasLower := make(map[string]string, len(stmt.GroupBy))
+	for i, ge := range stmt.GroupBy {
+		resolved := ge
+		if lit, ok := ge.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
+			pos := int(lit.Val.I64)
+			if pos < 1 || pos > len(stmt.Select) {
+				return nil, false, nil
+			}
+			target := stmt.Select[pos-1]
+			if target.Star || exprHasWindow(target.Expr) || containsNonWindowAggregate(target.Expr) {
+				return nil, false, nil
+			}
+			resolved = target.Expr
+			if target.Alias != "" {
+				aliasName, exists := findSlot(resolved)
+				if !exists {
+					aliasName = allocNativeSlot(resolved)
+				}
+				// Only expose SELECT alias for bare lookup when it does not
+				// shadow a real table column; never put aliases into grpByColLower.
+				deferAlias := strings.ToLower(target.Alias)
+				if !schemaColSet[deferAlias] {
+					grpByAliasLower[deferAlias] = aliasName
+				}
+				grpSlots = append(grpSlots, nativeSlot{expr: resolved, alias: aliasName})
+				nativeGroupBy[i] = resolved
+				if id, ok := resolved.(*IdentExpr); ok && len(id.Parts) > 0 {
+					grpByColLower[strings.ToLower(id.Parts[len(id.Parts)-1])] = aliasName
+				}
+				continue
+			}
+		} else if id, ok := ge.(*IdentExpr); ok && len(id.Parts) == 1 {
+			lower := strings.ToLower(id.Parts[0])
+			if !schemaColSet[lower] {
+				matchedAlias := false
+				for _, item := range stmt.Select {
+					if item.Alias != "" && strings.EqualFold(item.Alias, id.Parts[0]) {
+						if exprHasWindow(item.Expr) || containsNonWindowAggregate(item.Expr) {
+							return nil, false, nil
+						}
+						resolved = item.Expr
+						aliasName, exists := findSlot(resolved)
+						if !exists {
+							aliasName = allocNativeSlot(resolved)
+						}
+						grpByAliasLower[lower] = aliasName
+						grpSlots = append(grpSlots, nativeSlot{expr: resolved, alias: aliasName})
+						nativeGroupBy[i] = resolved
+						matchedAlias = true
+						break
+					}
+				}
+				if matchedAlias {
+					continue
+				}
+			}
+		}
+		aliasName, exists := findSlot(resolved)
+		if !exists {
+			aliasName = allocNativeSlot(resolved)
+		}
+		grpSlots = append(grpSlots, nativeSlot{expr: resolved, alias: aliasName})
+		nativeGroupBy[i] = resolved
+		if id, ok := resolved.(*IdentExpr); ok && len(id.Parts) > 0 {
+			grpByColLower[strings.ToLower(id.Parts[len(id.Parts)-1])] = aliasName
+		}
+	}
+
+	// Build explicit SELECT alias map (lowercase -> exact declared casing) for
+	// ORDER BY alias preservation across mixed-case identifiers.
+	explicitSelAliases := make(map[string]string, len(stmt.Select))
+	for _, item := range stmt.Select {
+		if item.Alias != "" {
+			explicitSelAliases[strings.ToLower(item.Alias)] = item.Alias
+		}
+	}
+
+	var rewritePostGroup func(e Expr) (Expr, bool)
+	rewritePostGroup = func(e Expr) (Expr, bool) {
+		if e == nil {
+			return nil, true
+		}
+		// Match an entire GROUP BY expression directly first.
+		for _, gs := range grpSlots {
+			if reflect.DeepEqual(gs.expr, e) {
+				return &IdentExpr{Parts: []string{gs.alias}}, true
+			}
+		}
+		switch n := e.(type) {
+		case *LiteralExpr, *ParamExpr:
+			return n, true
+		case *IdentExpr:
+			if len(n.Parts) == 1 {
+				low := strings.ToLower(n.Parts[0])
+				if sl, ok := grpByColLower[low]; ok {
+					return &IdentExpr{Parts: []string{sl}}, true
+				}
+				if !schemaColSet[low] {
+					if sl, ok := grpByAliasLower[low]; ok {
+						return &IdentExpr{Parts: []string{sl}}, true
+					}
+				}
+			} else if len(n.Parts) == 2 &&
+				(strings.EqualFold(n.Parts[0], fromAlias) || strings.EqualFold(n.Parts[0], stmt.From.Name)) {
+				// Qualified t.col only resolves against real GROUP BY columns, never SELECT aliases.
+				if sl, ok := grpByColLower[strings.ToLower(n.Parts[1])]; ok {
+					return &IdentExpr{Parts: []string{sl}}, true
+				}
+			}
+			// Fail closed on ungrouped column references so the standard path
+			// reports any grouping error or handles functional dependencies.
+			return nil, false
+		case *WindowExpr:
+			if n.Func == nil || n.Over == nil {
+				return nil, false
+			}
+			if n.Func.Distinct || len(n.Func.OrderBy) > 0 || len(n.Func.WithinGroup) > 0 {
+				return nil, false
+			}
+			newArgs := make([]Expr, len(n.Func.Args))
+			for i, a := range n.Func.Args {
+				ra, ok := rewritePostGroup(a)
+				if !ok {
+					return nil, false
+				}
+				newArgs[i] = ra
+			}
+			newFunc := *n.Func
+			newFunc.Args = newArgs
+
+			newOver := *n.Over
+			if len(n.Over.PartitionBy) > 0 {
+				newPart := make([]Expr, len(n.Over.PartitionBy))
+				for i, pe := range n.Over.PartitionBy {
+					rp, ok := rewritePostGroup(pe)
+					if !ok {
+						return nil, false
+					}
+					newPart[i] = rp
+				}
+				newOver.PartitionBy = newPart
+			}
+			if len(n.Over.OrderBy) > 0 {
+				newOB := make([]OrderByItem, len(n.Over.OrderBy))
+				for i, ob := range n.Over.OrderBy {
+					ro, ok := rewritePostGroup(ob.Expr)
+					if !ok {
+						return nil, false
+					}
+					newOB[i] = ob
+					newOB[i].Expr = ro
+				}
+				newOver.OrderBy = newOB
+			}
+			if n.Over.Frame != nil {
+				nf := *n.Over.Frame
+				if nf.Start.Offset != nil {
+					rs, ok := rewritePostGroup(nf.Start.Offset)
+					if !ok {
+						return nil, false
+					}
+					nf.Start.Offset = rs
+				}
+				if nf.End.Offset != nil {
+					re, ok := rewritePostGroup(nf.End.Offset)
+					if !ok {
+						return nil, false
+					}
+					nf.End.Offset = re
+				}
+				newOver.Frame = &nf
+			}
+			return &WindowExpr{Func: &newFunc, Over: &newOver}, true
+		case *FuncExpr:
+			upper := strings.ToUpper(n.Name)
+			// Fail closed on extended-only aggregates (and ordered-set / WITHIN GROUP
+			// aggregates) that evalNativeSelect cannot compile directly.
+			switch upper {
+			case "JSONB_AGG", "JSON_AGG", "PERCENTILE_CONT", "PERCENTILE_DISC",
+				"ARRAY_AGG", "STRING_AGG", "BOOL_AND", "BOOL_OR", "EVERY", "GROUP_CONCAT",
+				"BIT_AND", "BIT_OR", "STDDEV", "STDDEV_POP", "STDDEV_SAMP",
+				"VARIANCE", "VAR_POP", "VAR_SAMP":
+				return nil, false
+			}
+			if len(n.WithinGroup) > 0 || len(n.OrderBy) > 0 {
+				return nil, false
+			}
+			if isAggregateFuncName(upper) {
+				sl, exists := findSlot(n)
+				if !exists {
+					sl = allocNativeSlot(n)
+				}
+				return &IdentExpr{Parts: []string{sl}}, true
+			}
+			if n.Distinct {
+				return nil, false
+			}
+			newArgs := make([]Expr, len(n.Args))
+			for i, a := range n.Args {
+				ra, ok := rewritePostGroup(a)
+				if !ok {
+					return nil, false
+				}
+				newArgs[i] = ra
+			}
+			cp := *n
+			cp.Args = newArgs
+			return &cp, true
+		case *BinaryExpr:
+			l, lok := rewritePostGroup(n.Left)
+			r, rok := rewritePostGroup(n.Right)
+			if !lok || !rok {
+				return nil, false
+			}
+			return &BinaryExpr{Op: n.Op, Left: l, Right: r}, true
+		case *UnaryExpr:
+			ch, ok := rewritePostGroup(n.Child)
+			if !ok {
+				return nil, false
+			}
+			return &UnaryExpr{Op: n.Op, Child: ch}, true
+		case *CastExpr:
+			ch, ok := rewritePostGroup(n.Expr)
+			if !ok {
+				return nil, false
+			}
+			return &CastExpr{Expr: ch, TargetType: n.TargetType}, true
+		case *BetweenExpr:
+			ch, ok1 := rewritePostGroup(n.Child)
+			lo, ok2 := rewritePostGroup(n.Low)
+			hi, ok3 := rewritePostGroup(n.High)
+			if !ok1 || !ok2 || !ok3 {
+				return nil, false
+			}
+			return &BetweenExpr{Child: ch, Low: lo, High: hi, Negated: n.Negated}, true
+		case *InExpr:
+			ch, ok := rewritePostGroup(n.Child)
+			if !ok {
+				return nil, false
+			}
+			list := make([]Expr, len(n.List))
+			for i, item := range n.List {
+				ri, ok := rewritePostGroup(item)
+				if !ok {
+					return nil, false
+				}
+				list[i] = ri
+			}
+			return &InExpr{Child: ch, List: list, Negated: n.Negated}, true
+		case *LikeExpr:
+			ch, ok1 := rewritePostGroup(n.Child)
+			pat, ok2 := rewritePostGroup(n.Pattern)
+			if !ok1 || !ok2 {
+				return nil, false
+			}
+			return &LikeExpr{Child: ch, Pattern: pat, CaseInsensitive: n.CaseInsensitive, Negated: n.Negated}, true
+		case *CaseExpr:
+			op, ok := rewritePostGroup(n.Operand)
+			if !ok {
+				return nil, false
+			}
+			el, ok := rewritePostGroup(n.Else)
+			if !ok {
+				return nil, false
+			}
+			whens := make([]CaseWhen, len(n.Whens))
+			for i, w := range n.Whens {
+				c, ok1 := rewritePostGroup(w.Cond)
+				r, ok2 := rewritePostGroup(w.Result)
+				if !ok1 || !ok2 {
+					return nil, false
+				}
+				whens[i] = CaseWhen{Cond: c, Result: r}
+			}
+			return &CaseExpr{Operand: op, Whens: whens, Else: el}, true
+		case *ArrayExpr:
+			elems := make([]Expr, len(n.Elements))
+			for i, el := range n.Elements {
+				rel, ok := rewritePostGroup(el)
+				if !ok {
+					return nil, false
+				}
+				elems[i] = rel
+			}
+			return &ArrayExpr{Elements: elems}, true
+		case *SubscriptExpr:
+			t, ok1 := rewritePostGroup(n.Target)
+			idx, ok2 := rewritePostGroup(n.Index)
+			if !ok1 || !ok2 {
+				return nil, false
+			}
+			return &SubscriptExpr{Target: t, Index: idx}, true
+		case *JSONPathExpr:
+			t, ok := rewritePostGroup(n.Target)
+			if !ok {
+				return nil, false
+			}
+			return &JSONPathExpr{Target: t, Path: n.Path, AsText: n.AsText}, true
+		default:
+			return nil, false
+		}
+	}
+
+	nameTbl := newMemTable(nil)
+	outerSelect := make([]SelectItem, len(stmt.Select))
+	for i, item := range stmt.Select {
+		rewritten, ok := rewritePostGroup(item.Expr)
+		if !ok {
+			return nil, false, nil
+		}
+		alias := item.Alias
+		if alias == "" {
+			alias = nameTbl.defaultProjectionName(item.Expr, fmt.Sprintf("col%d", i))
+		}
+		outerSelect[i] = SelectItem{Expr: rewritten, Alias: alias}
+	}
+
+	outerOrderBy := make([]OrderByItem, len(stmt.OrderBy))
+	for i, ob := range stmt.OrderBy {
+		outerOrderBy[i] = ob
+		if lit, ok := ob.Expr.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
+			continue
+		}
+		if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 {
+			if exactAlias, found := explicitSelAliases[strings.ToLower(id.Parts[0])]; found {
+				// Preserve bare ORDER BY references to explicit SELECT aliases
+				// using the exact declared casing.
+				outerOrderBy[i].Expr = &IdentExpr{Parts: []string{exactAlias}}
+				continue
+			}
+		}
+		ro, ok := rewritePostGroup(ob.Expr)
+		if !ok {
+			return nil, false, nil
+		}
+		outerOrderBy[i].Expr = ro
+	}
+
+	if len(nativeSelect) == 0 {
+		// Edge case: e.g. SELECT 1, ROW_NUMBER() OVER () FROM t HAVING ...
+		// Fall back so we don't synthesize an empty projection list.
+		return nil, false, nil
+	}
+
+	nativeStmt := &SelectStmt{
+		From:    stmt.From,
+		Select:  nativeSelect,
+		Where:   whereExpr,
+		GroupBy: nativeGroupBy,
+		Having:  havingExpr,
+	}
+	if selectStmtNeedsExtended(nativeStmt) || selectHasMixedJSONWithLookup(nativeStmt, meta, nil) {
+		return nil, false, nil
+	}
+
+	aggTbl, err := ec.evalNativeSelect(col, nativeStmt, meta.Options.RowSchema)
+	if err != nil {
+		if errors.Is(err, ErrUnsupportedSQL) || errors.Is(err, query.ErrUnsupportedPlan) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+
+	// Execute window evaluation (including rnHint Top-K), projection, DISTINCT,
+	// ORDER BY, and LIMIT/OFFSET against the small aggregated memTable.
+	outerStmt := &SelectStmt{
+		From:        TableRef{Name: synthCTEName},
+		Select:      outerSelect,
+		Distinct:    stmt.Distinct,
+		OrderBy:     outerOrderBy,
+		Limit:       stmt.Limit,
+		Offset:      stmt.Offset,
+		HasExtended: true,
+	}
+	if ec.ctes == nil {
+		ec.ctes = make(map[string]*memTable, 1)
+	}
+	ec.ctes[synthCTEName] = aggTbl
+	defer delete(ec.ctes, synthCTEName)
+
+	res, err := ec.evalSelectWithModeHint(outerStmt, nil, false, rnHint)
+	if err != nil {
+		return nil, false, err
+	}
+	return res, true, nil
+}

@@ -1,17 +1,51 @@
 package sql
 
 import (
+	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
+	"treedb.dev/internal/queryspill"
 	"treedb.dev/query"
 )
+
+// testCB1B4WindowSpillHook is an optional test-only observer fired when
+// evalSingleWindow spills partitions via internal/queryspill.Store.
+var testCB1B4WindowSpillHook atomic.Pointer[func(spilledBytes, spilledChunks int64)]
+
+type cb1b4WindowKeyStore struct {
+	tbl        *memTable
+	numKeys    int
+	slotIdx    []int // >= 0 when orderExprs[k].slotOnly (read tbl.rows[r][slot] in place)
+	compOff    []int // index within flatComp stride when slotIdx[k] < 0
+	compStride int
+	flatComp   []query.Value // single 1D slice for non-slotOnly order keys (nil if all slotOnly)
+}
+
+func (ks *cb1b4WindowKeyStore) get(rowIdx, k int) query.Value {
+	if sl := ks.slotIdx[k]; sl >= 0 {
+		return ks.tbl.rows[rowIdx][sl]
+	}
+	return ks.flatComp[rowIdx*ks.compStride+ks.compOff[k]]
+}
+
+func (ks *cb1b4WindowKeyStore) equal(rowA, rowB int) bool {
+	for k := 0; k < ks.numKeys; k++ {
+		if !query.ValuesEqualForGroup(ks.get(rowA, k), ks.get(rowB, k), query.NullSemanticsSQL) {
+			return false
+		}
+	}
+	return true
+}
 
 // WindowFrameMode specifies the frame unit: RANGE, ROWS, or GROUPS.
 type WindowFrameMode uint8
@@ -578,125 +612,119 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 	if numRows == 0 {
 		return nil, nil
 	}
+	if numRows > math.MaxInt32 {
+		return nil, query.ErrMemoryLimitExceeded
+	}
 	if err := reserveMatrixBytes(budget, numRows, int64(unsafe.Sizeof(query.Value{}))); err != nil {
 		return nil, err
 	}
 	results := make([]query.Value, numRows)
 
-	// Group row indices into partitions.
-	var partitions [][]int
-	if len(partExprs) == 0 {
-		all := make([]int, numRows)
-		for i := range all {
-			all[i] = i
-		}
-		partitions = [][]int{all}
-	} else {
-		type partBucket struct {
-			key  []query.Value
-			rows []int
-		}
-		buckets := make(map[uint64][]int) // hash -> indices into partList
-		var partList []partBucket
-		keyBuf := make([]query.Value, len(partExprs))
-		for r := 0; r < numRows; r++ {
-			for i, ce := range partExprs {
-				v, err := ce.eval(tbl.rows[r])
-				if err != nil {
-					return nil, err
-				}
-				keyBuf[i] = v
-			}
-			h := query.HashValueTuple(keyBuf)
-			found := -1
-			for _, idx := range buckets[h] {
-				if valueTuplesEqual(partList[idx].key, keyBuf) {
-					found = idx
-					break
-				}
-			}
-			if found >= 0 {
-				partList[found].rows = append(partList[found].rows, r)
-			} else {
-				keyCopy := make([]query.Value, len(keyBuf))
-				copy(keyCopy, keyBuf)
-				if err := budget.addValues(keyCopy); err != nil {
-					return nil, err
-				}
-				newIdx := len(partList)
-				partList = append(partList, partBucket{key: keyCopy, rows: []int{r}})
-				buckets[h] = append(buckets[h], newIdx)
-			}
-		}
-		partitions = make([][]int, len(partList))
-		for i := range partList {
-			partitions[i] = partList[i].rows
-		}
-	}
-
+	// Defer evaluating computed ORDER BY keys and arg0 until AFTER partExprs
+	// run so side-effecting sequence expressions (e.g. nextval in PARTITION BY
+	// paired with currval in ORDER BY) observe the exact SQL evaluation order.
 	hasOrder := len(orderExprs) > 0
-	var orderKeys [][]query.Value
+	valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
+	var ks cb1b4WindowKeyStore
+	ks.tbl = tbl
+	ks.numKeys = len(orderExprs)
 	if hasOrder {
-		valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
-		perRowKeyBytes := int64(24) + int64(len(orderExprs))*valSlotBytes
-		if err := reserveMatrixBytes(budget, numRows, 24+perRowKeyBytes); err != nil {
-			return nil, err
+		ks.slotIdx = make([]int, len(orderExprs))
+		ks.compOff = make([]int, len(orderExprs))
+		for i, ce := range orderExprs {
+			if ce.slotOnly && ce.slotIdx >= 0 {
+				ks.slotIdx[i] = ce.slotIdx
+				ks.compOff[i] = -1
+			} else {
+				ks.slotIdx[i] = -1
+				ks.compOff[i] = ks.compStride
+				ks.compStride++
+			}
 		}
-		orderKeys = make([][]query.Value, numRows)
-		for r := 0; r < numRows; r++ {
-			keys := make([]query.Value, len(orderExprs))
-			var extraBytes int64
-			for i, ce := range orderExprs {
-				v, err := ce.eval(tbl.rows[r])
+	}
+	var (
+		arg0Slot = -1
+		arg0Vals []query.Value
+	)
+	if len(argExprs) >= 1 && argExprs[0].slotOnly && argExprs[0].slotIdx >= 0 {
+		arg0Slot = argExprs[0].slotIdx
+	}
+	evalOrderAndArgs := func() error {
+		if hasOrder {
+			if ks.compStride > 0 {
+				if err := reserveMatrixBytes(budget, numRows, int64(ks.compStride)*valSlotBytes); err != nil {
+					return err
+				}
+				ks.flatComp = make([]query.Value, numRows*ks.compStride)
+				for r := 0; r < numRows; r++ {
+					base := r * ks.compStride
+					var extraBytes int64
+					for i, ce := range orderExprs {
+						if ks.slotIdx[i] >= 0 {
+							continue
+						}
+						v, err := ce.eval(tbl.rows[r])
+						if err != nil {
+							return err
+						}
+						ks.flatComp[base+ks.compOff[i]] = v
+						if b := estimateValueBytes(v) - valSlotBytes; b > 0 {
+							extraBytes += b
+						}
+					}
+					if extraBytes > 0 {
+						if err := budget.addBytes(extraBytes); err != nil {
+							return err
+						}
+					}
+				}
+			} else if len(orderExprs) >= 16 {
+				// Guard against high-arity slotOnly ORDER BY term lists (e.g. 20-128
+				// repeated columns) exceeding the per-query budget while still avoiding
+				// any heap allocation for low-arity queries such as q011.
+				if err := reserveMatrixBytes(budget, numRows, 24+int64(len(orderExprs))*valSlotBytes); err != nil {
+					return err
+				}
+			}
+		}
+		if len(argExprs) >= 1 && arg0Slot < 0 {
+			if err := reserveMatrixBytes(budget, numRows, valSlotBytes); err != nil {
+				return err
+			}
+			arg0Vals = make([]query.Value, numRows)
+			for r := 0; r < numRows; r++ {
+				v, err := argExprs[0].eval(tbl.rows[r])
 				if err != nil {
-					return nil, err
+					return err
 				}
-				keys[i] = v
-				if b := estimateValueBytes(v) - valSlotBytes; b > 0 {
-					extraBytes += b
+				if b := estimateValueBytes(v) - 32; b > 0 {
+					if err := budget.addBytes(b); err != nil {
+						return err
+					}
 				}
+				arg0Vals[r] = v
 			}
-			if extraBytes > 0 {
-				if err := budget.addBytes(extraBytes); err != nil {
-					return nil, err
-				}
-			}
-			orderKeys[r] = keys
 		}
+		return nil
+	}
+	getArg0 := func(rowIdx int) query.Value {
+		if arg0Slot >= 0 {
+			return tbl.rows[rowIdx][arg0Slot]
+		}
+		return arg0Vals[rowIdx]
 	}
 
-	// Evaluate primary argument values across rows once if needed.
-	var arg0Vals []query.Value
-	if len(argExprs) >= 1 {
-		if err := reserveMatrixBytes(budget, numRows, int64(unsafe.Sizeof(query.Value{}))); err != nil {
-			return nil, err
-		}
-		arg0Vals = make([]query.Value, numRows)
-		for r := 0; r < numRows; r++ {
-			v, err := argExprs[0].eval(tbl.rows[r])
-			if err != nil {
-				return nil, err
-			}
-			if b := estimateValueBytes(v) - 32; b > 0 {
-				if err := budget.addBytes(b); err != nil {
-					return nil, err
-				}
-			}
-			arg0Vals[r] = v
-		}
-	}
-
-	for _, part := range partitions {
+	evalPartition := func(part []int32) error {
 		// When RANGE has an offset over string-encoded timestamps, parse once and
 		// sort/group/search chronologically so fractional seconds and timezones
 		// match the binary search comparator.
-		var partTS map[int]time.Time
+		var partTS map[int32]time.Time
 		if hasOrder && hasRangeOff && len(over.OrderBy) == 1 {
 			allTS := true
 			hasAnyNonNull := false
-			cand := make(map[int]time.Time, len(part))
+			cand := make(map[int32]time.Time, len(part))
 			for _, rowIdx := range part {
-				kv := orderKeys[rowIdx][0]
+				kv := ks.get(int(rowIdx), 0)
 				if kv.IsNullOrMissing() {
 					continue
 				}
@@ -744,14 +772,13 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 				})
 			} else {
 				sort.SliceStable(part, func(i, j int) bool {
-					ki := orderKeys[part[i]]
-					kj := orderKeys[part[j]]
+					ri, rj := int(part[i]), int(part[j])
 					for k, ob := range over.OrderBy {
 						nullsLast := ob.NullsLast
 						if !ob.HasNullsOrder {
 							nullsLast = !ob.Desc
 						}
-						cmp := query.CompareForSort(ki[k], kj[k], query.NullSemanticsSQL, ob.Desc, nullsLast)
+						cmp := query.CompareForSort(ks.get(ri, k), ks.get(rj, k), query.NullSemanticsSQL, ob.Desc, nullsLast)
 						if cmp != 0 {
 							return cmp < 0
 						}
@@ -777,7 +804,7 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 						if oks != oke || (oks && !ts.Equal(te)) {
 							break
 						}
-					} else if !valueTuplesEqual(orderKeys[part[start]], orderKeys[part[end]]) {
+					} else if !ks.equal(int(part[start]), int(part[end])) {
 						break
 					}
 					end++
@@ -798,10 +825,10 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 				}
 			}
 			if frame != nil && frame.Mode == FrameModeRange && len(over.OrderBy) == 1 {
-				for nonNullStart < nonNullEnd && orderKeys[part[nonNullStart]][0].IsNullOrMissing() {
+				for nonNullStart < nonNullEnd && ks.get(int(part[nonNullStart]), 0).IsNullOrMissing() {
 					nonNullStart++
 				}
-				for nonNullEnd > nonNullStart && orderKeys[part[nonNullEnd-1]][0].IsNullOrMissing() {
+				for nonNullEnd > nonNullStart && ks.get(int(part[nonNullEnd-1]), 0).IsNullOrMissing() {
 					nonNullEnd--
 				}
 			}
@@ -836,10 +863,10 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 				if len(argExprs) >= 2 {
 					ov, err := argExprs[1].eval(tbl.rows[rowIdx])
 					if err != nil {
-						return nil, err
+						return err
 					}
 					if ov.Kind != query.KindInt64 || ov.I64 < 0 {
-						return nil, fmt.Errorf("%w: %s offset must be a non-negative integer", ErrSyntax, fn.Name)
+						return fmt.Errorf("%w: %s offset must be a non-negative integer", ErrSyntax, fn.Name)
 					}
 					offset = int(ov.I64)
 				}
@@ -848,11 +875,11 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 					target = pos + offset
 				}
 				if target >= 0 && target < len(part) {
-					results[rowIdx] = arg0Vals[part[target]]
+					results[rowIdx] = getArg0(int(part[target]))
 				} else if len(argExprs) >= 3 {
 					dv, err := argExprs[2].eval(tbl.rows[rowIdx])
 					if err != nil {
-						return nil, err
+						return err
 					}
 					results[rowIdx] = dv
 				} else {
@@ -862,18 +889,18 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 
 		case "FIRST_VALUE":
 			if frame == nil {
-				firstVal := arg0Vals[part[0]]
+				firstVal := getArg0(int(part[0]))
 				for _, rowIdx := range part {
 					results[rowIdx] = firstVal
 				}
 			} else {
 				for pos, rowIdx := range part {
-					fStart, fEnd, err := evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, partTS, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
+					fStart, fEnd, err := evalWindowFrameBounds(frame, pos, part, peers, peerOf, &ks, partTS, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
 					if err != nil {
-						return nil, err
+						return err
 					}
 					if fStart < fEnd {
-						results[rowIdx] = arg0Vals[part[fStart]]
+						results[rowIdx] = getArg0(int(part[fStart]))
 					} else {
 						results[rowIdx] = query.NullValue()
 					}
@@ -883,19 +910,19 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 		case "LAST_VALUE":
 			if frame == nil {
 				for _, pg := range peers {
-					lastVal := arg0Vals[part[pg.end-1]]
+					lastVal := getArg0(int(part[pg.end-1]))
 					for pos := pg.start; pos < pg.end; pos++ {
 						results[part[pos]] = lastVal
 					}
 				}
 			} else {
 				for pos, rowIdx := range part {
-					fStart, fEnd, err := evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, partTS, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
+					fStart, fEnd, err := evalWindowFrameBounds(frame, pos, part, peers, peerOf, &ks, partTS, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
 					if err != nil {
-						return nil, err
+						return err
 					}
 					if fStart < fEnd {
-						results[rowIdx] = arg0Vals[part[fEnd-1]]
+						results[rowIdx] = getArg0(int(part[fEnd-1]))
 					} else {
 						results[rowIdx] = query.NullValue()
 					}
@@ -906,7 +933,7 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 			for pos, rowIdx := range part {
 				nv, err := argExprs[1].eval(tbl.rows[rowIdx])
 				if err != nil {
-					return nil, err
+					return err
 				}
 				if nv.IsNullOrMissing() {
 					results[rowIdx] = query.NullValue()
@@ -923,23 +950,23 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 						n = int64(nv.U64)
 					}
 				default:
-					return nil, fmt.Errorf("%w: argument of nth_value must be an integer", ErrSyntax)
+					return fmt.Errorf("%w: argument of nth_value must be an integer", ErrSyntax)
 				}
 				if n <= 0 {
-					return nil, fmt.Errorf("%w: argument of nth_value must be greater than zero", ErrSyntax)
+					return fmt.Errorf("%w: argument of nth_value must be greater than zero", ErrSyntax)
 				}
 				var fStart, fEnd int
 				if frame == nil {
 					fStart, fEnd = 0, peers[peerOf[pos]].end
 				} else {
-					fStart, fEnd, err = evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, partTS, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
+					fStart, fEnd, err = evalWindowFrameBounds(frame, pos, part, peers, peerOf, &ks, partTS, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
 					if err != nil {
-						return nil, err
+						return err
 					}
 				}
 				frameLen := int64(fEnd - fStart)
 				if fStart < fEnd && n <= frameLen {
-					results[rowIdx] = arg0Vals[part[fStart+int(n-1)]]
+					results[rowIdx] = getArg0(int(part[fStart+int(n-1)]))
 				} else {
 					results[rowIdx] = query.NullValue()
 				}
@@ -952,11 +979,11 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 				acc.star = fn.Star
 				for _, pg := range peers {
 					for pos := pg.start; pos < pg.end; pos++ {
-						rowIdx := part[pos]
+						rowIdx := int(part[pos])
 						if fn.Star {
 							acc.add(query.Int64Value(1))
 						} else {
-							acc.add(arg0Vals[rowIdx])
+							acc.add(getArg0(rowIdx))
 						}
 					}
 					val := acc.result()
@@ -972,7 +999,7 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 					if fn.Star {
 						acc.add(query.Int64Value(1))
 					} else {
-						acc.add(arg0Vals[rowIdx])
+						acc.add(getArg0(int(rowIdx)))
 					}
 				}
 				val := acc.result()
@@ -987,15 +1014,15 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 					if fn.Star {
 						acc.add(query.Int64Value(1))
 					} else {
-						acc.add(arg0Vals[rowIdx])
+						acc.add(getArg0(int(rowIdx)))
 					}
 					results[rowIdx] = acc.result()
 				}
 			} else {
 				for pos, rowIdx := range part {
-					fStart, fEnd, err := evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, partTS, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
+					fStart, fEnd, err := evalWindowFrameBounds(frame, pos, part, peers, peerOf, &ks, partTS, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
 					if err != nil {
-						return nil, err
+						return err
 					}
 					var acc windowAggAcc
 					acc.op = fn.Name
@@ -1004,16 +1031,261 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 						if fn.Star {
 							acc.add(query.Int64Value(1))
 						} else {
-							acc.add(arg0Vals[part[pIdx]])
+							acc.add(getArg0(int(part[pIdx])))
 						}
 					}
 					results[rowIdx] = acc.result()
 				}
 			}
 		}
+		return nil
 	}
 
+	// Single unpartitioned window: compact int32 index permutation in place.
+	if len(partExprs) == 0 {
+		if err := evalOrderAndArgs(); err != nil {
+			return nil, err
+		}
+		all := make([]int32, numRows)
+		for i := range all {
+			all[i] = int32(i)
+		}
+		if err := evalPartition(all); err != nil {
+			return nil, err
+		}
+		return results, nil
+	}
+
+	// Partitioned window: try in-memory hash grouping first; if partition-key
+	// state exceeds remaining budget, spill hash buckets via internal/queryspill.Store
+	// and evaluate bucket-by-bucket releasing each bucket eagerly.
+	type partBucket struct {
+		key  []query.Value
+		rows []int32
+	}
+	var prevBudgetUsed int64
+	if budget != nil {
+		prevBudgetUsed = budget.used
+	}
+	buckets := make(map[uint64][]int)
+	var partList []partBucket
+	keyBuf := make([]query.Value, len(partExprs))
+	spillNeeded := false
+	for r := 0; r < numRows; r++ {
+		for i, ce := range partExprs {
+			v, err := ce.eval(tbl.rows[r])
+			if err != nil {
+				return nil, err
+			}
+			keyBuf[i] = v
+		}
+		h := query.HashValueTuple(keyBuf)
+		found := -1
+		for _, idx := range buckets[h] {
+			if valueTuplesEqual(partList[idx].key, keyBuf) {
+				found = idx
+				break
+			}
+		}
+		if found >= 0 {
+			partList[found].rows = append(partList[found].rows, int32(r))
+			continue
+		}
+		estBytes := estimateRowBytes(keyBuf)
+		if budget != nil && budget.limit > 0 && budget.used+estBytes > budget.limit {
+			spillNeeded = true
+			break
+		}
+		keyCopy := make([]query.Value, len(keyBuf))
+		copy(keyCopy, keyBuf)
+		if err := budget.addBytes(estBytes); err != nil {
+			spillNeeded = true
+			break
+		}
+		newIdx := len(partList)
+		partList = append(partList, partBucket{key: keyCopy, rows: []int32{int32(r)}})
+		buckets[h] = append(buckets[h], newIdx)
+	}
+
+	if !spillNeeded {
+		if err := evalOrderAndArgs(); err != nil {
+			return nil, err
+		}
+		for i := range partList {
+			if err := evalPartition(partList[i].rows); err != nil {
+				return nil, err
+			}
+		}
+		return results, nil
+	}
+
+	// Roll back in-memory partition-key budget and drop references before spilling.
+	if budget != nil {
+		budget.used = prevBudgetUsed
+	}
+	buckets = nil
+	partList = nil
+
+	if err := evalSingleWindowSpilledPartitions(tbl, partExprs, budget, evalOrderAndArgs, evalPartition); err != nil {
+		return nil, err
+	}
 	return results, nil
+}
+
+func evalSingleWindowSpilledPartitions(
+	tbl *memTable,
+	partExprs []*compiledMemExpr,
+	budget *memBudget,
+	afterPartExprs func() error,
+	evalPartition func(part []int32) error,
+) error {
+	const numParts = 32
+	const maxOpenFDs = 16
+	var (
+		maxMem int64
+		curMem atomic.Int64
+		pkMem  atomic.Int64
+	)
+	if budget != nil && budget.limit > 0 {
+		maxMem = budget.limit
+	}
+	store := queryspill.NewWithMaxOpen(
+		numParts,
+		maxOpenFDs,
+		maxMem,
+		&curMem,
+		&pkMem,
+		"",
+		queryspill.WithTempDirPrefix("treedb-win-part-*"),
+		queryspill.WithErrMemoryLimit(query.ErrMemoryLimitExceeded),
+	)
+	defer store.Close()
+
+	chunkFlushBytes := int(32 << 10)
+	if maxMem > 0 && int(maxMem/16) < chunkFlushBytes {
+		chunkFlushBytes = int(maxMem / 16)
+		if chunkFlushBytes < 4<<10 {
+			chunkFlushBytes = 4 << 10
+		}
+	}
+	ctx := tbl.catalogCtxOrBackground()
+	bufs := make([][]byte, numParts)
+	counts := make([]int, numParts)
+	keyBuf := make([]query.Value, len(partExprs))
+	numRows := len(tbl.rows)
+	for r := 0; r < numRows; r++ {
+		if r&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		for i, ce := range partExprs {
+			v, err := ce.eval(tbl.rows[r])
+			if err != nil {
+				return err
+			}
+			keyBuf[i] = v
+		}
+		pIdx := int(query.HashValueTuple(keyBuf) % numParts)
+		b := bufs[pIdx]
+		var idxBuf [4]byte
+		binary.LittleEndian.PutUint32(idxBuf[:], uint32(r))
+		b = append(b, idxBuf[:]...)
+		b = cb1b4AppendSpillTuple(b, keyBuf)
+		bufs[pIdx] = b
+		counts[pIdx]++
+		if len(b) >= chunkFlushBytes {
+			if err := store.AppendChunk(pIdx, b, counts[pIdx]); err != nil {
+				return err
+			}
+			bufs[pIdx] = b[:0]
+			counts[pIdx] = 0
+		}
+	}
+	for pIdx := 0; pIdx < numParts; pIdx++ {
+		if counts[pIdx] == 0 {
+			continue
+		}
+		if err := store.AppendChunk(pIdx, bufs[pIdx], counts[pIdx]); err != nil {
+			return err
+		}
+		bufs[pIdx] = nil
+		counts[pIdx] = 0
+	}
+	bufs = nil
+	counts = nil
+
+	if err := store.SealForRead(); err != nil {
+		return err
+	}
+	if afterPartExprs != nil {
+		if err := afterPartExprs(); err != nil {
+			return err
+		}
+	}
+	if hk := testCB1B4WindowSpillHook.Load(); hk != nil && *hk != nil {
+		(*hk)(store.SpilledBytes(), store.SpilledChunks())
+	}
+
+	type partBucket struct {
+		key  []query.Value
+		rows []int32
+	}
+	var scratch []byte
+	for pIdx := 0; pIdx < numParts; pIdx++ {
+		if !store.HasSpilled(pIdx) {
+			continue
+		}
+		bMap := make(map[uint64][]int)
+		var bParts []partBucket
+		readErr := store.ForEachChunk(tbl.catalogCtxOrBackground(), pIdx, &scratch, func(chunk []byte, recs int) error {
+			cur := chunk
+			for i := 0; i < recs; i++ {
+				if len(cur) < 4 {
+					return errors.New("window spill: truncated row index")
+				}
+				rowIdx := int32(binary.LittleEndian.Uint32(cur[:4]))
+				cur = cur[4:]
+				pk, rest, err := cb1b4ReadSpillTuple(cur, len(partExprs))
+				if err != nil {
+					return err
+				}
+				cur = rest
+				h := query.HashValueTuple(pk)
+				found := -1
+				for _, idx := range bMap[h] {
+					if valueTuplesEqual(bParts[idx].key, pk) {
+						found = idx
+						break
+					}
+				}
+				if found >= 0 {
+					bParts[found].rows = append(bParts[found].rows, rowIdx)
+				} else {
+					bParts = append(bParts, partBucket{key: pk, rows: []int32{rowIdx}})
+					bMap[h] = append(bMap[h], len(bParts)-1)
+				}
+			}
+			return nil
+		})
+		store.ReleasePartition(pIdx)
+		if readErr != nil {
+			return readErr
+		}
+		for i := range bParts {
+			if err := evalPartition(bParts[i].rows); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (t *memTable) catalogCtxOrBackground() context.Context {
+	if t != nil && t.catalogCtx != nil {
+		return t.catalogCtx
+	}
+	return context.Background()
 }
 
 type windowAggAcc struct {
@@ -1162,11 +1434,11 @@ type windowPeerGroup struct {
 func evalWindowFrameBounds(
 	frame *WindowFrame,
 	pos int,
-	part []int,
+	part []int32,
 	peers []windowPeerGroup,
 	peerOf []int,
-	orderKeys [][]query.Value,
-	partTS map[int]time.Time,
+	ks *cb1b4WindowKeyStore,
+	partTS map[int32]time.Time,
 	over *WindowSpec,
 	nonNullStart, nonNullEnd int,
 	tbl *memTable,
@@ -1192,10 +1464,10 @@ func evalWindowFrameBounds(
 			return 0, 0, err
 		}
 	case FrameModeRange:
-		if fStart, err = evalRangeFrameBound(frame.Start, false, pos, part, peers, peerOf, orderKeys, partTS, over, nonNullStart, nonNullEnd, tbl, startOffsetCE); err != nil {
+		if fStart, err = evalRangeFrameBound(frame.Start, false, pos, part, peers, peerOf, ks, partTS, over, nonNullStart, nonNullEnd, tbl, startOffsetCE); err != nil {
 			return 0, 0, err
 		}
-		if fEnd, err = evalRangeFrameBound(frame.End, true, pos, part, peers, peerOf, orderKeys, partTS, over, nonNullStart, nonNullEnd, tbl, endOffsetCE); err != nil {
+		if fEnd, err = evalRangeFrameBound(frame.End, true, pos, part, peers, peerOf, ks, partTS, over, nonNullStart, nonNullEnd, tbl, endOffsetCE); err != nil {
 			return 0, 0, err
 		}
 	default:
@@ -1332,11 +1604,11 @@ func evalRangeFrameBound(
 	bound WindowFrameBound,
 	isEnd bool,
 	pos int,
-	part []int,
+	part []int32,
 	peers []windowPeerGroup,
 	peerOf []int,
-	orderKeys [][]query.Value,
-	partTS map[int]time.Time,
+	ks *cb1b4WindowKeyStore,
+	partTS map[int32]time.Time,
 	over *WindowSpec,
 	nonNullStart, nonNullEnd int,
 	tbl *memTable,
@@ -1392,7 +1664,7 @@ func evalRangeFrameBound(
 			return 0, fmt.Errorf("%w: unsupported RANGE offset type %s", ErrUnsupportedSQL, ov.Kind.String())
 		}
 
-		curVal := orderKeys[part[pos]][0]
+		curVal := ks.get(int(part[pos]), 0)
 		if curVal.IsNullOrMissing() {
 			if isEnd {
 				return peers[peerOf[pos]].end, nil
@@ -1404,7 +1676,7 @@ func evalRangeFrameBound(
 		isFollowing := bound.Kind == FrameBoundOffsetFollowing
 		add := isFollowing != desc
 
-		// Handle RFC3339/SQL timestamp strings with interval offsets using the
+		// Handle RFC3339/SQL timestamp strings with interval offsets with the
 		// same chronological ordering that sorted part.
 		if partTS != nil && curVal.Kind == query.KindString && ov.Kind == query.KindString {
 			targetT := addWindowIntervalToTime(partTS[part[pos]], iv, add)
@@ -1434,7 +1706,7 @@ func evalRangeFrameBound(
 				}
 				span := nonNullEnd - nonNullStart
 				idx := sort.Search(span, func(j int) bool {
-					kv := orderKeys[part[nonNullStart+j]][0]
+					kv := ks.get(int(part[nonNullStart+j]), 0)
 					var c int
 					if kRat, ok := numValueToBigRat(kv); ok {
 						c = kRat.Cmp(targetRat)
@@ -1464,7 +1736,7 @@ func evalRangeFrameBound(
 
 		span := nonNullEnd - nonNullStart
 		idx := sort.Search(span, func(j int) bool {
-			cmp, ok := query.CompareValues(orderKeys[part[nonNullStart+j]][0], targetVal, query.NullSemanticsSQL)
+			cmp, ok := query.CompareValues(ks.get(int(part[nonNullStart+j]), 0), targetVal, query.NullSemanticsSQL)
 			if !ok {
 				cmp = 0
 			}

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -2669,6 +2670,14 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 	}
 	zeroRowMode := zeroRow || (hasLimit && limit == 0)
 
+	if !zeroRowMode && outer == nil && tryEvalStreamingOuterGroupByHook != nil {
+		if streamed, handled, sErr := tryEvalStreamingOuterGroupByHook(ec, stmt, outer, zeroRowMode, rnHint); sErr != nil {
+			return nil, sErr
+		} else if handled {
+			return streamed, nil
+		}
+	}
+
 	// 1. Materialize CTEs sequentially in definition order.
 	var prevCTEs map[string]*memTable
 	if len(stmt.With) > 0 {
@@ -2680,7 +2689,7 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 
 		for cteIdx, cte := range stmt.With {
 			var cteHint *rowNumberTopKHint
-			if !zeroRowMode && cteIdx == len(stmt.With)-1 {
+			if !zeroRowMode {
 				if h, ok := matchSingleRowNumberCTE(stmt, cteIdx, ec.params); ok {
 					cteHint = h
 				}
@@ -2721,6 +2730,21 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 		preResolvedWhere = resolvedWhere
 		preResolvedSelect = resolvedSelect
 		preResolvedHaving = resolvedHaving
+	}
+
+	if !zeroRowMode && outer == nil && ec.loadTable == nil && stmt.HasExtended {
+		if tbl, handled, wErr := ec.tryEvalWindowOverNativeGroupBy(stmt, preResolvedWhere, preResolvedHaving, rnHint); wErr != nil {
+			return nil, wErr
+		} else if handled {
+			return tbl, nil
+		}
+		if rnHint != nil {
+			if tbl, handled, kErr := ec.tryEvalColumnarWindowTopK(stmt, preResolvedWhere, rnHint); kErr != nil {
+				return nil, kErr
+			} else if handled {
+				return tbl, nil
+			}
+		}
 	}
 
 	// Fast path: if this sub-SELECT has no extended features, no CTE reference,
@@ -3316,7 +3340,7 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 	}
 	if len(winPlan.exprs) > 0 {
 		if rnHintMatchesPlan(stmt, selItems, winPlan, rnHint) {
-			if err := evalRowNumberTopK(ec.ctx, src, winPlan.exprs[0], winPlan.names[0], rnHint.maxRN, ec.params, ec.budget); err != nil {
+			if err := evalWindowTopK(ec.ctx, src, winPlan.exprs[0], rnHint.kind, winPlan.names[0], rnHint.maxRN, ec.params, ec.budget); err != nil {
 				return nil, err
 			}
 		} else if err := evalWindows(src, winPlan, ec.params, ec.budget); err != nil {
@@ -5975,7 +5999,12 @@ func (ec *extendedExecCtx) loadCollectionToMemTableWithOmitDoc(col *collections.
 	})
 }
 
+var testOnLoadCollectionToMemTable atomic.Pointer[func(name string)]
+
 func (ec *extendedExecCtx) loadCollectionToMemTableWithProjection(col *collections.Collection, name, alias string, omitDoc bool, proj memTableProjection) (*memTable, error) {
+	if hk := testOnLoadCollectionToMemTable.Load(); hk != nil && *hk != nil {
+		(*hk)(name)
+	}
 	meta := col.Meta()
 	if isExplicitZeroColumnTable(meta) {
 		opts := ec.opts

@@ -600,6 +600,133 @@ func TestCOWBulkSuffix8BudgetAccountingAndReconciliation(t *testing.T) {
 	cowTestRelease(rExact)
 }
 
+func TestCOWBulkSuffix8NonMonotonicAllocationBoundary4096To4095(t *testing.T) {
+	// Verify cowBulkSuffix8PlannedSliceCharge is monotonically non-decreasing
+	// across the 32 KiB AllocationCharge step (4095*8=32760 -> 40960 vs
+	// 4096*8=32768 -> 32768) and up through 4200.
+	var prev uint64
+	for n := 0; n <= 4200; n++ {
+		planned := cowBulkSuffix8PlannedSliceCharge(n)
+		actual := cowBulkSuffix8SliceCharge(n)
+		if planned < actual {
+			t.Fatalf("n=%d: planned=%d < actual=%d", n, planned, actual)
+		}
+		if planned < prev {
+			t.Fatalf("n=%d: planned=%d decreased below prev=%d", n, planned, prev)
+		}
+		prev = planned
+	}
+	if bytesToStringZeroCopy {
+		if got4096, got4095 := cowBulkSuffix8SliceCharge(4096), cowBulkSuffix8SliceCharge(4095); got4096 >= got4095 {
+			t.Fatalf("expected non-monotonic cliff: actual(4096)=%d >= actual(4095)=%d", got4096, got4095)
+		}
+		if gotPlanned, gotActual := cowBulkSuffix8PlannedSliceCharge(4096), cowBulkSuffix8SliceCharge(4095); gotPlanned < gotActual {
+			t.Fatalf("planned(4096)=%d < actual(4095)=%d", gotPlanned, gotActual)
+		}
+	}
+
+	b, w := cowPrebuiltBulkTestNewWriter(t)
+	var root *COWRoot
+	defer func() {
+		if root != nil {
+			ret := root.Release()
+			ret.Drain()
+		}
+		ret := w.Close()
+		ret.Drain()
+		b.Close()
+		if got := b.Stats(); got.TotalBytes != 0 {
+			t.Fatalf("leaked budget stats: %+v", got)
+		}
+	}()
+
+	seed := make([]COWMutation, cowBulkMinTreeEntries)
+	for i := range seed {
+		seed[i] = COWMutation{
+			Key:   []byte(fmt.Sprintf("seed/%06d", i)),
+			Value: []byte("v"),
+			Flags: node.FlagInline,
+		}
+	}
+	p0, err := w.Prepare(seed, COWPrepareOptions{KnownBrandNewKeys: true})
+	if err != nil {
+		t.Fatalf("Prepare(seed): %v", err)
+	}
+	root = p0.Publish()
+
+	// Append 8 batches of 512 8-byte big-endian keys; batch 7 duplicates the last
+	// key of batch 6 so mergeMaxLen=4096 compacts to exactly 4095 distinct keys.
+	const batchN = 512
+	for batchIdx := 0; batchIdx < cowBulkTierFanout; batchIdx++ {
+		start := batchIdx * batchN
+		if batchIdx == cowBulkTierFanout-1 {
+			start-- // overlap 1 key with batch 6 -> 4095 distinct keys
+		}
+		batch := w46MakeDenseSeqMutations("", start, batchN, fmt.Sprintf("b%d", batchIdx))
+		if len(batch[0].Key) != 8 {
+			t.Fatalf("expected 8B key, got %d", len(batch[0].Key))
+		}
+		est, err := w.Estimate(batch, COWPrepareOptions{})
+		if err != nil {
+			t.Fatalf("batch %d Estimate: %v", batchIdx, err)
+		}
+		before := b.Stats()
+		if batchIdx == cowBulkTierFanout-1 {
+			pCancel, err := w.Prepare(batch, COWPrepareOptions{})
+			if err != nil {
+				t.Fatalf("batch %d Prepare(cancel) failed (ErrCOWCapacity regression?): %v", batchIdx, err)
+			}
+			maxBloom := cowBulkBloomCharge(cowBulkTierFanout * batchN)
+			actualBloom := cowBulkBloomCharge(cowBulkTierFanout*batchN - 1)
+			plannedS8 := cowBulkSuffix8PlannedSliceCharge(cowBulkTierFanout * batchN)
+			actualS8 := cowBulkSuffix8SliceCharge(cowBulkTierFanout*batchN - 1)
+			wantNodes := est.Nodes - (maxBloom - actualBloom) - (plannedS8 - actualS8)
+			if pCancel.Charge().Nodes != wantNodes {
+				ret := pCancel.Cancel()
+				ret.Drain()
+				t.Fatalf("cancelled Nodes=%d want %d (est=%d maxBloom=%d actualBloom=%d plannedS8=%d actualS8=%d)",
+					pCancel.Charge().Nodes, wantNodes, est.Nodes, maxBloom, actualBloom, plannedS8, actualS8)
+			}
+			ret := pCancel.Cancel()
+			ret.Drain()
+			if after := b.Stats(); after.TotalBytes != before.TotalBytes || after.ReservedBytes != before.ReservedBytes {
+				t.Fatalf("Cancel leaked stats: before=%+v after=%+v", before, after)
+			}
+		}
+		p, err := w.Prepare(batch, COWPrepareOptions{})
+		if err != nil {
+			t.Fatalf("batch %d Prepare failed: %v", batchIdx, err)
+		}
+		if batchIdx == cowBulkTierFanout-1 {
+			maxBloom := cowBulkBloomCharge(cowBulkTierFanout * batchN)
+			actualBloom := cowBulkBloomCharge(cowBulkTierFanout*batchN - 1)
+			plannedS8 := cowBulkSuffix8PlannedSliceCharge(cowBulkTierFanout * batchN)
+			actualS8 := cowBulkSuffix8SliceCharge(cowBulkTierFanout*batchN - 1)
+			wantNodes := est.Nodes - (maxBloom - actualBloom) - (plannedS8 - actualS8)
+			if p.Charge().Nodes != wantNodes {
+				ret := p.Cancel()
+				ret.Drain()
+				t.Fatalf("compacted Nodes=%d want %d (est=%d maxBloom=%d actualBloom=%d plannedS8=%d actualS8=%d)",
+					p.Charge().Nodes, wantNodes, est.Nodes, maxBloom, actualBloom, plannedS8, actualS8)
+			}
+		}
+		next := p.Publish()
+		ret := root.Release()
+		ret.Drain()
+		root = next
+	}
+	if root.bulk == nil || len(root.bulk.runs) != 1 || len(root.bulk.runs[0].entries) != 4095 {
+		t.Fatalf("expected 1 compacted run of 4095 entries, got %+v", root.bulk)
+	}
+	if bytesToStringZeroCopy {
+		if len(root.bulk.suffix8) != 1 || len(root.bulk.suffix8[0]) != 4095 || root.bulk.suffix8Skip[0] != 0 {
+			t.Fatalf("expected suffix8 len=4095 skip=0, got suffix8=%d skip=%v", len(root.bulk.suffix8), root.bulk.suffix8Skip)
+		}
+	} else if root.bulk.suffix8 != nil {
+		t.Fatalf("treedb_safe: expected nil suffix8, got len=%d", len(root.bulk.suffix8))
+	}
+}
+
 func BenchmarkCOWBulkAdvanceGetSuffix8Dense(b *testing.B) {
 	const prefix = "accounts/"
 	for _, n := range []int{256, 4096, 32768} {

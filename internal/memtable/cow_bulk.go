@@ -90,6 +90,24 @@ func cowBulkSuffix8SliceCharge(n int) uint64 {
 	return cowAllocation(uint64(n) * 8)
 }
 
+// cowBulkSuffix8PlannedSliceCharge returns a monotonic upper bound on
+// cowBulkSuffix8SliceCharge(k) for all k <= maxLen. retainedalloc.AllocationCharge
+// adds 16B metadata for ptr*ptr*8 < n < 32768, so n=32760 (4095*8) charges
+// 40960 while n=32768 (4096*8) drops to 32768. Checking n=32767 whenever
+// maxLen*8 >= 32768 covers that unique non-monotonic step cleanly.
+func cowBulkSuffix8PlannedSliceCharge(maxLen int) uint64 {
+	c := cowBulkSuffix8SliceCharge(maxLen)
+	if !bytesToStringZeroCopy || maxLen < cowBulkSuffix8MinEntries || uint64(maxLen) > math.MaxUint64/8 {
+		return c
+	}
+	if uint64(maxLen)*8 >= 32768 {
+		if dip := cowAllocation(32767); dip > c {
+			c = dip
+		}
+	}
+	return c
+}
+
 func cowBulkSuffix8TableCharge(numRuns int) uint64 {
 	if numRuns <= len(cowBulkRuns{}.inlineSuffix8) || !bytesToStringZeroCopy {
 		return 0
@@ -104,7 +122,7 @@ func cowBulkSuffix8TableCharge(numRuns int) uint64 {
 }
 
 func cowBulkSuffix8Charge(numRuns, mergeMaxLen int) uint64 {
-	sliceCharge := cowBulkSuffix8SliceCharge(mergeMaxLen)
+	sliceCharge := cowBulkSuffix8PlannedSliceCharge(mergeMaxLen)
 	tableCharge := cowBulkSuffix8TableCharge(numRuns)
 	total, ok := cowAdd(sliceCharge, tableCharge)
 	if !ok {

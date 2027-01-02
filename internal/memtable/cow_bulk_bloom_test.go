@@ -307,9 +307,9 @@ func TestCOWBulkBloomBudgetAccountingAndReconciliation(t *testing.T) {
 				}
 				maxBloom := cowBulkBloomCharge(cowBulkTierFanout * batchN)
 				actualBloom := cowBulkBloomCharge(batchN)
-				maxSuffix8 := cowBulkSuffix8SliceCharge(cowBulkTierFanout * batchN)
+				maxSuffix8 := cowBulkSuffix8PlannedSliceCharge(cowBulkTierFanout * batchN)
 				actualSuffix8 := cowBulkSuffix8SliceCharge(batchN)
-				if actualBloom >= maxBloom || actualSuffix8 >= maxSuffix8 {
+				if actualBloom >= maxBloom || (bytesToStringZeroCopy && actualSuffix8 >= maxSuffix8) {
 					ret := pCancel.Cancel()
 					ret.Drain()
 					t.Fatalf("test precondition failed: actualBloom=%d >= maxBloom=%d or actualSuffix8=%d >= maxSuffix8=%d",
@@ -334,7 +334,7 @@ func TestCOWBulkBloomBudgetAccountingAndReconciliation(t *testing.T) {
 			if batchIdx == cowBulkTierFanout-1 {
 				maxBloom := cowBulkBloomCharge(cowBulkTierFanout * batchN)
 				actualBloom := cowBulkBloomCharge(batchN)
-				maxSuffix8 := cowBulkSuffix8SliceCharge(cowBulkTierFanout * batchN)
+				maxSuffix8 := cowBulkSuffix8PlannedSliceCharge(cowBulkTierFanout * batchN)
 				actualSuffix8 := cowBulkSuffix8SliceCharge(batchN)
 				wantNodes := est.Nodes - (maxBloom - actualBloom) - (maxSuffix8 - actualSuffix8)
 				if p.Charge().Nodes != wantNodes {

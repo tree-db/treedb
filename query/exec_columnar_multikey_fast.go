@@ -7492,6 +7492,19 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	var dictReqs map[string]collections.ProjectedDictRequirement
 	if cp.filterExpr != nil {
 		fastFilter, hasFastFilter = compileColumnarFastFilter(cp.filterExpr)
+		if hasFastFilter && maxScan > 0 && !cb1b11ForceDisable.Load() && cp.opts.NullSemantics == NullSemanticsSQL {
+			// Under MaxScanDocs > 0, validate schema compatibility of fastFilter up front
+			// so mixed-type predicates (e.g. double_col = 1) demote cleanly to residualConds
+			// before charging rows against maxScan.
+			if sc, sok := newCB1B11SchemaCtx(cp); sok {
+				for i := range fastFilter {
+					if !sc.fastPredMatchesSchema(&fastFilter[i]) {
+						hasFastFilter = false
+						break
+					}
+				}
+			}
+		}
 		if !hasFastFilter {
 			if cb1b11ForceDisable.Load() || cp.opts.NullSemantics != NullSemanticsSQL {
 				return nil, false, nil
@@ -7500,16 +7513,13 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			if !sok {
 				return nil, false, nil
 			}
-			ff, res := compileColumnarFastFilterSplit(cp.filterExpr)
-			for _, re := range res {
-				cn, cok := sc.compileCond(re, 0)
-				if !cok {
-					return nil, false, nil
-				}
-				residualConds = append(residualConds, cn)
+			var hasFallible bool
+			var fok bool
+			fastFilter, residualExprs, residualConds, hasFallible, fok = sc.splitSchemaValidatedFilter(cp.filterExpr)
+			if !fok {
+				return nil, false, nil
 			}
-			fastFilter = ff
-			residualExprs = res
+			zonePreds = sc.extractValidatedZonePreds(cp, hasFallible)
 			hasFastFilter = len(fastFilter) > 0
 		}
 		dictReqs = cp.computeGroupByDictRequirements(fastFilter, residualExprs, false)
@@ -8465,6 +8475,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		if ws != nil {
 			ws.partLUTs.release()
 			ws.lazyLike.release()
+			ws.vcols.release(&curMem)
 		}
 	}
 

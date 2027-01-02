@@ -3,6 +3,7 @@ package query
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math"
 	"math/big"
 	"slices"
@@ -114,11 +115,13 @@ func radixExtractStaticBounds(src radixIntKeySource, colType collections.ColumnS
 	case extractFieldWeek:
 		return 1, 53
 	case extractFieldTimezoneHour:
-		return -24, 24
+		// Go time.Parse -07:00 layout accepts signed 2-digit offset hours [-99, +99].
+		return -99, 99
 	case extractFieldTimezoneMinute:
 		return -59, 59
 	case extractFieldTimezone:
-		return -86400, 86400
+		// Signed ±99:59 offset in seconds = ±359,940.
+		return -360_000, 360_000
 	case extractFieldMicroseconds:
 		return 0, 60_999_999
 	case extractFieldYear, extractFieldISOYear, extractFieldDecade, extractFieldCentury, extractFieldMillennium:
@@ -180,10 +183,48 @@ const (
 )
 
 type cb1b11TrimSpec struct {
-	slot      int
-	mode      cb1b11TrimMode
-	cutset    string // " " by default
-	spaceOnly bool   // true when cutset == " " (fast ASCII 0x20 trim)
+	slot        int
+	mode        cb1b11TrimMode
+	cutset      string // " " by default
+	spaceOnly   bool   // true when cutset == " " (fast ASCII 0x20 trim)
+	checkMaxLen bool   // true for BTRIM/LTRIM/RTRIM (enforces maxScalarStringBytes); false for RTRIM_SPACES/none
+}
+
+func cb1b11ScalarStringTooLongErr(n int) error {
+	return fmt.Errorf("string result length %d exceeds maximum %d bytes", n, maxScalarStringBytes)
+}
+
+func cb1b11ApplyTrimString(s string, mode cb1b11TrimMode, cutset string, spaceOnly bool) string {
+	if mode == cb1b11TrimNone || len(s) == 0 {
+		return s
+	}
+	if spaceOnly {
+		start, end := 0, len(s)
+		if mode == cb1b11TrimBoth || mode == cb1b11TrimLeft {
+			for start < end && s[start] == ' ' {
+				start++
+			}
+		}
+		if mode == cb1b11TrimBoth || mode == cb1b11TrimRight {
+			for end > start && s[end-1] == ' ' {
+				end--
+			}
+		}
+		return s[start:end]
+	}
+	if cutset == "" {
+		return s
+	}
+	switch mode {
+	case cb1b11TrimBoth:
+		return strings.Trim(s, cutset)
+	case cb1b11TrimLeft:
+		return strings.TrimLeft(s, cutset)
+	case cb1b11TrimRight:
+		return strings.TrimRight(s, cutset)
+	default:
+		return s
+	}
 }
 
 func cb1b11ApplyTrimBytes(b []byte, mode cb1b11TrimMode, cutset string, spaceOnly bool) []byte {
@@ -237,6 +278,8 @@ func cb1b11EvalStrLenBytes(b []byte, lenMode dictEvalLenMode) int64 {
 type cb1b11SchemaCtx struct {
 	numPhysCols int
 	colValid    []bool
+	colIsDict   []bool
+	colNullable []bool
 	colTypes    []collections.ColumnStoreValueType
 	semantics   NullSemantics
 	preProj     map[int]*CompiledExpr
@@ -253,6 +296,8 @@ func newCB1B11SchemaCtx(cp *CompiledPlan) (*cb1b11SchemaCtx, bool) {
 	}
 	n := len(cp.columnarFields)
 	valid := make([]bool, n)
+	isDict := make([]bool, n)
+	nullable := make([]bool, n)
 	types := make([]collections.ColumnStoreValueType, n)
 	for s := 0; s < n; s++ {
 		f, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[s])
@@ -266,6 +311,8 @@ func newCB1B11SchemaCtx(cp *CompiledPlan) (*cb1b11SchemaCtx, bool) {
 				return nil, false
 			}
 			valid[s] = true
+			isDict[s] = f.Dictionary
+			nullable[s] = f.Nullable
 			types[s] = f.ValueType
 		}
 	}
@@ -281,11 +328,165 @@ func newCB1B11SchemaCtx(cp *CompiledPlan) (*cb1b11SchemaCtx, bool) {
 	return &cb1b11SchemaCtx{
 		numPhysCols: n,
 		colValid:    valid,
+		colIsDict:   isDict,
+		colNullable: nullable,
 		colTypes:    types,
 		semantics:   cp.opts.NullSemantics,
 		preProj:     ppMap,
 		preProjUsed: ppUsed,
 	}, true
+}
+
+// fastPredMatchesSchema reports whether pred is schema-guaranteed to pass
+// validateDictFilterBatch without mid-scan rejection.
+func (sc *cb1b11SchemaCtx) fastPredMatchesSchema(p *columnarFastPred) bool {
+	if p == nil || p.slotIdx < 0 || p.slotIdx >= sc.numPhysCols || !sc.colValid[p.slotIdx] {
+		return false
+	}
+	if isNullPredKind(p.kind) {
+		return true
+	}
+	if isDictPredKind(p.kind) {
+		return sc.colTypes[p.slotIdx] == collections.ColumnStoreValueString && sc.colIsDict[p.slotIdx]
+	}
+	return sc.isValidSignedProjIntSlot(p.slotIdx)
+}
+
+// splitSchemaValidatedFilter splits top-level AND conjuncts into schema-valid
+// fastFilter predicates and cb1b11CondNode residual predicates, demoting
+// mixed-type or flat-string predicates (e.g. double_col = 1) into residualConds
+// before scanning so validateDictFilterBatch never rejects mid-scan. When any
+// residual conjunct is fallible (e.g. BTRIM > 10 MiB), only leading non-NULL-
+// producing fastFilter conjuncts strictly preceding the first non-pushed
+// conjunct are pushed, and remaining conjuncts are chained left-to-right in a
+// single cb1b11CondAnd tree to preserve exact SQL 3-valued AND error semantics.
+func (sc *cb1b11SchemaCtx) splitSchemaValidatedFilter(
+	ce *CompiledExpr,
+) (pushed []columnarFastPred, residualExprs []*CompiledExpr, residualConds []*cb1b11CondNode, hasFallible bool, ok bool) {
+	if ce == nil {
+		return nil, nil, nil, false, true
+	}
+	ok = true
+	var walk func(e *CompiledExpr)
+	walk = func(e *CompiledExpr) {
+		if !ok || e == nil {
+			return
+		}
+		if e.kind == ExprBinary && e.binOp == OpAnd {
+			walk(e.left)
+			walk(e.right)
+			return
+		}
+		if pred, pok := compileColumnarFastPredConjunct(e); pok && sc.fastPredMatchesSchema(&pred) {
+			pushed = append(pushed, pred)
+			return
+		}
+		cn, cok := sc.compileCond(e, 0)
+		if !cok {
+			ok = false
+			return
+		}
+		if cb1b11CondCanError(cn) {
+			hasFallible = true
+		}
+		residualExprs = append(residualExprs, e)
+		residualConds = append(residualConds, cn)
+	}
+	walk(ce)
+	if !ok {
+		return nil, nil, nil, false, false
+	}
+	if !hasFallible {
+		return pushed, residualExprs, residualConds, false, true
+	}
+	var (
+		safePushed        []columnarFastPred
+		safeResidualExprs []*CompiledExpr
+		combinedResidual  *cb1b11CondNode
+		allowPush         = true
+	)
+	var walkOrdered func(e *CompiledExpr)
+	walkOrdered = func(e *CompiledExpr) {
+		if !ok || e == nil {
+			return
+		}
+		if e.kind == ExprBinary && e.binOp == OpAnd {
+			walkOrdered(e.left)
+			walkOrdered(e.right)
+			return
+		}
+		if allowPush {
+			if pred, pok := compileColumnarFastPredConjunct(e); pok && sc.fastPredMatchesSchema(&pred) &&
+				(isNullPredKind(pred.kind) || !sc.colNullable[pred.slotIdx]) {
+				safePushed = append(safePushed, pred)
+				return
+			}
+			allowPush = false
+		}
+		cn, cok := sc.compileCond(e, 0)
+		if !cok {
+			ok = false
+			return
+		}
+		safeResidualExprs = append(safeResidualExprs, e)
+		if combinedResidual == nil {
+			combinedResidual = cn
+		} else {
+			combinedResidual = &cb1b11CondNode{kind: cb1b11CondAnd, left: combinedResidual, right: cn}
+		}
+	}
+	walkOrdered(ce)
+	if !ok {
+		return nil, nil, nil, false, false
+	}
+	var safeResidualConds []*cb1b11CondNode
+	if combinedResidual != nil {
+		safeResidualConds = []*cb1b11CondNode{combinedResidual}
+	}
+	return safePushed, safeResidualExprs, safeResidualConds, true, true
+}
+
+func (sc *cb1b11SchemaCtx) extractValidatedZonePreds(cp *CompiledPlan, hasFallible bool) []collections.ColumnZonePredicate {
+	if cp == nil {
+		return nil
+	}
+	if hasFallible {
+		return sc.filterCompatibleZonePreds(cp, cp.extractLeadingSafeZonePredicates())
+	}
+	return sc.filterCompatibleZonePreds(cp, cp.extractColumnarZonePredicates())
+}
+
+func (sc *cb1b11SchemaCtx) filterCompatibleZonePreds(
+	cp *CompiledPlan,
+	zonePreds []collections.ColumnZonePredicate,
+) []collections.ColumnZonePredicate {
+	if len(zonePreds) == 0 || cp == nil {
+		return nil
+	}
+	out := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
+	for i := range zonePreds {
+		zp := &zonePreds[i]
+		slot := -1
+		for s, name := range cp.columnarFields {
+			if name == zp.Column {
+				slot = s
+				break
+			}
+		}
+		if slot < 0 || slot >= sc.numPhysCols || !sc.colValid[slot] {
+			continue
+		}
+		vt := sc.colTypes[slot]
+		if zp.IsString {
+			if vt != collections.ColumnStoreValueString {
+				continue
+			}
+		} else if !isColumnarIntZoneType(vt) {
+			continue
+		}
+		out = append(out, *zp)
+	}
+	return out
 }
 
 func (sc *cb1b11SchemaCtx) resolveExpr(e *CompiledExpr, depth int) (*CompiledExpr, bool) {
@@ -328,6 +529,7 @@ func (sc *cb1b11SchemaCtx) matchTrimExpr(raw *CompiledExpr) (cb1b11TrimSpec, boo
 	}
 	var mode cb1b11TrimMode
 	cutset := " "
+	checkMaxLen := true
 	switch ce.fn {
 	case fnBTrim:
 		mode = cb1b11TrimBoth
@@ -340,6 +542,7 @@ func (sc *cb1b11SchemaCtx) matchTrimExpr(raw *CompiledExpr) (cb1b11TrimSpec, boo
 			return cb1b11TrimSpec{}, false
 		}
 		mode = cb1b11TrimRight
+		checkMaxLen = false
 	default:
 		return cb1b11TrimSpec{}, false
 	}
@@ -358,19 +561,21 @@ func (sc *cb1b11SchemaCtx) matchTrimExpr(raw *CompiledExpr) (cb1b11TrimSpec, boo
 		return cb1b11TrimSpec{}, false
 	}
 	return cb1b11TrimSpec{
-		slot:      arg0.slotIdx,
-		mode:      mode,
-		cutset:    cutset,
-		spaceOnly: cutset == " ",
+		slot:        arg0.slotIdx,
+		mode:        mode,
+		cutset:      cutset,
+		spaceOnly:   cutset == " ",
+		checkMaxLen: checkMaxLen,
 	}, true
 }
 
 type cb1b11StrLenSpec struct {
-	slot      int
-	lenMode   dictEvalLenMode
-	trimMode  cb1b11TrimMode
-	cutset    string
-	spaceOnly bool
+	slot        int
+	lenMode     dictEvalLenMode
+	trimMode    cb1b11TrimMode
+	cutset      string
+	spaceOnly   bool
+	checkMaxLen bool
 }
 
 // matchStrLenExpr matches LENGTH/CHAR_LENGTH/OCTET_LENGTH/BIT_LENGTH applied
@@ -406,11 +611,12 @@ func (sc *cb1b11SchemaCtx) matchStrLenExpr(raw *CompiledExpr) (cb1b11StrLenSpec,
 	}
 	if ts, tok := sc.matchTrimExpr(arg); tok {
 		return cb1b11StrLenSpec{
-			slot:      ts.slot,
-			lenMode:   lmode,
-			trimMode:  ts.mode,
-			cutset:    ts.cutset,
-			spaceOnly: ts.spaceOnly,
+			slot:        ts.slot,
+			lenMode:     lmode,
+			trimMode:    ts.mode,
+			cutset:      ts.cutset,
+			spaceOnly:   ts.spaceOnly,
+			checkMaxLen: ts.checkMaxLen,
 		}, true
 	}
 	return cb1b11StrLenSpec{}, false
@@ -573,8 +779,8 @@ func (sc *cb1b11SchemaCtx) compileCond(raw *CompiledExpr, depth int) (*cb1b11Con
 			if ch.kind == ExprFieldRef && len(ch.subPath) == 0 && ch.slotIdx >= 0 && ch.slotIdx < sc.numPhysCols && sc.colValid[ch.slotIdx] {
 				return &cb1b11CondNode{kind: k, slot: ch.slotIdx}, true
 			}
-			if ts, tok := sc.matchTrimExpr(ch); tok {
-				// TRIM(col) IS [NOT] NULL iff col IS [NOT] NULL under SQL semantics.
+			if ts, tok := sc.matchTrimExpr(ch); tok && !ts.checkMaxLen {
+				// RTRIM_SPACES(col) has no maxScalarStringBytes limit and is NULL iff col IS NULL.
 				return &cb1b11CondNode{kind: k, slot: ts.slot}, true
 			}
 			return nil, false
@@ -639,21 +845,21 @@ func (sc *cb1b11SchemaCtx) compileCond(raw *CompiledExpr, depth int) (*cb1b11Con
 		if !lok || !rok || le == nil || re == nil {
 			return nil, false
 		}
-		// 1. Null literal comparison -> SQL Unknown (-1) provided other operand is infallible.
+		// 1. Null literal comparison -> SQL Unknown (-1) provided other operand is completely infallible.
 		if re.kind == ExprLiteral && re.lit.IsNullOrMissing() {
-			if _, ok1 := sc.matchStrOperand(le); ok1 {
+			if ts, ok1 := sc.matchStrOperand(le); ok1 && !ts.checkMaxLen {
 				return &cb1b11CondNode{kind: cb1b11CondConst, triVal: -1}, true
 			}
-			if _, ok2 := sc.compileIntExpr(le, depth+1); ok2 {
+			if ie, ok2 := sc.compileIntExpr(le, depth+1); ok2 && !cb1b11IntExprCanError(ie) {
 				return &cb1b11CondNode{kind: cb1b11CondConst, triVal: -1}, true
 			}
 			return nil, false
 		}
 		if le.kind == ExprLiteral && le.lit.IsNullOrMissing() {
-			if _, ok1 := sc.matchStrOperand(re); ok1 {
+			if ts, ok1 := sc.matchStrOperand(re); ok1 && !ts.checkMaxLen {
 				return &cb1b11CondNode{kind: cb1b11CondConst, triVal: -1}, true
 			}
-			if _, ok2 := sc.compileIntExpr(re, depth+1); ok2 {
+			if ie, ok2 := sc.compileIntExpr(re, depth+1); ok2 && !cb1b11IntExprCanError(ie) {
 				return &cb1b11CondNode{kind: cb1b11CondConst, triVal: -1}, true
 			}
 			return nil, false
@@ -852,6 +1058,9 @@ func (sc *cb1b11SchemaCtx) compileIntExpr(raw *CompiledExpr, depth int) (*cb1b11
 				return nil, false
 			}
 			if l.allNull || r.allNull {
+				if cb1b11IntExprCanError(l) || cb1b11IntExprCanError(r) {
+					return nil, false
+				}
 				return &cb1b11IntExpr{kind: cb1b11IntNull, allNull: true}, true
 			}
 			lLo, lHi := big.NewInt(l.minVal), big.NewInt(l.maxVal)
@@ -909,9 +1118,22 @@ func (sc *cb1b11SchemaCtx) compileIntExpr(raw *CompiledExpr, depth int) (*cb1b11
 			}, true
 		}
 		if ls, lok := sc.matchStrLenExpr(e); lok {
-			maxLen := int64(maxScalarStringBytes)
-			if ls.lenMode == dictEvalLenBits {
-				maxLen *= 8
+			var maxLen int64
+			if ls.checkMaxLen {
+				// Checked BTRIM/LTRIM/RTRIM raises an error on > maxScalarStringBytes.
+				maxLen = int64(maxScalarStringBytes)
+				if ls.lenMode == dictEvalLenBits {
+					maxLen *= 8
+				}
+			} else {
+				// Stored untrimmed / RTRIM_SPACES strings are not capped at maxScalarStringBytes;
+				// use conservative non-negative int64 bounds so near-MaxInt64 arithmetic
+				// declines to scalar uint64-promoting evaluation.
+				if ls.lenMode == dictEvalLenBits {
+					maxLen = math.MaxInt64
+				} else {
+					maxLen = math.MaxInt64 / 8
+				}
 			}
 			return &cb1b11IntExpr{
 				kind:    cb1b11IntStrLen,
@@ -1004,6 +1226,11 @@ func (sc *cb1b11SchemaCtx) compileIntExpr(raw *CompiledExpr, depth int) (*cb1b11
 				elseIE = &cb1b11IntExpr{kind: cb1b11IntNull, allNull: true}
 			}
 			if !haveBounds {
+				for i := range branches {
+					if cb1b11CondCanError(branches[i].cond) {
+						return nil, false
+					}
+				}
 				return &cb1b11IntExpr{kind: cb1b11IntNull, allNull: true}, true
 			}
 			return &cb1b11IntExpr{
@@ -1027,6 +1254,9 @@ func (sc *cb1b11SchemaCtx) compileIntExpr(raw *CompiledExpr, depth int) (*cb1b11
 				return nil, false
 			}
 			if tv.allNull && ev.allNull {
+				if cb1b11CondCanError(cond) {
+					return nil, false
+				}
 				return &cb1b11IntExpr{kind: cb1b11IntNull, allNull: true}, true
 			}
 			var lo, hi int64
@@ -1057,8 +1287,8 @@ func (sc *cb1b11SchemaCtx) compileModIntExpr(leftRaw, rightRaw *CompiledExpr, de
 		return nil, false
 	}
 	if re.lit.IsNullOrMissing() {
-		// Still ensure left operand is infallible before folding x % NULL -> NULL.
-		if _, lok := sc.compileIntExpr(leftRaw, depth+1); !lok {
+		// Ensure left operand cannot raise a TRIM result-size error before folding x % NULL -> NULL.
+		if ieL, lok := sc.compileIntExpr(leftRaw, depth+1); !lok || cb1b11IntExprCanError(ieL) {
 			return nil, false
 		}
 		return &cb1b11IntExpr{kind: cb1b11IntNull, allNull: true}, true
@@ -1102,6 +1332,49 @@ func (sc *cb1b11SchemaCtx) compileModIntExpr(leftRaw, rightRaw *CompiledExpr, de
 		minVal: lo,
 		maxVal: hi,
 	}, true
+}
+
+func cb1b11IntExprCanError(e *cb1b11IntExpr) bool {
+	if e == nil {
+		return false
+	}
+	switch e.kind {
+	case cb1b11IntStrLen:
+		return e.lenSpec.checkMaxLen
+	case cb1b11IntUnaryNeg, cb1b11IntUnaryAbs:
+		return cb1b11IntExprCanError(e.left)
+	case cb1b11IntBinary:
+		return cb1b11IntExprCanError(e.left) || cb1b11IntExprCanError(e.right)
+	case cb1b11IntCase:
+		for i := range e.branches {
+			if cb1b11CondCanError(e.branches[i].cond) || cb1b11IntExprCanError(e.branches[i].val) {
+				return true
+			}
+		}
+		return cb1b11IntExprCanError(e.elseExpr)
+	default:
+		return false
+	}
+}
+
+func cb1b11CondCanError(c *cb1b11CondNode) bool {
+	if c == nil {
+		return false
+	}
+	switch c.kind {
+	case cb1b11CondAnd, cb1b11CondOr:
+		return cb1b11CondCanError(c.left) || cb1b11CondCanError(c.right)
+	case cb1b11CondNot, cb1b11CondIsNotTrue:
+		return cb1b11CondCanError(c.left)
+	case cb1b11CondStrCmpLit, cb1b11CondStrIn:
+		return c.trimSpec.checkMaxLen
+	case cb1b11CondIntExprCmpLit, cb1b11CondIntExprIn:
+		return cb1b11IntExprCanError(c.intExprA)
+	case cb1b11CondIntExprCmpExpr:
+		return cb1b11IntExprCanError(c.intExprA) || cb1b11IntExprCanError(c.intExprB)
+	default:
+		return false
+	}
 }
 
 func collectCB1B11IntSlots(e *cb1b11IntExpr, dst []bool) {
@@ -1222,12 +1495,13 @@ func (sc *cb1b11SchemaCtx) unwrapFilteredDistinct(raw *CompiledExpr) (target *Co
 // ============================================================================
 
 type cb1b11DictStrKey struct {
-	slot      int
-	field     extractFieldKind
-	lenMode   dictEvalLenMode
-	trimMode  cb1b11TrimMode
-	spaceOnly bool
-	cutset    string
+	slot        int
+	field       extractFieldKind
+	lenMode     dictEvalLenMode
+	trimMode    cb1b11TrimMode
+	spaceOnly   bool
+	checkMaxLen bool
+	cutset      string
 }
 
 type cb1b11DictIntMemo struct {
@@ -1349,12 +1623,13 @@ func (w *cb1b11EvalWorker) getOrBuildDictStrLenMemo(
 	col := &batch.Columns[ls.slot]
 	dLen := dictColumnLen(col)
 	key := cb1b11DictStrKey{
-		slot:      ls.slot,
-		field:     extractFieldKind(250),
-		lenMode:   ls.lenMode,
-		trimMode:  ls.trimMode,
-		spaceOnly: ls.spaceOnly,
-		cutset:    ls.cutset,
+		slot:        ls.slot,
+		field:       extractFieldKind(250),
+		lenMode:     ls.lenMode,
+		trimMode:    ls.trimMode,
+		spaceOnly:   ls.spaceOnly,
+		checkMaxLen: ls.checkMaxLen,
+		cutset:      ls.cutset,
 	}
 	canCache := batch.Generation != 0 || batch.PartID != 0
 	idx := -1
@@ -1397,7 +1672,12 @@ func (w *cb1b11EvalWorker) getOrBuildDictStrLenMemo(
 		for ci := 0; ci < dLen; ci++ {
 			b := dictColumnBytesAt(col, ci)
 			tb := cb1b11ApplyTrimBytes(b, ls.trimMode, ls.cutset, ls.spaceOnly)
-			m.vals[ci] = cb1b11EvalStrLenBytes(tb, ls.lenMode)
+			if ls.checkMaxLen && len(tb) > maxScalarStringBytes {
+				// Record negative sentinel so error fires iff a qualifying row references ci.
+				m.vals[ci] = -int64(len(tb))
+			} else {
+				m.vals[ci] = cb1b11EvalStrLenBytes(tb, ls.lenMode)
+			}
 		}
 	}
 	m.canCache = canCache
@@ -1452,6 +1732,11 @@ func (w *cb1b11EvalWorker) getOrBuildDictPredMemo(
 	for ci := 0; ci < dLen; ci++ {
 		b := dictColumnBytesAt(col, ci)
 		tb := cb1b11ApplyTrimBytes(b, ts.mode, ts.cutset, ts.spaceOnly)
+		if ts.checkMaxLen && len(tb) > maxScalarStringBytes {
+			// Sentinel -2: raises scalarStringResult error iff a row evaluates ci.
+			m.lut[ci] = -2
+			continue
+		}
 		var match bool
 		if c.kind == cb1b11CondStrCmpLit {
 			match = mkEvalBytesCmp(tb, "", false, c.strVal, c.op)
@@ -1518,16 +1803,10 @@ func (w *cb1b11EvalWorker) evalIntRow(
 		if r >= len(col.Int64s) {
 			return 0, false, nil
 		}
-		raw := col.Int64s[r]
-		if e.extSrc.extractTransform == radixExtractIntUnixMicro {
-			sec := raw / 1_000_000
-			if raw%1_000_000 < 0 {
-				sec--
-			}
-			v, isNull := evalRadixExtractInt64(e.extSrc.extractField, sec)
-			return v, !isNull, nil
+		v, isNull, fallback := evalRadixExtractInt64Transformed(e.extSrc.extractField, e.extSrc.extractTransform, col.Int64s[r])
+		if fallback {
+			return 0, false, nil
 		}
-		v, isNull := evalRadixExtractInt64(e.extSrc.extractField, raw)
 		return v, !isNull, nil
 	case cb1b11IntStrLen:
 		col := &batch.Columns[e.slot]
@@ -1543,13 +1822,20 @@ func (w *cb1b11EvalWorker) evalIntRow(
 			if !ok || code < 0 || int(code) >= memo.dictLen {
 				return 0, false, nil
 			}
-			return memo.vals[code], true, nil
+			v := memo.vals[code]
+			if v < 0 {
+				return 0, false, cb1b11ScalarStringTooLongErr(int(-v))
+			}
+			return v, true, nil
 		}
 		b, ok := readColumnStringBytes(col, r)
 		if !ok {
 			return 0, false, nil
 		}
 		tb := cb1b11ApplyTrimBytes(b, e.lenSpec.trimMode, e.lenSpec.cutset, e.lenSpec.spaceOnly)
+		if e.lenSpec.checkMaxLen && len(tb) > maxScalarStringBytes {
+			return 0, false, cb1b11ScalarStringTooLongErr(len(tb))
+		}
 		return cb1b11EvalStrLenBytes(tb, e.lenSpec.lenMode), true, nil
 	case cb1b11IntUnaryNeg:
 		v, ok, err := w.evalIntRow(batch, e.left, r, maxMem, usedMem, peakMem)
@@ -1568,11 +1854,11 @@ func (w *cb1b11EvalWorker) evalIntRow(
 		return v, true, nil
 	case cb1b11IntBinary:
 		lv, lok, err := w.evalIntRow(batch, e.left, r, maxMem, usedMem, peakMem)
-		if err != nil || !lok {
+		if err != nil {
 			return 0, false, err
 		}
 		rv, rok, err := w.evalIntRow(batch, e.right, r, maxMem, usedMem, peakMem)
-		if err != nil || !rok {
+		if err != nil || !lok || !rok {
 			return 0, false, err
 		}
 		switch e.binOp {
@@ -1747,11 +2033,11 @@ func (w *cb1b11EvalWorker) evalCondTriRow(
 		return 0, nil
 	case cb1b11CondIntExprCmpExpr:
 		lv, lok, err := w.evalIntRow(batch, c.intExprA, r, maxMem, usedMem, peakMem)
-		if err != nil || !lok {
+		if err != nil {
 			return -1, err
 		}
 		rv, rok, err := w.evalIntRow(batch, c.intExprB, r, maxMem, usedMem, peakMem)
-		if err != nil || !rok {
+		if err != nil || !lok || !rok {
 			return -1, err
 		}
 		if mkEvalIntCmp(lv, rv, c.op) {
@@ -1782,13 +2068,21 @@ func (w *cb1b11EvalWorker) evalCondTriRow(
 			if !ok || code < 0 || int(code) >= memo.dictLen {
 				return -1, nil
 			}
-			return memo.lut[code], nil
+			res := memo.lut[code]
+			if res == -2 {
+				tb := cb1b11ApplyTrimBytes(dictColumnBytesAt(col, int(code)), c.trimSpec.mode, c.trimSpec.cutset, c.trimSpec.spaceOnly)
+				return -1, cb1b11ScalarStringTooLongErr(len(tb))
+			}
+			return res, nil
 		}
 		b, ok := readColumnStringBytes(col, r)
 		if !ok {
 			return -1, nil
 		}
 		tb := cb1b11ApplyTrimBytes(b, c.trimSpec.mode, c.trimSpec.cutset, c.trimSpec.spaceOnly)
+		if c.trimSpec.checkMaxLen && len(tb) > maxScalarStringBytes {
+			return -1, cb1b11ScalarStringTooLongErr(len(tb))
+		}
 		var match bool
 		if c.kind == cb1b11CondStrCmpLit {
 			match = mkEvalBytesCmp(tb, "", false, c.strVal, c.op)
@@ -1824,15 +2118,17 @@ type cb1b11VColSpec struct {
 
 type cb1b11VColBuf struct {
 	// For cb1b11VColTrimString:
-	gen          uint64
-	partID       uint64
-	partIdx      int
-	dictLen      int
-	canCacheDict bool
-	dictArena    []byte
-	dictOffsets  []uint32
-	dictHashes   []uint64
-	flatStrs     []string
+	gen              uint64
+	partID           uint64
+	partIdx          int
+	dictLen          int
+	canCacheDict     bool
+	hasOversizedDict bool
+	dictArena        []byte
+	dictOffsets      []uint32
+	dictHashes       []uint64
+	flatStrs         []string
+	flatPayloadBytes int64
 
 	// For cb1b11VColIntExpr & filtered cb1b11VColTrimString:
 	ints  []int64
@@ -1853,12 +2149,13 @@ func (vs *cb1b11VColWorkerState) release(usedMem *atomic.Int64) {
 		return
 	}
 	vs.eval.release(usedMem)
-	for i := range vs.bufs {
-		if vs.bufs[i].accounted > 0 && usedMem != nil {
-			usedMem.Add(-vs.bufs[i].accounted)
-			vs.bufs[i].accounted = 0
+	fullBufs := vs.bufs[:cap(vs.bufs)]
+	for i := range fullBufs {
+		if fullBufs[i].accounted > 0 && usedMem != nil {
+			usedMem.Add(-fullBufs[i].accounted)
+			fullBufs[i].accounted = 0
 		}
-		vs.bufs[i] = cb1b11VColBuf{}
+		fullBufs[i] = cb1b11VColBuf{}
 	}
 	vs.bufs = nil
 	if vs.colsBytes > 0 && usedMem != nil {
@@ -1878,20 +2175,28 @@ func (vs *cb1b11VColWorkerState) prepareBatch(
 	usedMem, peakMem *atomic.Int64,
 ) ([]collections.ProjectedColumnSlice, error) {
 	totalCols := numPhys + len(specs)
-	if cap(vs.cols) < totalCols {
-		needColsBytes := int64(totalCols)*int64(256) + int64(len(specs))*int64(128)
+	if cap(vs.cols) < totalCols || cap(vs.bufs) < len(specs) {
+		needColsBytes := int64(max(cap(vs.cols), totalCols))*int64(256) + int64(max(cap(vs.bufs), len(specs)))*int64(128)
 		delta := needColsBytes - vs.colsBytes
 		if delta > 0 && usedMem != nil && !pairHashChargeMem(usedMem, peakMem, maxMem, delta) {
 			return nil, ErrMemoryLimitExceeded
 		}
-		vs.cols = make([]collections.ProjectedColumnSlice, totalCols)
-		vs.bufs = make([]cb1b11VColBuf, len(specs))
+		if cap(vs.cols) < totalCols {
+			vs.cols = make([]collections.ProjectedColumnSlice, totalCols)
+		} else {
+			vs.cols = vs.cols[:totalCols]
+		}
+		if cap(vs.bufs) < len(specs) {
+			grown := make([]cb1b11VColBuf, len(specs))
+			copy(grown, vs.bufs[:cap(vs.bufs)])
+			vs.bufs = grown
+		} else {
+			vs.bufs = vs.bufs[:len(specs)]
+		}
 		vs.colsBytes = needColsBytes
 	} else {
 		vs.cols = vs.cols[:totalCols]
-		if len(vs.bufs) < len(specs) {
-			vs.bufs = make([]cb1b11VColBuf, len(specs))
-		}
+		vs.bufs = vs.bufs[:len(specs)]
 	}
 	copy(vs.cols[:numPhys], batch.Columns[:numPhys])
 
@@ -1923,15 +2228,11 @@ func (vs *cb1b11VColWorkerState) prepareBatch(
 					vb.valid = vb.valid[:rows]
 				}
 				evalFilterRow := func(r int) error {
-					if columnarRowIsNullOrMissing(srcCol, r) {
-						vb.valid[r] = false
-						return nil
-					}
 					tri, ferr := vs.eval.evalCondTriRow(batch, sp.filterCond, r, maxMem, usedMem, peakMem)
 					if ferr != nil {
 						return ferr
 					}
-					vb.valid[r] = tri == 1
+					vb.valid[r] = tri == 1 && !columnarRowIsNullOrMissing(srcCol, r)
 					return nil
 				}
 				if useMatched {
@@ -1959,17 +2260,26 @@ func (vs *cb1b11VColWorkerState) prepareBatch(
 				dLen := dictColumnLen(srcCol)
 				canCache := batch.Generation != 0 || batch.PartID != 0
 				if !(vb.canCacheDict && canCache && vb.gen == batch.Generation && vb.partID == batch.PartID && vb.partIdx == batch.PartIdx && vb.dictLen == dLen) {
-					totalBytes := 0
+					var totalBytes uint64
+					hasOversized := false
 					for ci := 0; ci < dLen; ci++ {
 						tb := cb1b11ApplyTrimBytes(dictColumnBytesAt(srcCol, ci), sp.trimSpec.mode, sp.trimSpec.cutset, sp.trimSpec.spaceOnly)
-						totalBytes += len(tb)
+						if sp.trimSpec.checkMaxLen && len(tb) > maxScalarStringBytes {
+							hasOversized = true
+							continue
+						}
+						totalBytes += uint64(len(tb))
 					}
+					if totalBytes > math.MaxUint32 || totalBytes > uint64(math.MaxInt/2) {
+						return nil, collections.ErrColumnQueryPlanUnsupported
+					}
+					totalArenaBytes := int(totalBytes)
 					var reserveBytes int64
-					needGrowArena := cap(vb.dictArena) < totalBytes
+					needGrowArena := cap(vb.dictArena) < totalArenaBytes
 					needGrowOff := cap(vb.dictOffsets) < dLen+1
 					needGrowHash := cap(vb.dictHashes) < dLen
 					if needGrowArena {
-						reserveBytes += int64(max(totalBytes, cap(vb.dictArena)*2))
+						reserveBytes += int64(max(totalArenaBytes, cap(vb.dictArena)*2))
 					}
 					if needGrowOff {
 						reserveBytes += int64(max(dLen+1, cap(vb.dictOffsets)*2)) * 4
@@ -1982,7 +2292,7 @@ func (vs *cb1b11VColWorkerState) prepareBatch(
 					}
 					oldDictBytes := int64(cap(vb.dictArena)) + int64(cap(vb.dictOffsets))*4 + int64(cap(vb.dictHashes))*8
 					if needGrowArena {
-						vb.dictArena = make([]byte, 0, max(totalBytes, cap(vb.dictArena)*2))
+						vb.dictArena = make([]byte, 0, max(totalArenaBytes, cap(vb.dictArena)*2))
 					} else {
 						vb.dictArena = vb.dictArena[:0]
 					}
@@ -2004,15 +2314,57 @@ func (vs *cb1b11VColWorkerState) prepareBatch(
 					vb.dictOffsets[0] = 0
 					for ci := 0; ci < dLen; ci++ {
 						tb := cb1b11ApplyTrimBytes(dictColumnBytesAt(srcCol, ci), sp.trimSpec.mode, sp.trimSpec.cutset, sp.trimSpec.spaceOnly)
+						if sp.trimSpec.checkMaxLen && len(tb) > maxScalarStringBytes {
+							vb.dictOffsets[ci+1] = uint32(len(vb.dictArena))
+							vb.dictHashes[ci] = radixEmptyStrHash
+							continue
+						}
 						vb.dictArena = append(vb.dictArena, tb...)
 						vb.dictOffsets[ci+1] = uint32(len(vb.dictArena))
 						vb.dictHashes[ci] = radixHashStrBytes(tb)
 					}
+					vb.hasOversizedDict = hasOversized
 					vb.canCacheDict = canCache
 					vb.gen = batch.Generation
 					vb.partID = batch.PartID
 					vb.partIdx = batch.PartIdx
 					vb.dictLen = dLen
+				}
+				if vb.hasOversizedDict {
+					checkOversizedRow := func(r int) error {
+						if validSlice != nil && !validSlice[r] {
+							return nil
+						}
+						if columnarRowIsNullOrMissing(srcCol, r) {
+							return nil
+						}
+						code, cok := colDictCodeAt(srcCol, r)
+						if !cok || code < 0 || int(code) >= dLen {
+							return nil
+						}
+						tb := cb1b11ApplyTrimBytes(dictColumnBytesAt(srcCol, int(code)), sp.trimSpec.mode, sp.trimSpec.cutset, sp.trimSpec.spaceOnly)
+						if len(tb) > maxScalarStringBytes {
+							return cb1b11ScalarStringTooLongErr(len(tb))
+						}
+						return nil
+					}
+					if useMatched {
+						for _, r := range matched {
+							if err := checkOversizedRow(r); err != nil {
+								return nil, err
+							}
+						}
+					} else {
+						vis := batch.Visible
+						for r := 0; r < rows; r++ {
+							if vis != nil && !vis[r] {
+								continue
+							}
+							if err := checkOversizedRow(r); err != nil {
+								return nil, err
+							}
+						}
+					}
 				}
 				vs.cols[dstSlot] = collections.ProjectedColumnSlice{
 					Kind:         collections.ProjectedColumnString,
@@ -2025,7 +2377,17 @@ func (vs *cb1b11VColWorkerState) prepareBatch(
 					DictHashes:   vb.dictHashes[:dLen],
 				}
 			} else {
-				// Flat non-dictionary string slice: trim surviving rows only.
+				// Flat non-dictionary string slice: release prior batch copied-payload
+				// charge, clear skipped slots so stale payloads are never retained,
+				// borrow zero-copy substrings when srcCol.Strings is populated, and
+				// reserve payload bytes when copying from srcCol.Bytes.
+				if vb.flatPayloadBytes > 0 {
+					if usedMem != nil {
+						usedMem.Add(-vb.flatPayloadBytes)
+					}
+					vb.accounted -= vb.flatPayloadBytes
+					vb.flatPayloadBytes = 0
+				}
 				if cap(vb.flatStrs) < rows {
 					newCap := max(rows, cap(vb.flatStrs)*2)
 					reserveBytes := int64(newCap) * 16
@@ -2040,25 +2402,56 @@ func (vs *cb1b11VColWorkerState) prepareBatch(
 					}
 					vb.accounted += newFlatBytes - oldFlatBytes
 				} else {
+					clear(vb.flatStrs)
 					vb.flatStrs = vb.flatStrs[:rows]
+				}
+				trimFlatRow := func(r int) error {
+					if validSlice != nil && !validSlice[r] {
+						return nil
+					}
+					if columnarRowIsNullOrMissing(srcCol, r) {
+						return nil
+					}
+					if r < len(srcCol.Strings) {
+						ts := cb1b11ApplyTrimString(srcCol.Strings[r], sp.trimSpec.mode, sp.trimSpec.cutset, sp.trimSpec.spaceOnly)
+						if sp.trimSpec.checkMaxLen && len(ts) > maxScalarStringBytes {
+							return cb1b11ScalarStringTooLongErr(len(ts))
+						}
+						vb.flatStrs[r] = ts
+						return nil
+					}
+					b, ok := readColumnStringBytes(srcCol, r)
+					if !ok {
+						return nil
+					}
+					tb := cb1b11ApplyTrimBytes(b, sp.trimSpec.mode, sp.trimSpec.cutset, sp.trimSpec.spaceOnly)
+					if sp.trimSpec.checkMaxLen && len(tb) > maxScalarStringBytes {
+						return cb1b11ScalarStringTooLongErr(len(tb))
+					}
+					if n := int64(len(tb)); n > 0 {
+						if usedMem != nil && !pairHashChargeMem(usedMem, peakMem, maxMem, n) {
+							return ErrMemoryLimitExceeded
+						}
+						vb.flatPayloadBytes += n
+						vb.accounted += n
+					}
+					vb.flatStrs[r] = string(tb)
+					return nil
 				}
 				if useMatched {
 					for _, r := range matched {
-						if validSlice != nil && !validSlice[r] {
-							continue
-						}
-						if b, ok := readColumnStringBytes(srcCol, r); ok {
-							vb.flatStrs[r] = string(cb1b11ApplyTrimBytes(b, sp.trimSpec.mode, sp.trimSpec.cutset, sp.trimSpec.spaceOnly))
+						if err := trimFlatRow(r); err != nil {
+							return nil, err
 						}
 					}
 				} else {
 					vis := batch.Visible
 					for r := 0; r < rows; r++ {
-						if (vis != nil && !vis[r]) || (validSlice != nil && !validSlice[r]) {
+						if vis != nil && !vis[r] {
 							continue
 						}
-						if b, ok := readColumnStringBytes(srcCol, r); ok {
-							vb.flatStrs[r] = string(cb1b11ApplyTrimBytes(b, sp.trimSpec.mode, sp.trimSpec.cutset, sp.trimSpec.spaceOnly))
+						if err := trimFlatRow(r); err != nil {
+							return nil, err
 						}
 					}
 				}
@@ -2072,19 +2465,19 @@ func (vs *cb1b11VColWorkerState) prepareBatch(
 
 		case cb1b11VColIntExpr:
 			if cap(vb.ints) < rows || cap(vb.valid) < rows {
-				newCap := max(rows, cap(vb.ints)*2)
+				newCap := max(rows, max(cap(vb.ints)*2, cap(vb.valid)*2))
 				reserveBytes := int64(newCap) * 9
 				if usedMem != nil && !pairHashChargeMem(usedMem, peakMem, maxMem, reserveBytes) {
 					return nil, ErrMemoryLimitExceeded
 				}
-				oldAccounted := vb.accounted
+				oldIntValidBytes := int64(cap(vb.ints))*8 + int64(cap(vb.valid))
 				vb.ints = make([]int64, rows, newCap)
 				vb.valid = make([]bool, rows, newCap)
 				actual := int64(cap(vb.ints))*8 + int64(cap(vb.valid))
 				if usedMem != nil {
-					usedMem.Add(actual - reserveBytes - oldAccounted)
+					usedMem.Add(actual - reserveBytes - oldIntValidBytes)
 				}
-				vb.accounted = actual
+				vb.accounted += actual - oldIntValidBytes
 			} else {
 				vb.ints = vb.ints[:rows]
 				vb.valid = vb.valid[:rows]
@@ -2293,15 +2686,13 @@ func (cp *CompiledPlan) tryExecColumnarGlobalFastAggs(
 	var zonePreds []collections.ColumnZonePredicate
 	var dictReqs map[string]collections.ProjectedDictRequirement
 	if cp.filterExpr != nil {
-		fastFilter, residualExprs = compileColumnarFastFilterSplit(cp.filterExpr)
-		for _, re := range residualExprs {
-			cn, cok := sc.compileCond(re, 0)
-			if !cok {
-				return nil, false, nil
-			}
-			residualConds = append(residualConds, cn)
+		var hasFallible bool
+		var fok bool
+		fastFilter, residualExprs, residualConds, hasFallible, fok = sc.splitSchemaValidatedFilter(cp.filterExpr)
+		if !fok {
+			return nil, false, nil
 		}
-		zonePreds = cp.extractColumnarZonePredicates()
+		zonePreds = sc.extractValidatedZonePreds(cp, hasFallible)
 		dictReqs = cp.computeGroupByDictRequirements(fastFilter, residualExprs, false)
 		zonePreds, dictReqs = stripLightDictZonePreds(zonePreds, dictReqs, maxScan)
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
@@ -2387,26 +2778,47 @@ func (cp *CompiledPlan) tryExecColumnarGlobalFastAggs(
 	}
 
 	type globalWorker struct {
-		eval     cb1b11EvalWorker
-		aggs     []fastIntAggAccum
-		hasRows  bool
-		partLUTs columnarPartLUTCache
-		selRows  []int
-		mu       sync.Mutex
+		eval      cb1b11EvalWorker
+		aggs      []fastIntAggAccum
+		aggsBytes int64
+		hasRows   bool
+		partLUTs  columnarPartLUTCache
+		selRows   []int
+		mu        sync.Mutex
+	}
+	const (
+		globalWorkerApproxBytes = int64(256)
+		fastIntAggAccumBytes    = int64(32)
+	)
+	if maxMem > 0 && workers > 1 {
+		for workers > 1 && int64(workers)*(globalWorkerApproxBytes+int64(len(specs))*fastIntAggAccumBytes) > maxMem/4 {
+			workers >>= 1
+		}
+	}
+	wStatesBytes := int64(workers) * globalWorkerApproxBytes
+	if !pairHashChargeMem(&usedMem, &peakMem, maxMem, wStatesBytes) {
+		return nil, true, ErrMemoryLimitExceeded
 	}
 	wStates := make([]globalWorker, workers)
 	for i := range wStates {
-		wStates[i].aggs = make([]fastIntAggAccum, len(specs))
 		wStates[i].partLUTs.setMemoryBudget(&usedMem, maxMem)
 	}
 	defer func() {
 		for i := range wStates {
 			wStates[i].eval.release(&usedMem)
 			wStates[i].partLUTs.release()
+			if wStates[i].aggsBytes > 0 {
+				usedMem.Add(-wStates[i].aggsBytes)
+				wStates[i].aggsBytes = 0
+			}
+			wStates[i].aggs = nil
 			if wStates[i].selRows != nil {
 				releaseSelRowsSlab(wStates[i].selRows)
 				wStates[i].selRows = nil
 			}
+		}
+		if wStatesBytes > 0 {
+			usedMem.Add(-wStatesBytes)
 		}
 	}()
 
@@ -2440,6 +2852,14 @@ func (cp *CompiledPlan) tryExecColumnarGlobalFastAggs(
 			return nil
 		}
 		ws := &wStates[workerID]
+		if ws.aggs == nil {
+			needAggBytes := int64(len(specs)) * fastIntAggAccumBytes
+			if !pairHashChargeMem(&usedMem, &peakMem, maxMem, needAggBytes) {
+				return ErrMemoryLimitExceeded
+			}
+			ws.aggs = make([]fastIntAggAccum, len(specs))
+			ws.aggsBytes = needAggBytes
+		}
 		var matched []int
 		useMatched := false
 		if len(fastFilter) > 0 && !allColumnarFastPredsAlwaysTrue(batch, fastFilter, NullSemanticsSQL) {

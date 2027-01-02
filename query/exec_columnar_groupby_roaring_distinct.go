@@ -249,24 +249,29 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 	if cp.filterExpr != nil {
 		var ok bool
 		fastFilter, ok = compileColumnarFastFilter(cp.filterExpr)
+		zonePreds = cp.extractColumnarZonePredicates()
+		if ok && cp.opts.MaxScanDocs > 0 && allowCB1B11 && sc != nil {
+			for i := range fastFilter {
+				if !sc.fastPredMatchesSchema(&fastFilter[i]) {
+					ok = false
+					break
+				}
+			}
+		}
 		if !ok {
-			if !allowCB1B11 {
+			if !allowCB1B11 || sc == nil {
 				return roaringCountDistinctPlan{}, false
 			}
-			ff, res := compileColumnarFastFilterSplit(cp.filterExpr)
-			for _, re := range res {
-				cn, cok := sc.compileCond(re, 0)
-				if !cok {
-					return roaringCountDistinctPlan{}, false
-				}
-				residualConds = append(residualConds, cn)
+			var hasFallible bool
+			var fok bool
+			fastFilter, residualExprs, residualConds, hasFallible, fok = sc.splitSchemaValidatedFilter(cp.filterExpr)
+			if !fok {
+				return roaringCountDistinctPlan{}, false
 			}
-			fastFilter = ff
-			residualExprs = res
+			zonePreds = sc.extractValidatedZonePreds(cp, hasFallible)
 			needsCB1B11 = true
 		}
 		hasFilter = len(fastFilter) > 0
-		zonePreds = cp.extractColumnarZonePredicates()
 	}
 
 	keySlots := make([]int, len(cp.groupKeys))

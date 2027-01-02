@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"treedb.dev/collections"
@@ -360,6 +362,380 @@ func TestColumnarCB1B11_CastExtractParityAndActivation(t *testing.T) {
 	fltRes := runCB1B11ABParity(t, ctx, colOv, mgrOv, "float_vs_large_int64_literal_exact", fltExactPlan, 2, 16<<20)
 	if len(fltRes.Rows) != 1 || fltRes.Rows[0].Values[1].I64 != 0 || fltRes.Rows[0].Values[2].I64 != 1 {
 		t.Fatalf("expected exact float64 vs (2^53+1) comparison [0, 1], got %+v", fltRes.Rows)
+	}
+
+	// Narrow int32 TO_TIMESTAMP(DIV(col, 1000000)) EXTRACT transform inside cb1b11EvalWorker:
+	// K=1_000_000 microseconds -> 1 second after Unix epoch -> EXTRACT(HOUR) == 0, EXTRACT(SECOND) == 1.
+	mgrMicro, colMicro, cleanupMicro := openRoaringDistinctTestCollection(t, "micro_div_extract", []collections.ColumnStoreColumn{
+		{Name: "G", Path: "G", ValueType: collections.ColumnStoreValueInt32, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "MicroI32", Path: "MicroI32", ValueType: collections.ColumnStoreValueInt32, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+	})
+	defer cleanupMicro()
+	if _, err := colMicro.InsertBatch(
+		[][]byte{[]byte("1"), []byte("2")},
+		[][]byte{[]byte(`{"G":1,"MicroI32":1000000}`), []byte(`{"G":1,"MicroI32":-500000}`)},
+	); err != nil {
+		t.Fatalf("insert micro rows: %v", err)
+	}
+	pgtsHourExpr := Call("EXTRACT", Lit(StringValue("HOUR")), Call("TO_TIMESTAMP", Call("DIV", Field("MicroI32"), Lit(Int64Value(1_000_000)))))
+	pgtsSecExpr := Call("EXTRACT", Lit(StringValue("SECOND")), Call("TO_TIMESTAMP", Call("DIV", Field("MicroI32"), Lit(Int64Value(1_000_000)))))
+	microGlobalPlan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Aggs: []AggSpec{
+				{Name: "sum_h", Op: AggSum, Expr: pgtsHourExpr},
+				{Name: "sum_s", Op: AggSum, Expr: pgtsSecExpr},
+			},
+		},
+	}
+	gMicroBefore := cb1b11GlobalFastAggExecHits.Load()
+	microRes := runCB1B11ABParity(t, ctx, colMicro, mgrMicro, "narrow_i32_pgts_div_1e6_extract", microGlobalPlan, 2, 16<<20)
+	if cb1b11GlobalFastAggExecHits.Load() <= gMicroBefore || len(microRes.Rows) != 1 || microRes.Rows[0].Values[0].I64 != 0 || microRes.Rows[0].Values[1].I64 != 1 {
+		t.Fatalf("expected narrow int32 PGTS DIV 1e6 global EXTRACT [0, 1], got %+v", microRes.Rows)
+	}
+
+	// Extended >24h string timezone offset (+24:01 = 86460s) in COUNT(DISTINCT ((EXTRACT(TIMEZONE FROM s) - 86400) % 64))
+	// MUST NOT silently drop bit index >= 64 (must return 1, matching scalar evaluation).
+	mgrTZ, colTZ, cleanupTZ := openRoaringDistinctTestCollection(t, "tz_beyond_24h", []collections.ColumnStoreColumn{
+		{Name: "G", Path: "G", ValueType: collections.ColumnStoreValueInt32, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "TS", Path: "TS", ValueType: collections.ColumnStoreValueString, Dictionary: true, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+	})
+	defer cleanupTZ()
+	if _, err := colTZ.InsertBatch(
+		[][]byte{[]byte("1")},
+		[][]byte{[]byte(`{"G":1,"TS":"2026-01-02 03:04:05+24:01"}`)},
+	); err != nil {
+		t.Fatalf("insert tz row: %v", err)
+	}
+	tzModPlan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "g", Expr: Field("G")}},
+			Aggs: []AggSpec{
+				{Name: "d", Op: AggCountDistinct, Expr: Bin(OpMod, Bin(OpSub, Call("EXTRACT", Lit(StringValue("TIMEZONE")), Field("TS")), Lit(Int64Value(86400))), Lit(Int64Value(64)))},
+			},
+		},
+	}
+	tzRes := runCB1B11ABParity(t, ctx, colTZ, mgrTZ, "tz_offset_24h01_distinct_mod64", tzModPlan, 2, 16<<20)
+	if len(tzRes.Rows) != 1 || tzRes.Rows[0].Values[1].I64 != 1 {
+		t.Fatalf("expected COUNT(DISTINCT) == 1 for +24:01 timezone offset, got %+v", tzRes.Rows)
+	}
+
+	// Mixed float64 column vs int64 literal filter under exact MaxScanDocs == 2 MUST succeed in 1 pass without double-charging scan budget.
+	mgrFltScan, colFltScan, cleanupFltScan := openRoaringDistinctTestCollection(t, "flt_int_pred_maxscan", []collections.ColumnStoreColumn{
+		{Name: "D", Path: "D", ValueType: collections.ColumnStoreValueDouble, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "Flag", Path: "Flag", ValueType: collections.ColumnStoreValueInt16, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+	})
+	defer cleanupFltScan()
+	if _, err := colFltScan.InsertBatch(
+		[][]byte{[]byte("1"), []byte("2")},
+		[][]byte{[]byte(`{"D":1.0,"Flag":1}`), []byte(`{"D":2.5,"Flag":1}`)},
+	); err != nil {
+		t.Fatalf("insert flt_int_pred rows: %v", err)
+	}
+	fltPredGlobal := QueryPlan{
+		Filter: Eq(Field("D"), Lit(Int64Value(1))),
+		GroupBy: &GroupBySpec{
+			Aggs: []AggSpec{
+				{Name: "s", Op: AggSum, Expr: Call("CASE", Eq(Field("Flag"), Lit(Int64Value(1))), Lit(Int64Value(1)), Lit(Int64Value(0)))},
+			},
+		},
+	}
+	fltScanRes, err := execCB1B11Plan(ctx, colFltScan, mgrFltScan, fltPredGlobal, QueryOptions{
+		NullSemantics: NullSemanticsSQL,
+		Workers:       2,
+		MaxScanDocs:   2,
+	})
+	if err != nil || len(fltScanRes.Rows) != 1 || fltScanRes.Rows[0].Values[0].I64 != 1 {
+		t.Fatalf("expected mixed double=int64 filter with MaxScanDocs=2 to succeed [1], got err=%v rows=%+v", err, fltScanRes)
+	}
+
+	// Stored string length & > 10 MiB (maxScalarStringBytes) TRIM parity checks:
+	// 1. Untrimmed CHAR_LENGTH(s) + 9223372036844290047 MUST decline signed-int64 compileIntExpr (not use maxScalarStringBytes as a storage bound),
+	//    and untrimmed CHAR_LENGTH(s) overflowing int64 MUST promote to positive uint64 (9223372036854775808).
+	// 2. BTRIM(s) IS [NOT] NULL and CHAR_LENGTH(BTRIM(s)) % NULL MUST decline infallible folding so scalarStringResult >10MiB errors are preserved,
+	//    whereas RTRIM_SPACES(s) has no 10MiB cap.
+	// 3. Dictionary and flat ProjectedColumnBatch evaluation over >10MiB entries raises scalarStringResult error iff a surviving row references the entry.
+	mgrBigStr, colBigStr, cleanupBigStr := openRoaringDistinctTestCollection(t, "stored_len_and_trim_bounds", []collections.ColumnStoreColumn{
+		{Name: "Tag", Path: "Tag", ValueType: collections.ColumnStoreValueInt16, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "BigDict", Path: "BigDict", ValueType: collections.ColumnStoreValueString, Dictionary: true, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "BigFlat", Path: "BigFlat", ValueType: collections.ColumnStoreValueString, Dictionary: false, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+	})
+	defer cleanupBigStr()
+	const storedLargeLen = 600_000 // within typedcolumn's 1 MiB part-image string limit
+	largeStoredStr := strings.Repeat("a", storedLargeLen)
+	if _, err := colBigStr.InsertBatch(
+		[][]byte{[]byte("1"), []byte("2")},
+		[][]byte{
+			[]byte(fmt.Sprintf(`{"Tag":1,"BigDict":%q,"BigFlat":%q}`, largeStoredStr, largeStoredStr)),
+			[]byte(`{"Tag":2,"BigDict":"  ok  ","BigFlat":"  ok  "}`),
+		},
+	); err != nil {
+		t.Fatalf("insert large stored string rows: %v", err)
+	}
+
+	// Verify compileIntExpr declines CHAR_LENGTH(s) + (MaxInt64 - maxScalarStringBytes) for untrimmed and RTRIM_SPACES,
+	// and compileCond declines BTRIM(s) IS NOT NULL while accepting RTRIM_SPACES(s) IS NOT NULL.
+	probeCP, err := Compile(colBigStr, mgrBigStr, QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "k", Expr: Field("BigDict")}},
+			Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+		},
+	}, QueryOptions{NullSemantics: NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("compile probe plan: %v", err)
+	}
+	probeSC, ok := newCB1B11SchemaCtx(probeCP)
+	if !ok {
+		t.Fatalf("expected valid cb1b11SchemaCtx on probe plan")
+	}
+	slot0Ref := &CompiledExpr{kind: ExprFieldRef, slotIdx: 0}
+	nearMaxScalarConst := int64(math.MaxInt64 - maxScalarStringBytes) // 9223372036844290047
+	untrimmedNearMaxCE := &CompiledExpr{
+		kind:  ExprBinary,
+		binOp: OpAdd,
+		left:  &CompiledExpr{kind: ExprFunc, fn: fnLength, args: []*CompiledExpr{slot0Ref}},
+		right: &CompiledExpr{kind: ExprLiteral, lit: Int64Value(nearMaxScalarConst)},
+	}
+	if _, ok := probeSC.compileIntExpr(untrimmedNearMaxCE, 0); ok {
+		t.Fatalf("expected untrimmed CHAR_LENGTH + (MaxInt64 - maxScalarStringBytes) to decline signed int64 compileIntExpr")
+	}
+	btrimSlot0 := &CompiledExpr{kind: ExprFunc, fn: fnBTrim, args: []*CompiledExpr{slot0Ref}}
+	rtrimSpacesSlot0 := &CompiledExpr{kind: ExprFunc, fn: fnRTrimSpaces, args: []*CompiledExpr{slot0Ref}}
+	if _, ok := probeSC.compileCond(&CompiledExpr{kind: ExprUnary, unOp: OpIsNotNull, child: btrimSlot0}, 0); ok {
+		t.Fatalf("expected BTRIM(col) IS NOT NULL to decline infallible null-check rewrite")
+	}
+	if _, ok := probeSC.compileCond(&CompiledExpr{kind: ExprUnary, unOp: OpIsNotNull, child: rtrimSpacesSlot0}, 0); !ok {
+		t.Fatalf("expected RTRIM_SPACES(col) IS NOT NULL to accept infallible null-check rewrite")
+	}
+	btrimModNullCE := &CompiledExpr{
+		kind:  ExprBinary,
+		binOp: OpMod,
+		left:  &CompiledExpr{kind: ExprFunc, fn: fnLength, args: []*CompiledExpr{btrimSlot0}},
+		right: &CompiledExpr{kind: ExprLiteral, lit: NullValue()},
+	}
+	if _, ok := probeSC.compileIntExpr(btrimModNullCE, 0); ok {
+		t.Fatalf("expected CHAR_LENGTH(BTRIM(col)) %% NULL to decline constant NULL fold")
+	}
+	btrimAddNullCE := &CompiledExpr{
+		kind:  ExprBinary,
+		binOp: OpAdd,
+		left:  &CompiledExpr{kind: ExprFunc, fn: fnLength, args: []*CompiledExpr{btrimSlot0}},
+		right: &CompiledExpr{kind: ExprLiteral, lit: NullValue()},
+	}
+	if _, ok := probeSC.compileIntExpr(btrimAddNullCE, 0); ok {
+		t.Fatalf("expected CHAR_LENGTH(BTRIM(col)) + NULL to decline constant NULL fold")
+	}
+	btrimCaseAllNullCE := &CompiledExpr{
+		kind: ExprFunc,
+		fn:   fnCase,
+		args: []*CompiledExpr{
+			{kind: ExprBinary, binOp: OpEq, left: btrimSlot0, right: &CompiledExpr{kind: ExprLiteral, lit: StringValue("ok")}},
+			{kind: ExprLiteral, lit: NullValue()},
+			{kind: ExprLiteral, lit: NullValue()},
+		},
+	}
+	if _, ok := probeSC.compileIntExpr(btrimCaseAllNullCE, 0); ok {
+		t.Fatalf("expected CASE WHEN BTRIM(col)='ok' THEN NULL ELSE NULL END to decline constant NULL fold")
+	}
+	// Verify splitSchemaValidatedFilter does NOT push a trailing fastFilter predicate ahead of a leading fallible BTRIM conjunct.
+	probe2CP, err := Compile(colBigStr, mgrBigStr, QueryPlan{
+		Filter: And(Eq(Call("BTRIM", Field("BigDict")), Lit(StringValue("ok"))), Eq(Field("Tag"), Lit(Int64Value(0)))),
+		GroupBy: &GroupBySpec{
+			Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+		},
+	}, QueryOptions{NullSemantics: NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("compile probe2 plan: %v", err)
+	}
+	probe2SC, ok := newCB1B11SchemaCtx(probe2CP)
+	if !ok {
+		t.Fatalf("expected valid cb1b11SchemaCtx on probe2 plan")
+	}
+	pushedAfterFallible, _, resAfterFallible, hasFallible, sfOK := probe2SC.splitSchemaValidatedFilter(probe2CP.filterExpr)
+	if !sfOK || !hasFallible || len(pushedAfterFallible) != 0 || len(resAfterFallible) != 1 {
+		t.Fatalf("expected trailing Tag=0 NOT pushed ahead of leading BTRIM, got ok=%v hasFallible=%v pushed=%d res=%d", sfOK, hasFallible, len(pushedAfterFallible), len(resAfterFallible))
+	}
+
+	// End-to-end overflow promotion to uint64 9223372036854775808 on both BigDict and BigFlat.
+	nearStoredOverflow := int64(math.MaxInt64 - storedLargeLen + 1)
+	for _, colName := range []string{"BigDict", "BigFlat"} {
+		untrimmedOverflowPlan := QueryPlan{
+			Filter: Eq(Field("Tag"), Lit(Int64Value(1))),
+			GroupBy: &GroupBySpec{
+				Aggs: []AggSpec{
+					{Name: "m", Op: AggMin, Expr: Bin(OpAdd, Call("CHAR_LENGTH", Field(colName)), Lit(Int64Value(nearStoredOverflow)))},
+				},
+			},
+		}
+		uRes := runCB1B11ABParity(t, ctx, colBigStr, mgrBigStr, "untrimmed_overflow_uint64_"+colName, untrimmedOverflowPlan, 2, 64<<20)
+		if len(uRes.Rows) != 1 || uRes.Rows[0].Values[0].Kind != KindUint64 || uRes.Rows[0].Values[0].U64 != uint64(math.MaxInt64)+1 {
+			t.Fatalf("expected uint64 9223372036854775808 on %s, got %+v", colName, uRes.Rows)
+		}
+	}
+
+	// Dictionary & flat ProjectedColumnBatch >10MiB TRIM evaluation: oversized entry raises error iff referenced by a surviving row,
+	// while RTRIM_SPACES (checkMaxLen=false) succeeds without any 10MiB cap.
+	hugeStr := strings.Repeat("a", maxScalarStringBytes+1)
+	dictEntry0 := "  ok  "
+	dictEntry1 := " " + hugeStr + " "
+	dictArena := make([]byte, 0, len(dictEntry0)+len(dictEntry1))
+	dictArena = append(dictArena, dictEntry0...)
+	dictArena = append(dictArena, dictEntry1...)
+	dictOffsets := []uint32{0, uint32(len(dictEntry0)), uint32(len(dictArena))}
+	for _, modeName := range []string{"dict", "flat_strings", "flat_bytes"} {
+		var colSlice collections.ProjectedColumnSlice
+		switch modeName {
+		case "dict":
+			colSlice = collections.ProjectedColumnSlice{
+				Kind:         collections.ProjectedColumnString,
+				DictCodesU32: []uint32{1, 0}, // row 0 = oversized; row 1 = "  ok  "
+				DictArena:    dictArena,
+				DictOffsets:  dictOffsets,
+			}
+		case "flat_strings":
+			colSlice = collections.ProjectedColumnSlice{
+				Kind:    collections.ProjectedColumnString,
+				Strings: []string{dictEntry1, dictEntry0},
+			}
+		case "flat_bytes":
+			// Non-standard DictCodes length (> rows) forces !isDictStringColumn fallback
+			// through readColumnStringBytes + flatPayloadBytes copied-payload budgeting.
+			colSlice = collections.ProjectedColumnSlice{
+				Kind:      collections.ProjectedColumnString,
+				DictBytes: [][]byte{[]byte(dictEntry0), []byte(dictEntry1)},
+				DictCodes: []int64{1, 0, 0},
+			}
+		}
+		synthBatch := &collections.ProjectedColumnBatch{
+			Generation: 7,
+			PartID:     1,
+			Rows:       2,
+			Columns:    []collections.ProjectedColumnSlice{colSlice},
+		}
+		var usedMem, peakMem atomic.Int64
+		var vState cb1b11VColWorkerState
+		btrimLenIE := &cb1b11IntExpr{
+			kind: cb1b11IntStrLen,
+			slot: 0,
+			lenSpec: cb1b11StrLenSpec{
+				slot:        0,
+				lenMode:     dictEvalLenRunes,
+				trimMode:    cb1b11TrimBoth,
+				cutset:      " ",
+				spaceOnly:   true,
+				checkMaxLen: true,
+			},
+		}
+		rtrimSpacesLenIE := &cb1b11IntExpr{
+			kind: cb1b11IntStrLen,
+			slot: 0,
+			lenSpec: cb1b11StrLenSpec{
+				slot:        0,
+				lenMode:     dictEvalLenRunes,
+				trimMode:    cb1b11TrimRight,
+				cutset:      " ",
+				spaceOnly:   true,
+				checkMaxLen: false,
+			},
+		}
+		btrimPredNode := &cb1b11CondNode{
+			kind:     cb1b11CondStrCmpLit,
+			slot:     0,
+			trimSpec: cb1b11TrimSpec{slot: 0, mode: cb1b11TrimBoth, cutset: " ", spaceOnly: true, checkMaxLen: true},
+			op:       mkCmpEq,
+			strVal:   []byte("ok"),
+		}
+		vSpecs := []cb1b11VColSpec{{
+			kind:     cb1b11VColTrimString,
+			trimSpec: cb1b11TrimSpec{slot: 0, mode: cb1b11TrimBoth, cutset: " ", spaceOnly: true, checkMaxLen: true},
+		}}
+		// Surviving row 1 ("  ok  ") succeeds without triggering row 0's >10MiB error.
+		if lv, lok, lerr := vState.eval.evalIntRow(synthBatch, btrimLenIE, 1, 64<<20, &usedMem, &peakMem); lerr != nil || !lok || lv != 2 {
+			t.Fatalf("mode=%s: expected surviving row 1 CHAR_LENGTH(BTRIM)=2, got v=%d ok=%v err=%v", modeName, lv, lok, lerr)
+		}
+		if tri, perr := vState.eval.evalCondTriRow(synthBatch, btrimPredNode, 1, 64<<20, &usedMem, &peakMem); perr != nil || tri != 1 {
+			t.Fatalf("mode=%s: expected surviving row 1 BTRIM='ok' tri=1, got tri=%d err=%v", modeName, tri, perr)
+		}
+		if cols, verr := vState.prepareBatch(synthBatch, 1, vSpecs, true, []int{1}, 64<<20, &usedMem, &peakMem); verr != nil {
+			t.Fatalf("mode=%s: expected prepareBatch filtered to row 1 to skip unused oversized entry, got %v", modeName, verr)
+		} else if modeName != "dict" && cols[1].Strings[0] != "" {
+			t.Fatalf("mode=%s: expected skipped flat slot 0 to be cleared, got len=%d", modeName, len(cols[1].Strings[0]))
+		}
+		// RTRIM_SPACES (checkMaxLen=false) succeeds on >10MiB row 0 (trimmed right space -> 1 + maxScalarStringBytes+1).
+		if lv, lok, lerr := vState.eval.evalIntRow(synthBatch, rtrimSpacesLenIE, 0, 64<<20, &usedMem, &peakMem); lerr != nil || !lok || lv != int64(maxScalarStringBytes+2) {
+			t.Fatalf("mode=%s: expected RTRIM_SPACES row 0 len=%d, got v=%d ok=%v err=%v", modeName, maxScalarStringBytes+2, lv, lok, lerr)
+		}
+		// Qualifying row 0 (>10MiB) raises scalarStringResult >10MiB error on all 3 BTRIM paths.
+		if _, _, lerr := vState.eval.evalIntRow(synthBatch, btrimLenIE, 0, 64<<20, &usedMem, &peakMem); lerr == nil || !strings.Contains(lerr.Error(), "exceeds maximum") {
+			t.Fatalf("mode=%s: expected row 0 CHAR_LENGTH(BTRIM) >10MiB error, got %v", modeName, lerr)
+		}
+		if _, perr := vState.eval.evalCondTriRow(synthBatch, btrimPredNode, 0, 64<<20, &usedMem, &peakMem); perr == nil || !strings.Contains(perr.Error(), "exceeds maximum") {
+			t.Fatalf("mode=%s: expected row 0 BTRIM='ok' >10MiB error, got %v", modeName, perr)
+		}
+		if _, verr := vState.prepareBatch(synthBatch, 1, vSpecs, true, []int{0, 1}, 64<<20, &usedMem, &peakMem); verr == nil || !strings.Contains(verr.Error(), "exceeds maximum") {
+			t.Fatalf("mode=%s: expected prepareBatch including row 0 to raise >10MiB error, got %v", modeName, verr)
+		}
+		if modeName == "flat_bytes" {
+			// Verify flatPayloadBytes charges copied RTRIM_SPACES payload against maxMem.
+			rtrimVSpecs := []cb1b11VColSpec{{
+				kind:     cb1b11VColTrimString,
+				trimSpec: cb1b11TrimSpec{slot: 0, mode: cb1b11TrimRight, cutset: " ", spaceOnly: true, checkMaxLen: false},
+			}}
+			if _, verr := vState.prepareBatch(synthBatch, 1, rtrimVSpecs, true, []int{0}, 1<<20, &usedMem, &peakMem); !errors.Is(verr, ErrMemoryLimitExceeded) {
+				t.Fatalf("expected flat_bytes RTRIM_SPACES >10MiB payload under 1MiB maxMem to fail ErrMemoryLimitExceeded, got %v", verr)
+			}
+			// Verify shrinking rows (2 -> 1) clears backing slot [1:2] before reslicing.
+			if _, verr := vState.prepareBatch(synthBatch, 1, vSpecs, true, []int{1}, 64<<20, &usedMem, &peakMem); verr != nil {
+				t.Fatalf("prepareBatch 2-row setup: %v", verr)
+			}
+			oneRowBatch := &collections.ProjectedColumnBatch{
+				Generation: 7,
+				PartID:     2,
+				Rows:       1,
+				Columns: []collections.ProjectedColumnSlice{{
+					Kind:      collections.ProjectedColumnString,
+					DictBytes: [][]byte{[]byte(dictEntry0)},
+					DictCodes: []int64{0, 0},
+				}},
+			}
+			if _, verr := vState.prepareBatch(oneRowBatch, 1, vSpecs, true, []int{0}, 64<<20, &usedMem, &peakMem); verr != nil {
+				t.Fatalf("prepareBatch 1-row shrink: %v", verr)
+			}
+			backing := vState.bufs[0].flatStrs[:cap(vState.bufs[0].flatStrs)]
+			if len(backing) >= 2 && backing[1] != "" {
+				t.Fatalf("expected backing flatStrs[1] cleared after shrink, got %q", backing[1])
+			}
+		}
+		// Verify binary RHS >10MiB error surfaces even when LHS is NULL, and filtered string VCol evaluates filterCond before target NULL check.
+		nullLHSBin := &cb1b11IntExpr{
+			kind:  cb1b11IntBinary,
+			binOp: OpAdd,
+			left:  &cb1b11IntExpr{kind: cb1b11IntNull, allNull: true},
+			right: btrimLenIE,
+		}
+		if _, _, berr := vState.eval.evalIntRow(synthBatch, nullLHSBin, 0, 64<<20, &usedMem, &peakMem); berr == nil || !strings.Contains(berr.Error(), "exceeds maximum") {
+			t.Fatalf("mode=%s: expected NULL + CHAR_LENGTH(BTRIM(>10MiB)) to surface RHS error, got %v", modeName, berr)
+		}
+		nullTargetBatch := &collections.ProjectedColumnBatch{
+			Generation: 8,
+			PartID:     1,
+			Rows:       2,
+			Columns: []collections.ProjectedColumnSlice{
+				colSlice,
+				{Kind: collections.ProjectedColumnString, Strings: []string{"", ""}, Valid: []bool{false, false}},
+			},
+		}
+		filteredNullTargetSpec := []cb1b11VColSpec{{
+			kind:       cb1b11VColTrimString,
+			trimSpec:   cb1b11TrimSpec{slot: 1, mode: cb1b11TrimNone},
+			filterCond: btrimPredNode,
+		}}
+		if _, ferr := vState.prepareBatch(nullTargetBatch, 2, filteredNullTargetSpec, true, []int{0}, 64<<20, &usedMem, &peakMem); ferr == nil || !strings.Contains(ferr.Error(), "exceeds maximum") {
+			t.Fatalf("mode=%s: expected filtered VCol with NULL target to evaluate fallible filterCond first, got %v", modeName, ferr)
+		}
+		vState.release(&usedMem)
+		if usedMem.Load() != 0 {
+			t.Fatalf("mode=%s: expected usedMem==0 after vState.release, got %d", modeName, usedMem.Load())
+		}
 	}
 }
 

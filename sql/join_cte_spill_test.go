@@ -103,9 +103,14 @@ func cb1b6AssertRowsEqual(t *testing.T, label string, got, want [][]any) {
 
 func cb1b6TrackRawLoads(t *testing.T) *atomic.Int64 {
 	t.Helper()
+	return cb1b6TrackRawLoadsFor(t, "hits")
+}
+
+func cb1b6TrackRawLoadsFor(t *testing.T, tableName string) *atomic.Int64 {
+	t.Helper()
 	var count atomic.Int64
 	fn := func(name string) {
-		if name == "hits" {
+		if name == tableName {
 			count.Add(1)
 		}
 	}
@@ -307,7 +312,7 @@ func TestJoinSmallSideColumnarPushdown_Q041_Q073_Q100_ZeroFullTableLoad(t *testi
 	prevHooks := testJoinCTESpillHooks.Swap(hooks)
 	defer testJoinCTESpillHooks.Store(prevHooks)
 
-	rawLoads := cb1b6TrackRawLoads(t)
+	rawLoads := cb1b6TrackRawLoadsFor(t, "cb1b10_hits")
 
 	// 1. q041: hits x INNER JOIN small CTE b (LIMIT 5) + WHERE x.WindowClientHeight > 0 + GROUP BY + RANK() <= 3
 	q041 := `WITH b AS (
@@ -1978,7 +1983,7 @@ func TestCB1B10_BudgetedJoinPushdownOver8192_AndSpillProbePrefilter(t *testing.T
 		t.Fatalf("FlushColumnarBuffer(cb1b10_hits): %v", err)
 	}
 
-	rawLoads := cb1b6TrackRawLoads(t)
+	rawLoads := cb1b6TrackRawLoadsFor(t, "cb1b10_hits")
 	var spillDirsMu sync.Mutex
 	var spillDirs []string
 	var branchADistinct atomic.Int64
@@ -2137,8 +2142,90 @@ func TestCB1B10_BudgetedJoinPushdownOver8192_AndSpillProbePrefilter(t *testing.T
 			GROUP BY h.RegionID
 			ORDER BY h.RegionID`
 		want := cb1b6QueryRows(t, refDB, q)
+		rawLoads.Store(0)
+		graceLeftRows.Store(0)
 		got := cb1b6QueryRows(t, tightDB, q)
+		if n := rawLoads.Load(); n != 0 {
+			t.Fatalf("expected 0 raw loads on cb1b10_hits, got %d", n)
+		}
+		if lr := graceLeftRows.Load(); lr == 0 {
+			t.Fatalf("expected Branch B Grace hash join to execute after Branch A declined under tight budget")
+		}
 		cb1b6AssertRowsEqual(t, "tight_budget_grace_join_fallback", got, want)
+	})
+
+	t.Run("branch_a_hash_overflow_hands_off_to_branch_b_with_reused_prefilter", func(t *testing.T) {
+		// In-memory build CTE with duplicate keys (5,000 rows <= 8,192 across 50
+		// distinct Payloads) whose in-memory hash build (5,000*48 = 240 KiB)
+		// exceeds remaining tight budget (192 KiB) must hand off cleanly to
+		// Branch B Grace hash join reusing buildPushedKeys (0 raw full-table
+		// loads, exact parity, no OOM).
+		refQ := `WITH dup_build AS (
+				SELECT ((g % 50) + 1) AS Payload FROM generate_series(1, 5000) AS g
+			)
+			SELECT h.RegionID, COUNT(*) AS cnt
+			FROM cb1b10_hits h
+			INNER JOIN dup_build d ON h.Payload = d.Payload
+			WHERE h.WatchID <= 500
+			GROUP BY h.RegionID
+			ORDER BY h.RegionID`
+		want := cb1b6QueryRows(t, refDB, refQ)
+
+		joinQ := `SELECT h.RegionID, COUNT(*) AS cnt
+			FROM cb1b10_hits h
+			INNER JOIN dup_build d ON h.Payload = d.Payload
+			WHERE h.WatchID <= 500
+			GROUP BY h.RegionID
+			ORDER BY h.RegionID`
+		parsed, err := Parse(joinQ)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		resolved, err := resolveSelectWithSearchPath(context.Background(), mgr, nil, parsed.(*SelectStmt))
+		if err != nil {
+			t.Fatalf("resolveSelect: %v", err)
+		}
+		dupRows := make([][]query.Value, 5000)
+		for i := range dupRows {
+			dupRows[i] = []query.Value{query.Int64Value(int64((i % 50) + 1))}
+		}
+		dupTbl := newMemTable([]string{"Payload"})
+		dupTbl.rows = dupRows
+
+		opts := query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 512 << 10,
+		}
+		budget := newMemBudget(opts)
+		budget.used = 320 << 10 // 192 KiB remaining: fits 50 pushed keys (~6.4 KiB), overflows 240 KiB hash build
+		ec := &extendedExecCtx{
+			ctx:    context.Background(),
+			mgr:    mgr,
+			opts:   opts,
+			budget: budget,
+			ctes:   map[string]*memTable{"dup_build": dupTbl},
+		}
+		rawLoads.Store(0)
+		branchBPrefilterDistinct.Store(0)
+		graceLeftRows.Store(0)
+		tbl, err := ec.evalSelect(resolved, nil)
+		if err != nil {
+			t.Fatalf("evalSelect handoff failed: %v", err)
+		}
+		if n := rawLoads.Load(); n != 0 {
+			t.Fatalf("expected 0 raw loads on cb1b10_hits, got %d", n)
+		}
+		if pf := branchBPrefilterDistinct.Load(); pf != 50 {
+			t.Fatalf("expected Branch B to reuse 50 pushed keys from Branch A, got %d", pf)
+		}
+		if lr := graceLeftRows.Load(); lr == 0 {
+			t.Fatalf("expected Branch A hash-build budget overflow to hand off to Branch B Grace hash join")
+		}
+		got := make([][]any, len(tbl.rows))
+		for i, r := range tbl.rows {
+			got[i] = []any{r[0].I64, r[1].I64}
+		}
+		cb1b6AssertRowsEqual(t, "branch_a_hash_overflow_handoff", got, want)
 	})
 
 	spillDirsMu.Lock()

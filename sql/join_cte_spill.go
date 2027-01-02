@@ -5583,6 +5583,7 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 					ec.budget.releaseBytes(hashEstBytes)
 					if ec.canUseJoinCTESpill() {
 						hashBudgetOK = false
+						buildPushedBudgetDeclined = true
 					} else {
 						if hasAgg {
 							acc.reset()
@@ -5822,7 +5823,7 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 		rollbackBuildBudget()
 		return nil, false, nil
 	}
-	if !buildPushedBudgetDeclined && buildSpill == nil && buildMem != nil && len(buildMem.rows) <= smallSideJoinPushdownMaxKeys {
+	if len(buildPushedKeys) == 0 && !buildPushedBudgetDeclined && buildSpill == nil && buildMem != nil && len(buildMem.rows) <= smallSideJoinPushdownMaxKeys {
 		// Small build side whose key column type wasn't pushdown-eligible: fall back cleanly.
 		releaseJoinPushedKeys(ec.budget, buildPushedKeys)
 		buildPushedKeys = nil

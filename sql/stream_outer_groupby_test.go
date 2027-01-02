@@ -831,4 +831,49 @@ func TestStreamOuterGroupBy_DeclinesAndSemantics(t *testing.T) {
 			t.Fatalf("expected sharedB.used=%d (outer only) after Stage 2 close, got %d", outerUsed, sharedB.used)
 		}
 	})
+
+	t.Run("json_provenance_and_mixed_json_minmax_parity", func(t *testing.T) {
+		prevHook := tryEvalStreamingOuterGroupByHook
+		defer func() { tryEvalStreamingOuterGroupByHook = prevHook }()
+
+		// 1. JSON string containing object-shaped text must remain a decoded
+		// JSON string through Stage 2 grouping so downstream dotted lookup returns NULL.
+		jsonStrSQL := `
+			WITH u AS (SELECT UserID, COUNT(*) AS cnt FROM hits GROUP BY UserID),
+			c AS (
+				SELECT JSON_EXTRACT('{"s":"{\"a\":1}"}', '$.s') AS jv, COUNT(*) AS n
+				FROM u
+				GROUP BY JSON_EXTRACT('{"s":"{\"a\":1}"}', '$.s')
+			)
+			SELECT jv->'a' AS dot_a, COUNT(*) AS rows_c
+			FROM c
+			GROUP BY jv->'a'
+		`
+		tryEvalStreamingOuterGroupByHook = nil
+		refJSON := cb1b4QueryRows(t, db, jsonStrSQL)
+		tryEvalStreamingOuterGroupByHook = prevHook
+		beforeHits := streamOuterGroupByHits.Load()
+		gotJSON := cb1b4QueryRows(t, db, jsonStrSQL)
+		if streamOuterGroupByHits.Load() <= beforeHits {
+			t.Fatalf("expected streaming path for json_provenance test")
+		}
+		assertSQLRowsEqual(t, "json_string_provenance_stage2", gotJSON, refJSON)
+
+		// 2. Mixed JSON/JSONB MIN/MAX argument must preserve JSON string "123"
+		// instead of numeric 123 (via compileMixedJSONNormalizedExpr).
+		mixedSQL := `
+			WITH u AS (SELECT UserID, COUNT(*) AS cnt FROM hits GROUP BY UserID)
+			SELECT MIN(COALESCE(JSON_EXTRACT('{"x":"123"}', '$.x'), CAST('{}' AS JSONB))) AS mx, COUNT(*) AS c
+			FROM u
+		`
+		tryEvalStreamingOuterGroupByHook = nil
+		refMixed := cb1b4QueryRows(t, db, mixedSQL)
+		tryEvalStreamingOuterGroupByHook = prevHook
+		beforeHits = streamOuterGroupByHits.Load()
+		gotMixed := cb1b4QueryRows(t, db, mixedSQL)
+		if streamOuterGroupByHits.Load() <= beforeHits {
+			t.Fatalf("expected streaming path for mixed_json_minmax test")
+		}
+		assertSQLRowsEqual(t, "mixed_json_minmax_parity", gotMixed, refMixed)
+	})
 }

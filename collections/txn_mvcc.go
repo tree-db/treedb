@@ -1586,7 +1586,28 @@ type txnKeyVerShard struct {
 	pruneScanMinSeq       uint64
 	pruneScanMinRem       uint64
 	pruneGrowSkipCap      int
-	_                     [24]byte // cache-line padding to prevent false sharing across shards
+	pruneGrowFreed        int
+	_                     [16]byte // cache-line padding to prevent false sharing across shards
+}
+
+func (s *txnKeyVerShard) clearPruneGrowSkipLocked() {
+	s.pruneGrowSkipCap = 0
+	s.pruneGrowFreed = 0
+}
+
+func (s *txnKeyVerShard) recordPruneGrowFreedLocked(deleted int) {
+	if deleted <= 0 || s.pruneGrowSkipCap == 0 {
+		return
+	}
+	nSlots := len(s.keyVersTbl.slots)
+	if nSlots != s.pruneGrowSkipCap {
+		s.clearPruneGrowSkipLocked()
+		return
+	}
+	s.pruneGrowFreed += deleted
+	if s.pruneGrowFreed >= nSlots/8 {
+		s.clearPruneGrowSkipLocked()
+	}
 }
 
 func (s *txnKeyVerShard) resetPruneSweepLocked() {
@@ -1630,7 +1651,12 @@ func (s *txnKeyVerShard) setKeyVerLocked(k txnKeyID, ver uint64) {
 		return
 	}
 	ownedDoc := s.internDocIDLocked(k.docID)
-	if !s.keyVersTbl.insertOwnedHash(h, k.collection, ownedDoc, ver) {
+	prevCap := len(s.keyVersTbl.slots)
+	inserted := s.keyVersTbl.insertOwnedHash(h, k.collection, ownedDoc, ver)
+	if len(s.keyVersTbl.slots) != prevCap {
+		s.clearPruneGrowSkipLocked()
+	}
+	if !inserted {
 		if ver > s.evictedSeq {
 			s.evictedSeq = ver
 			s.bumpChangeSeqLocked()
@@ -1648,7 +1674,7 @@ func (s *txnKeyVerShard) resetEmptyKeyVerBackingLocked() {
 		s.keySlab = nil
 	}
 	s.keySlabOff = 0
-	s.pruneGrowSkipCap = 0
+	s.clearPruneGrowSkipLocked()
 	s.resetPruneSweepLocked()
 }
 
@@ -1800,6 +1826,8 @@ func (cs *txnCommitShardTable) pruneStaleShardLocked(s *txnKeyVerShard, minSeq u
 	}
 	if s.entryCount == 0 {
 		s.resetEmptyKeyVerBackingLocked()
+	} else if deleted > 0 {
+		s.recordPruneGrowFreedLocked(deleted)
 	}
 	s.setMinVerLocked(minRemaining)
 	s.setPruneScannedSeqLocked(0)
@@ -1936,6 +1964,8 @@ func (cs *txnCommitShardTable) pruneStaleIncremental(heldMask uint64, minSeq uin
 					if s.peakEntries > txnKeyVerShardMaxEntries {
 						s.peakEntries = 0
 					}
+				} else {
+					s.recordPruneGrowFreedLocked(deleted)
 				}
 			}
 		} else if s.entryCount == 0 && (s.minVer != 0 || s.keySlabOff > 0 || s.keyVersTbl.count > 0 || len(s.keyVersTbl.slots) > txnKeyVerShardMaxEntries*8) {
@@ -2007,6 +2037,7 @@ func (cs *txnCommitShardTable) hardEvictShardLocked(s *txnKeyVerShard, idx int, 
 	s.keySlab = nil
 	s.keySlabOff = 0
 	s.peakEntries = 0
+	s.clearPruneGrowSkipLocked()
 	s.resetPruneSweepLocked()
 	s.setMinVerLocked(0)
 	s.setPruneScannedSeqLocked(0)
@@ -2091,6 +2122,7 @@ func (cs *txnCommitShardTable) reset() {
 		s.entryCount = 0
 		s.keySlab = nil
 		s.keySlabOff = 0
+		s.clearPruneGrowSkipLocked()
 		s.resetPruneSweepLocked()
 		if cleared > 0 {
 			cs.totalKeyVer.Add(-int64(cleared))
@@ -13228,16 +13260,22 @@ func (tx *Transaction) recordCommittedKeyInLockedShardHashHint(
 				// capacity) before allowing another prune-before-grow scan at
 				// this same table size; otherwise consecutive single-key
 				// commits near 60% repeatedly full-scan all slots.
-				if deleted < nSlots/8 {
+				if s.entryCount > 0 && deleted < nSlots/8 {
 					s.pruneGrowSkipCap = nSlots
+					s.pruneGrowFreed = deleted
 				} else {
-					s.pruneGrowSkipCap = 0
+					s.clearPruneGrowSkipLocked()
 				}
 			}
 		}
 	}
 	ownedDocID := s.internDocIDLocked(docKey)
-	if !s.keyVersTbl.insertOwnedHash(keyHash, colName, ownedDocID, newSeq) {
+	prevCap := len(s.keyVersTbl.slots)
+	inserted := s.keyVersTbl.insertOwnedHash(keyHash, colName, ownedDocID, newSeq)
+	if len(s.keyVersTbl.slots) != prevCap {
+		s.clearPruneGrowSkipLocked()
+	}
+	if !inserted {
 		cs.totalKeyVer.Add(-1)
 		if newSeq > s.evictedSeq {
 			s.evictedSeq = newSeq

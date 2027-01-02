@@ -1,13 +1,17 @@
 package sql
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -2284,11 +2288,13 @@ func evalWindowTopK(
 // tryEvalColumnarWindowTopK spills partitions via internal/queryspill.Store.
 var testCB1B4TopKSpillHook atomic.Pointer[func(spilledBytes, spilledChunks int64)]
 
-// Observability counters for CB1B-9 columnar Window Top-K paths.
+// Observability counters for CB1B-9 / CB1B-16 columnar Window Top-K paths.
 var (
-	windowTopKColumnarHits    atomic.Int64
-	windowTopKZonePredsCount  atomic.Int64
-	windowTopKPreFilterActive atomic.Int64
+	windowTopKColumnarHits       atomic.Int64
+	windowTopKZonePredsCount     atomic.Int64
+	windowTopKPreFilterActive    atomic.Int64
+	windowTopKTypedInt64Top1Hits atomic.Int64
+	testDisableTypedInt64Top1    atomic.Bool
 )
 
 func cb1b9ExtractTopKZonePredicates(
@@ -3032,6 +3038,21 @@ func (ec *extendedExecCtx) evalColumnarWindowTopKCore(
 		windowTopKZonePredsCount.Add(int64(len(zonePreds)))
 	}
 
+	// CB1B-16: Typed, parallel, zero-boxing int64-partition-key Top-1 reducer
+	// (e.g., q007 `firsts`: ROW_NUMBER() OVER (PARTITION BY UserID ORDER BY EventTime, WatchID) = 1).
+	if !testDisableTypedInt64Top1.Load() &&
+		rnHint.kind == windowTopKRowNumber && rnHint.maxRN == 1 &&
+		len(winExpr.Over.PartitionBy) == 1 &&
+		(len(winExpr.Over.OrderBy) == 1 || len(winExpr.Over.OrderBy) == 2) {
+		if handled, tErr := ec.tryEvalTypedParallelInt64Top1(
+			col, stmt, whereExpr, winExpr, rnIdx,
+			fromAlias, colTypeByLower, reqCols, reqUnsigned, whereCols,
+			schemaTbl, outCols, zonePreds, budgetLimit, onSchema, emitRow,
+		); tErr != nil || handled {
+			return handled, tErr
+		}
+	}
+
 	var emittedAny bool
 	scanOpts := collections.ColumnarBatchScanOptions{
 		Workers:                       1, // deterministic global rowSeq tie-breaking & zero lock contention
@@ -3192,32 +3213,7 @@ func (ec *extendedExecCtx) evalColumnarWindowTopKCore(
 		return false, scanErr
 	}
 
-	outTbl := newMemTable(outCols)
-	// Preserve column SQL/scalar metadata from direct IdentExpr projections.
-	for i, item := range stmt.Select {
-		if i == rnIdx {
-			continue
-		}
-		if id, ok := item.Expr.(*IdentExpr); ok {
-			if slot, subPath, resolved := schemaTbl.resolveIdent(id); resolved && subPath == "" {
-				if slot < len(schemaTbl.scalarTypes) && schemaTbl.scalarTypes[slot] != "" {
-					setMemScalarType(&outTbl.scalarTypes, i, schemaTbl.scalarTypes[slot])
-				}
-				if slot < len(schemaTbl.dbTypes) && schemaTbl.dbTypes[slot] != "" {
-					setMemScalarType(&outTbl.dbTypes, i, schemaTbl.dbTypes[slot])
-				}
-				if schemaTbl.isPGArray(slot) {
-					markAsPGArrayCol(&outTbl.asPGArrayCols, i)
-				}
-				if schemaTbl.isJSONB(slot) {
-					markAsPGArrayCol(&outTbl.asJSONBCols, i)
-				}
-				if schemaTbl.isDecodedJSON(slot) {
-					markAsPGArrayCol(&outTbl.decodedJSONCols, i)
-				}
-			}
-		}
-	}
+	outTbl := buildColumnarTopKOutputSchema(stmt, rnIdx, outCols, schemaTbl)
 	if onSchema != nil {
 		if err := onSchema(outTbl); err != nil {
 			return true, err
@@ -3362,5 +3358,1036 @@ func (ec *extendedExecCtx) evalColumnarWindowTopKCore(
 		partRed.reset()
 	}
 
+	return true, nil
+}
+
+func buildColumnarTopKOutputSchema(stmt *SelectStmt, rnIdx int, outCols []string, schemaTbl *memTable) *memTable {
+	outTbl := newMemTable(outCols)
+	for i, item := range stmt.Select {
+		if i == rnIdx {
+			continue
+		}
+		if id, ok := item.Expr.(*IdentExpr); ok {
+			if slot, subPath, resolved := schemaTbl.resolveIdent(id); resolved && subPath == "" {
+				if slot < len(schemaTbl.scalarTypes) && schemaTbl.scalarTypes[slot] != "" {
+					setMemScalarType(&outTbl.scalarTypes, i, schemaTbl.scalarTypes[slot])
+				}
+				if slot < len(schemaTbl.dbTypes) && schemaTbl.dbTypes[slot] != "" {
+					setMemScalarType(&outTbl.dbTypes, i, schemaTbl.dbTypes[slot])
+				}
+				if schemaTbl.isPGArray(slot) {
+					markAsPGArrayCol(&outTbl.asPGArrayCols, i)
+				}
+				if schemaTbl.isJSONB(slot) {
+					markAsPGArrayCol(&outTbl.asJSONBCols, i)
+				}
+				if schemaTbl.isDecodedJSON(slot) {
+					markAsPGArrayCol(&outTbl.decodedJSONCols, i)
+				}
+			}
+		}
+	}
+	return outTbl
+}
+
+// --- CB1B-16: Typed parallel zero-boxing int64-key Top-1 reducer (q007) ---
+
+const (
+	maxTypedTop1Payloads   = 4
+	typedTop1EntryMemBytes = int64(96) // map key + 56B pointer-free entry + Go map bucket overhead
+)
+
+type typedTop1PayKind uint8
+
+const (
+	typedPayInt64 typedTop1PayKind = iota + 1
+	typedPayUint64
+	typedPayFloat64
+	typedPayBool
+)
+
+type typedTop1Entry struct {
+	ord0, ord1             int64
+	pay                    [maxTypedTop1Payloads]int64
+	ordNull, payNull, miss uint8
+}
+
+type typedTop1Row struct {
+	key int64
+	en  typedTop1Entry
+}
+
+type typedTop1OrderSpec struct {
+	nOrd, colIdx0, colIdx1             int
+	unsigned0, unsigned1, desc0, desc1 bool
+	nullsLast0, nullsLast1             bool
+}
+
+type typedTop1OutCol struct {
+	isRN, fromPartKey bool
+	payIdx            int
+	kind              typedTop1PayKind
+}
+
+type typedTop1Pred struct {
+	kind    uint8 // 1=int64, 2=string, 3=isNull, 4=isNotNull
+	colIdx  int
+	op      collections.ColumnZoneOp
+	intVal  int64
+	strB    []byte
+	zoneIdx int
+}
+
+func typedTop1HashShard(k int64, mask uint64) int {
+	x := uint64(k)
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return int(x & mask)
+}
+
+func typedTop1BetterVals(ord0, ord1 int64, ordNull uint8, cur *typedTop1Entry, s *typedTop1OrderSpec) bool {
+	if cN, eN := (ordNull&1) != 0, (cur.ordNull&1) != 0; cN != eN {
+		return cN != s.nullsLast0
+	} else if !cN && ord0 != cur.ord0 {
+		less := ord0 < cur.ord0
+		if s.unsigned0 {
+			less = uint64(ord0) < uint64(cur.ord0)
+		}
+		return less != s.desc0
+	}
+	if s.nOrd < 2 {
+		return false
+	}
+	if cN, eN := (ordNull&2) != 0, (cur.ordNull&2) != 0; cN != eN {
+		return cN != s.nullsLast1
+	} else if !cN && ord1 != cur.ord1 {
+		less := ord1 < cur.ord1
+		if s.unsigned1 {
+			less = uint64(ord1) < uint64(cur.ord1)
+		}
+		return less != s.desc1
+	}
+	return false
+}
+
+func typedTop1PayKindForCol(vt collections.ColumnStoreValueType) (typedTop1PayKind, bool) {
+	switch vt {
+	case collections.ColumnStoreValueInt8, collections.ColumnStoreValueInt16,
+		collections.ColumnStoreValueInt32, collections.ColumnStoreValueInt64:
+		return typedPayInt64, true
+	case collections.ColumnStoreValueUint8, collections.ColumnStoreValueUint16,
+		collections.ColumnStoreValueUint32, collections.ColumnStoreValueUint64:
+		return typedPayUint64, true
+	case collections.ColumnStoreValueFloat32, collections.ColumnStoreValueDouble:
+		return typedPayFloat64, true
+	case collections.ColumnStoreValueBool:
+		return typedPayBool, true
+	}
+	return 0, false
+}
+
+func typedTop1EvalZoneCmp(c int, op collections.ColumnZoneOp) bool {
+	switch op {
+	case collections.ColumnZoneOpEq:
+		return c == 0
+	case collections.ColumnZoneOpNeq:
+		return c != 0
+	case collections.ColumnZoneOpLt:
+		return c < 0
+	case collections.ColumnZoneOpLte:
+		return c <= 0
+	case collections.ColumnZoneOpGt:
+		return c > 0
+	case collections.ColumnZoneOpGte:
+		return c >= 0
+	}
+	return false
+}
+
+func resolveTypedTop1Ident(
+	e Expr, fromAlias, fromName string,
+	colTypeByLower map[string]collections.ColumnStoreColumn,
+	reqColIdxByLower map[string]int,
+) (collections.ColumnStoreColumn, int, bool) {
+	id, ok := e.(*IdentExpr)
+	if !ok {
+		return collections.ColumnStoreColumn{}, -1, false
+	}
+	var name string
+	if len(id.Parts) == 1 {
+		name = id.Parts[0]
+	} else if len(id.Parts) == 2 && (strings.EqualFold(id.Parts[0], fromAlias) || strings.EqualFold(id.Parts[0], fromName)) {
+		name = id.Parts[1]
+	} else {
+		return collections.ColumnStoreColumn{}, -1, false
+	}
+	low := strings.ToLower(name)
+	f, ok1 := colTypeByLower[low]
+	idx, ok2 := reqColIdxByLower[low]
+	return f, idx, ok1 && ok2
+}
+
+// compileTypedTop1Preds binds conjunctive WHERE predicates directly to the exact
+// ColumnZonePredicates extracted by cb1b9ExtractTopKZonePredicates plus IS [NOT] NULL.
+func compileTypedTop1Preds(
+	whereExpr Expr, fromAlias, fromName string,
+	colTypeByLower map[string]collections.ColumnStoreColumn,
+	reqColIdxByLower map[string]int,
+	zonePreds []collections.ColumnZonePredicate,
+) ([]typedTop1Pred, bool) {
+	if whereExpr == nil {
+		return nil, true
+	}
+	var preds []typedTop1Pred
+	expectedZone, okAll := 0, true
+	var walk func(Expr)
+	walk = func(e Expr) {
+		if !okAll || e == nil {
+			return
+		}
+		if b, ok := e.(*BinaryExpr); ok && b.Op == query.OpAnd {
+			walk(b.Left)
+			walk(b.Right)
+			return
+		}
+		if !exprIsNonFallibleForTopK(e) {
+			okAll = false
+			return
+		}
+		switch n := e.(type) {
+		case *BinaryExpr:
+			switch n.Op {
+			case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte:
+				expectedZone++
+			default:
+				okAll = false
+			}
+		case *BetweenExpr:
+			if n.Negated {
+				okAll = false
+				return
+			}
+			expectedZone += 2
+		case *UnaryExpr:
+			if n.Op != query.OpIsNull && n.Op != query.OpIsNotNull {
+				okAll = false
+				return
+			}
+			_, colIdx, ok := resolveTypedTop1Ident(n.Child, fromAlias, fromName, colTypeByLower, reqColIdxByLower)
+			if !ok {
+				okAll = false
+				return
+			}
+			k := uint8(3)
+			if n.Op == query.OpIsNotNull {
+				k = 4
+			}
+			preds = append(preds, typedTop1Pred{kind: k, colIdx: colIdx, zoneIdx: -1})
+		default:
+			okAll = false
+		}
+	}
+	walk(whereExpr)
+	if !okAll || len(zonePreds) != expectedZone {
+		return nil, false
+	}
+	for zi, zp := range zonePreds {
+		colIdx, ok := reqColIdxByLower[strings.ToLower(zp.Column)]
+		if !ok {
+			return nil, false
+		}
+		if zp.IsString {
+			preds = append(preds, typedTop1Pred{kind: 2, colIdx: colIdx, op: zp.Op, strB: []byte(zp.StrVal), zoneIdx: zi})
+		} else {
+			preds = append(preds, typedTop1Pred{kind: 1, colIdx: colIdx, op: zp.Op, intVal: zp.IntVal, zoneIdx: zi})
+		}
+	}
+	return preds, true
+}
+
+func buildTypedTop1DictLUT(sl *collections.ProjectedColumnSlice, p *typedTop1Pred, lutBuf *[]uint8) bool {
+	if len(sl.DictCodesU32) == 0 && len(sl.DictCodes) == 0 {
+		return false
+	}
+	nDict := max(len(sl.Dict), len(sl.DictBytes), len(sl.DictOffsets)-1)
+	if cap(*lutBuf) < nDict {
+		*lutBuf = make([]uint8, nDict)
+	} else {
+		*lutBuf = (*lutBuf)[:nDict]
+	}
+	lut := *lutBuf
+	for c := 0; c < nDict; c++ {
+		var raw []byte
+		if len(sl.DictOffsets) > nDict {
+			raw = sl.DictArena[sl.DictOffsets[c]:sl.DictOffsets[c+1]]
+		} else if len(sl.DictBytes) >= nDict {
+			raw = sl.DictBytes[c]
+		} else {
+			raw = []byte(sl.Dict[c])
+		}
+		if typedTop1EvalZoneCmp(bytes.Compare(raw, p.strB), p.op) {
+			lut[c] = 1
+		} else {
+			lut[c] = 0
+		}
+	}
+	return true
+}
+
+func evalTypedTop1PredsBatch(
+	batch *collections.ProjectedColumnBatch, preds []typedTop1Pred, luts [][]uint8,
+	actBuf []int, lutBuf []bool,
+) ([]int, []bool) {
+	if len(preds) > len(lutBuf) {
+		actBuf, lutBuf = make([]int, 0, len(preds)), make([]bool, len(preds))
+	} else {
+		actBuf, lutBuf = actBuf[:0], lutBuf[:len(preds)]
+	}
+	for pi := range preds {
+		if preds[pi].zoneIdx >= 0 && batch.IsZonePredicateAlwaysTrue(preds[pi].zoneIdx) {
+			continue
+		}
+		actBuf = append(actBuf, pi)
+		if preds[pi].kind == 2 {
+			lutBuf[pi] = buildTypedTop1DictLUT(&batch.Columns[preds[pi].colIdx], &preds[pi], &luts[pi])
+		}
+	}
+	return actBuf, lutBuf
+}
+
+func evalTypedTop1PredRow(batch *collections.ProjectedColumnBatch, p *typedTop1Pred, lut []uint8, hasLUT bool, r int) bool {
+	sl := &batch.Columns[p.colIdx]
+	isNull := sl.Valid != nil && !sl.Valid[r]
+	switch p.kind {
+	case 3:
+		return isNull
+	case 4:
+		return !isNull
+	case 1:
+		return !isNull && r < len(sl.Int64s) && typedTop1EvalZoneCmp(cmp.Compare(sl.Int64s[r], p.intVal), p.op)
+	case 2:
+		if isNull {
+			return false
+		}
+		if hasLUT {
+			if len(sl.DictCodesU32) > 0 {
+				if r >= len(sl.DictCodesU32) {
+					return false
+				}
+				code := sl.DictCodesU32[r]
+				return uint64(code) < uint64(len(lut)) && lut[code] != 0
+			}
+			return r < len(sl.DictCodes) && sl.DictCodes[r] >= 0 && int(sl.DictCodes[r]) < len(lut) && lut[sl.DictCodes[r]] != 0
+		}
+		return r < len(sl.Strings) && typedTop1EvalZoneCmp(bytes.Compare([]byte(sl.Strings[r]), p.strB), p.op)
+	}
+	return false
+}
+
+func (ec *extendedExecCtx) tryEvalTypedParallelInt64Top1(
+	col *collections.Collection, stmt *SelectStmt, whereExpr Expr, winExpr *WindowExpr,
+	rnIdx int, fromAlias string, colTypeByLower map[string]collections.ColumnStoreColumn,
+	reqCols []string, reqUnsigned []bool, whereCols []string,
+	schemaTbl *memTable, outCols []string, zonePreds []collections.ColumnZonePredicate,
+	budgetLimit int64, onSchema func(*memTable) error, emitRow func([]query.Value) error,
+) (bool, error) {
+	reqColIdxByLower := make(map[string]int, len(reqCols))
+	for i, name := range reqCols {
+		reqColIdxByLower[strings.ToLower(name)] = i
+	}
+	partCol, partColIdx, ok := resolveTypedTop1Ident(winExpr.Over.PartitionBy[0], fromAlias, stmt.From.Name, colTypeByLower, reqColIdxByLower)
+	partKind, pkOK := typedTop1PayKindForCol(partCol.ValueType)
+	if !ok || !pkOK || (partKind != typedPayInt64 && partKind != typedPayUint64) {
+		return false, nil
+	}
+	partUnsigned := reqUnsigned[partColIdx]
+
+	ordSpec := typedTop1OrderSpec{nOrd: len(winExpr.Over.OrderBy)}
+	for i, ob := range winExpr.Over.OrderBy {
+		oc, oIdx, oOk := resolveTypedTop1Ident(ob.Expr, fromAlias, stmt.From.Name, colTypeByLower, reqColIdxByLower)
+		okKind, okK := typedTop1PayKindForCol(oc.ValueType)
+		if !oOk || !okK || (okKind != typedPayInt64 && okKind != typedPayUint64) {
+			return false, nil
+		}
+		nullsLast := ob.NullsLast
+		if !ob.HasNullsOrder {
+			nullsLast = !ob.Desc
+		}
+		if i == 0 {
+			ordSpec.colIdx0, ordSpec.unsigned0, ordSpec.desc0, ordSpec.nullsLast0 = oIdx, reqUnsigned[oIdx], ob.Desc, nullsLast
+		} else {
+			ordSpec.colIdx1, ordSpec.unsigned1, ordSpec.desc1, ordSpec.nullsLast1 = oIdx, reqUnsigned[oIdx], ob.Desc, nullsLast
+		}
+	}
+
+	outPlan := make([]typedTop1OutCol, len(stmt.Select))
+	var payColIdx [maxTypedTop1Payloads]int
+	var payKind [maxTypedTop1Payloads]typedTop1PayKind
+	nPay := 0
+	for i, item := range stmt.Select {
+		if i == rnIdx {
+			outPlan[i] = typedTop1OutCol{isRN: true}
+			continue
+		}
+		pc, pIdx, pOk := resolveTypedTop1Ident(item.Expr, fromAlias, stmt.From.Name, colTypeByLower, reqColIdxByLower)
+		if !pOk {
+			return false, nil
+		}
+		if pIdx == partColIdx {
+			outPlan[i] = typedTop1OutCol{fromPartKey: true}
+			continue
+		}
+		pk, kOk := typedTop1PayKindForCol(pc.ValueType)
+		if !kOk {
+			return false, nil
+		}
+		slot := -1
+		for j := 0; j < nPay; j++ {
+			if payColIdx[j] == pIdx {
+				slot = j
+				break
+			}
+		}
+		if slot < 0 {
+			if nPay >= maxTypedTop1Payloads {
+				return false, nil
+			}
+			slot, payColIdx[nPay], payKind[nPay] = nPay, pIdx, pk
+			nPay++
+		}
+		outPlan[i] = typedTop1OutCol{payIdx: slot, kind: pk}
+	}
+
+	preds, predsOK := compileTypedTop1Preds(whereExpr, fromAlias, stmt.From.Name, colTypeByLower, reqColIdxByLower, zonePreds)
+	if !predsOK {
+		return false, nil
+	}
+
+	scanWorkers := ec.opts.Workers
+	if scanWorkers <= 0 {
+		scanWorkers = runtime.GOMAXPROCS(0)
+	}
+	scanWorkers = max(1, min(scanWorkers, 16))
+	var spillTrigger, stageMax, shardMapCap int64
+	numParts := 32
+	if scanWorkers >= 4 && (budgetLimit == 0 || budgetLimit > 4<<20) {
+		numParts = 64
+	}
+	maxOpenFDs := 32
+	shardBatchCap := 64
+	if budgetLimit > 0 {
+		if budgetLimit < 32<<10 {
+			return false, nil
+		}
+		if budgetLimit <= 4<<20 {
+			spillTrigger = min(max(budgetLimit/8, int64(16<<10)), budgetLimit-16<<10)
+		} else {
+			spillTrigger = budgetLimit / 2
+		}
+		stageMax = budgetLimit - spillTrigger
+		// Preserve full 32-way spill fan-out under tight budgets (never collapsing
+		// numParts below 32) so per-partition replay memory matches the boxed path.
+		shardMapCap = max(int64(1024), spillTrigger/int64(numParts))
+		if budgetLimit < 512<<10 {
+			maxOpenFDs = min(numParts, 8)
+		} else {
+			maxOpenFDs = min(numParts, 32)
+		}
+		// Bound total per-worker shard staging buffers to <= stageMax/4; drop to
+		// scanWorkers=1 (zero shardBufs) when budget is too tight for parallel staging.
+		rowBytes := int64(unsafe.Sizeof(typedTop1Row{}))
+		scratchLimit := stageMax / 4
+		for scanWorkers > 1 && int64(scanWorkers)*int64(numParts)*int64(shardBatchCap)*rowBytes > scratchLimit {
+			if shardBatchCap > 8 {
+				shardBatchCap >>= 1
+			} else {
+				scanWorkers--
+			}
+		}
+	}
+	shardMask := uint64(numParts - 1)
+	recSize := 8 + 8*ordSpec.nOrd + 8*nPay + 3
+
+	var (
+		spillInitMu    sync.Mutex
+		spillStore     *queryspill.Store
+		spillCurMem    atomic.Int64
+		spillPkMem     atomic.Int64
+		liveShardBytes atomic.Int64
+		spilled        atomic.Bool
+		emittedAny     atomic.Bool
+	)
+	defer func() {
+		if spillStore != nil {
+			spillStore.Close()
+		}
+	}()
+
+	ensureSpillStore := func() *queryspill.Store {
+		spillInitMu.Lock()
+		defer spillInitMu.Unlock()
+		if spillStore == nil {
+			spillStore = queryspill.NewWithMaxOpen(
+				numParts, maxOpenFDs, stageMax, &spillCurMem, &spillPkMem, "",
+				queryspill.WithTempDirPrefix("treedb-win-topk-*"),
+				queryspill.WithErrMemoryLimit(query.ErrMemoryLimitExceeded),
+			)
+			spilled.Store(true)
+		}
+		return spillStore
+	}
+
+	// 1:1 shard-to-spill-partition table: each shard owns disjoint hash keys,
+	// eliminating cross-worker map duplication and serial merge overhead, and
+	// flushing a shard writes straight into its single matching spill partition.
+	type typedTop1Shard struct {
+		mu         sync.Mutex
+		entries    map[int64]typedTop1Entry
+		entryBytes int64
+	}
+	shards := make([]typedTop1Shard, numParts)
+
+	flushShardLocked := func(p int, sh *typedTop1Shard) error {
+		if len(sh.entries) == 0 {
+			return nil
+		}
+		store := ensureSpillStore()
+		chunkCap := 64 << 10
+		if stageMax > 0 {
+			chunkCap = int(min(int64(chunkCap), max(int64(recSize*16), stageMax/4)))
+		}
+		allocCap := min(chunkCap, len(sh.entries)*recSize)
+		if stageMax > 0 && !queryspill.TryReserveAtomicMem(&spillCurMem, &spillPkMem, int64(allocCap), stageMax) {
+			allocCap = recSize
+			if !queryspill.TryReserveAtomicMem(&spillCurMem, &spillPkMem, int64(allocCap), stageMax) {
+				return fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, spillCurMem.Load()+int64(allocCap), budgetLimit)
+			}
+		} else if stageMax <= 0 {
+			spillCurMem.Add(int64(allocCap))
+		}
+		defer spillCurMem.Add(-int64(allocCap))
+		buf := make([]byte, 0, allocCap)
+		count := 0
+		var rec [8 + 16 + 8*maxTypedTop1Payloads + 3]byte
+		for k, en := range sh.entries {
+			binary.LittleEndian.PutUint64(rec[0:8], uint64(k))
+			binary.LittleEndian.PutUint64(rec[8:16], uint64(en.ord0))
+			off := 16
+			if ordSpec.nOrd == 2 {
+				binary.LittleEndian.PutUint64(rec[off:off+8], uint64(en.ord1))
+				off += 8
+			}
+			for j := 0; j < nPay; j++ {
+				binary.LittleEndian.PutUint64(rec[off:off+8], uint64(en.pay[j]))
+				off += 8
+			}
+			rec[off], rec[off+1], rec[off+2] = en.ordNull, en.payNull, en.miss
+			buf = append(buf, rec[:recSize]...)
+			count++
+			if len(buf)+recSize > allocCap {
+				if err := store.AppendChunk(p, buf, count); err != nil {
+					return err
+				}
+				buf, count = buf[:0], 0
+			}
+		}
+		if count > 0 {
+			if err := store.AppendChunk(p, buf, count); err != nil {
+				return err
+			}
+		}
+		if sh.entryBytes > 0 {
+			liveShardBytes.Add(-sh.entryBytes)
+		}
+		sh.entries, sh.entryBytes = nil, 0
+		return nil
+	}
+
+	applyShardBatch := func(p int, rows []typedTop1Row) error {
+		sh := &shards[p]
+		if scanWorkers > 1 {
+			sh.mu.Lock()
+			defer sh.mu.Unlock()
+		}
+		for i := range rows {
+			r := &rows[i]
+			if cur, exists := sh.entries[r.key]; exists {
+				if typedTop1BetterVals(r.en.ord0, r.en.ord1, r.en.ordNull, &cur, &ordSpec) {
+					sh.entries[r.key] = r.en
+				}
+				continue
+			}
+			if (shardMapCap > 0 && sh.entryBytes+typedTop1EntryMemBytes > shardMapCap) ||
+				(spillTrigger > 0 && len(sh.entries) > 0 && liveShardBytes.Load()+typedTop1EntryMemBytes > spillTrigger) {
+				if err := flushShardLocked(p, sh); err != nil {
+					return err
+				}
+			}
+			if sh.entries == nil {
+				initCap := 256
+				if shardMapCap > 0 {
+					initCap = max(16, min(initCap, int(shardMapCap/typedTop1EntryMemBytes)))
+				}
+				sh.entries = make(map[int64]typedTop1Entry, initCap)
+			}
+			sh.entries[r.key] = r.en
+			sh.entryBytes += typedTop1EntryMemBytes
+			liveShardBytes.Add(typedTop1EntryMemBytes)
+		}
+		return nil
+	}
+
+	type typedTop1Worker struct {
+		hasNullPart, nullMiss bool
+		nullEntry             typedTop1Entry
+		dictLUTs, preLUTs     [][]uint8
+		shardBufs             [][]typedTop1Row
+	}
+	workers := make([]typedTop1Worker, scanWorkers)
+	for i := range workers {
+		if len(preds) > 0 {
+			workers[i].dictLUTs = make([][]uint8, len(preds))
+			workers[i].preLUTs = make([][]uint8, len(preds))
+		}
+		if scanWorkers > 1 {
+			workers[i].shardBufs = make([][]typedTop1Row, numParts)
+		}
+	}
+
+	readPayloads := func(batch *collections.ProjectedColumnBatch, r int, dst *typedTop1Entry) {
+		var pNull, pMiss uint8
+		for j := 0; j < nPay; j++ {
+			sl := &batch.Columns[payColIdx[j]]
+			if sl.Valid != nil && !sl.Valid[r] {
+				pNull |= 1 << uint(j)
+				if sl.Missing != nil && sl.Missing[r] {
+					pMiss |= 1 << uint(j)
+				}
+				continue
+			}
+			switch payKind[j] {
+			case typedPayInt64, typedPayUint64:
+				if r < len(sl.Int64s) {
+					dst.pay[j] = sl.Int64s[r]
+				} else {
+					pNull |= 1 << uint(j)
+				}
+			case typedPayFloat64:
+				if r < len(sl.Float64s) {
+					dst.pay[j] = int64(math.Float64bits(sl.Float64s[r]))
+				} else {
+					pNull |= 1 << uint(j)
+				}
+			case typedPayBool:
+				if r < len(sl.Bools) {
+					if sl.Bools[r] {
+						dst.pay[j] = 1
+					}
+				} else {
+					pNull |= 1 << uint(j)
+				}
+			}
+		}
+		dst.payNull, dst.miss = pNull, pMiss
+	}
+
+	scanOpts := collections.ColumnarBatchScanOptions{
+		Workers: scanWorkers, ZeroCopyGranules: true, ZonePredicates: zonePreds,
+		AcceptDictCodesU32: true, SkipStringDictMaterialization: true, SkipDictBytesMaterialization: true,
+	}
+	hasPreFilter := len(preds) > 0 && len(whereCols) > 0 && len(whereCols) < len(reqCols)
+	if hasPreFilter {
+		scanOpts.PreFilterColumns = whereCols
+		scanOpts.PreFilterGranule = func(workerID int, batch *collections.ProjectedColumnBatch) (bool, error) {
+			if batch.Rows == 0 {
+				return false, nil
+			}
+			w := &workers[workerID]
+			var actBuf [16]int
+			var lutBuf [16]bool
+			active, hasLUT := evalTypedTop1PredsBatch(batch, preds, w.preLUTs, actBuf[:], lutBuf[:])
+			vis := batch.Visible
+			if len(active) == 0 {
+				if vis == nil {
+					return true, nil
+				}
+				for r := 0; r < batch.Rows; r++ {
+					if vis[r] {
+						return true, nil
+					}
+				}
+				return false, nil
+			}
+			for r := 0; r < batch.Rows; r++ {
+				if r&4095 == 0 {
+					if err := ec.ctx.Err(); err != nil {
+						return false, err
+					}
+				}
+				if vis != nil && !vis[r] {
+					continue
+				}
+				pass := true
+				for _, pi := range active {
+					if !evalTypedTop1PredRow(batch, &preds[pi], w.preLUTs[pi], hasLUT[pi], r) {
+						pass = false
+						break
+					}
+				}
+				if pass {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
+	}
+
+	_, scanErr := col.ScanProjectedColumnsParallel(ec.ctx, reqCols, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+		emittedAny.Store(true)
+		if batch.Rows == 0 {
+			return nil
+		}
+		w := &workers[workerID]
+		var actBuf [16]int
+		var lutBuf [16]bool
+		var active []int
+		var hasLUT []bool
+		if len(preds) > 0 {
+			active, hasLUT = evalTypedTop1PredsBatch(batch, preds, w.dictLUTs, actBuf[:], lutBuf[:])
+		}
+
+		vis := batch.Visible
+		partSl := &batch.Columns[partColIdx]
+		partInts, partValid, partMiss := partSl.Int64s, partSl.Valid, partSl.Missing
+		ord0Ints, ord0Valid := batch.Columns[ordSpec.colIdx0].Int64s, batch.Columns[ordSpec.colIdx0].Valid
+		var ord1Ints []int64
+		var ord1Valid []bool
+		if ordSpec.nOrd == 2 {
+			ord1Ints, ord1Valid = batch.Columns[ordSpec.colIdx1].Int64s, batch.Columns[ordSpec.colIdx1].Valid
+		}
+
+		for r := 0; r < batch.Rows; r++ {
+			if r&4095 == 0 {
+				if err := ec.ctx.Err(); err != nil {
+					return err
+				}
+			}
+			if vis != nil && !vis[r] {
+				continue
+			}
+			if len(active) > 0 {
+				pass := true
+				for _, pi := range active {
+					if !evalTypedTop1PredRow(batch, &preds[pi], w.dictLUTs[pi], hasLUT[pi], r) {
+						pass = false
+						break
+					}
+				}
+				if !pass {
+					continue
+				}
+			}
+
+			var ord0, ord1 int64
+			var ordNull uint8
+			if (ord0Valid != nil && !ord0Valid[r]) || r >= len(ord0Ints) {
+				ordNull |= 1
+			} else {
+				ord0 = ord0Ints[r]
+			}
+			if ordSpec.nOrd == 2 {
+				if (ord1Valid != nil && !ord1Valid[r]) || r >= len(ord1Ints) {
+					ordNull |= 2
+				} else {
+					ord1 = ord1Ints[r]
+				}
+			}
+
+			if (partValid != nil && !partValid[r]) || r >= len(partInts) {
+				if !w.hasNullPart || typedTop1BetterVals(ord0, ord1, ordNull, &w.nullEntry, &ordSpec) {
+					en := typedTop1Entry{ord0: ord0, ord1: ord1, ordNull: ordNull}
+					readPayloads(batch, r, &en)
+					w.nullEntry, w.hasNullPart = en, true
+					w.nullMiss = partMiss != nil && r < len(partMiss) && partMiss[r]
+				}
+				continue
+			}
+
+			k := partInts[r]
+			p := typedTop1HashShard(k, shardMask)
+			if scanWorkers == 1 {
+				sh := &shards[p]
+				if cur, exists := sh.entries[k]; exists {
+					if !typedTop1BetterVals(ord0, ord1, ordNull, &cur, &ordSpec) {
+						continue
+					}
+					en := typedTop1Entry{ord0: ord0, ord1: ord1, ordNull: ordNull}
+					readPayloads(batch, r, &en)
+					sh.entries[k] = en
+					continue
+				}
+				if (shardMapCap > 0 && sh.entryBytes+typedTop1EntryMemBytes > shardMapCap) ||
+					(spillTrigger > 0 && len(sh.entries) > 0 && liveShardBytes.Load()+typedTop1EntryMemBytes > spillTrigger) {
+					if err := flushShardLocked(p, sh); err != nil {
+						return err
+					}
+				}
+				if sh.entries == nil {
+					initCap := 256
+					if shardMapCap > 0 {
+						initCap = max(16, min(initCap, int(shardMapCap/typedTop1EntryMemBytes)))
+					}
+					sh.entries = make(map[int64]typedTop1Entry, initCap)
+				}
+				en := typedTop1Entry{ord0: ord0, ord1: ord1, ordNull: ordNull}
+				readPayloads(batch, r, &en)
+				sh.entries[k] = en
+				sh.entryBytes += typedTop1EntryMemBytes
+				liveShardBytes.Add(typedTop1EntryMemBytes)
+				continue
+			}
+
+			en := typedTop1Entry{ord0: ord0, ord1: ord1, ordNull: ordNull}
+			readPayloads(batch, r, &en)
+			sb := w.shardBufs[p]
+			if sb == nil {
+				sb = make([]typedTop1Row, 0, shardBatchCap)
+			}
+			sb = append(sb, typedTop1Row{key: k, en: en})
+			if len(sb) == shardBatchCap {
+				if err := applyShardBatch(p, sb); err != nil {
+					return err
+				}
+				sb = sb[:0]
+			}
+			w.shardBufs[p] = sb
+		}
+		if scanWorkers > 1 {
+			for p, sb := range w.shardBufs {
+				if len(sb) > 0 {
+					if err := applyShardBatch(p, sb); err != nil {
+						return err
+					}
+					w.shardBufs[p] = sb[:0]
+				}
+			}
+		}
+		return nil
+	})
+	// Release scan-phase per-worker scratch before replay and emission.
+	for i := range workers {
+		workers[i].shardBufs = nil
+		workers[i].dictLUTs = nil
+		workers[i].preLUTs = nil
+	}
+	if scanErr != nil {
+		if !emittedAny.Load() && errors.Is(scanErr, collections.ErrColumnQueryPlanUnsupported) {
+			return false, nil
+		}
+		return false, scanErr
+	}
+	windowTopKColumnarHits.Add(1)
+	windowTopKTypedInt64Top1Hits.Add(1)
+	if hasPreFilter {
+		windowTopKPreFilterActive.Add(1)
+	}
+
+	outTbl := buildColumnarTopKOutputSchema(stmt, rnIdx, outCols, schemaTbl)
+	if onSchema != nil {
+		if err := onSchema(outTbl); err != nil {
+			return true, err
+		}
+	}
+
+	nOut := len(outCols)
+	fillRow := func(outRow []query.Value, partKey int64, partIsNull, partIsMiss bool, en *typedTop1Entry) {
+		for ci, spec := range outPlan {
+			switch {
+			case spec.isRN:
+				outRow[ci] = query.Int64Value(1)
+			case spec.fromPartKey:
+				if partIsNull {
+					if partIsMiss {
+						outRow[ci] = query.MissingValue()
+					} else {
+						outRow[ci] = query.NullValue()
+					}
+				} else if partUnsigned {
+					outRow[ci] = query.Uint64Value(uint64(partKey))
+				} else {
+					outRow[ci] = query.Int64Value(partKey)
+				}
+			case (en.payNull & (1 << uint(spec.payIdx))) != 0:
+				if (en.miss & (1 << uint(spec.payIdx))) != 0 {
+					outRow[ci] = query.MissingValue()
+				} else {
+					outRow[ci] = query.NullValue()
+				}
+			case spec.kind == typedPayInt64:
+				outRow[ci] = query.Int64Value(en.pay[spec.payIdx])
+			case spec.kind == typedPayUint64:
+				outRow[ci] = query.Uint64Value(uint64(en.pay[spec.payIdx]))
+			case spec.kind == typedPayFloat64:
+				outRow[ci] = query.Float64Value(math.Float64frombits(uint64(en.pay[spec.payIdx])))
+			case spec.kind == typedPayBool:
+				outRow[ci] = query.BoolValue(en.pay[spec.payIdx] != 0)
+			}
+		}
+	}
+	emitMap := func(m map[int64]typedTop1Entry) error {
+		rem := len(m)
+		if rem == 0 {
+			return nil
+		}
+		const slabRows = 4096
+		slab := make([]query.Value, min(rem, slabRows)*nOut)
+		off := 0
+		for k, en := range m {
+			if off+nOut > len(slab) {
+				slab = make([]query.Value, min(rem, slabRows)*nOut)
+				off = 0
+			}
+			row := slab[off : off+nOut : off+nOut]
+			off += nOut
+			rem--
+			fillRow(row, k, false, false, &en)
+			if err := emitRow(row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	var mergedHasNull, mergedNullMiss bool
+	var mergedNullEntry typedTop1Entry
+	for i := range workers {
+		if workers[i].hasNullPart && (!mergedHasNull || typedTop1BetterVals(workers[i].nullEntry.ord0, workers[i].nullEntry.ord1, workers[i].nullEntry.ordNull, &mergedNullEntry, &ordSpec)) {
+			mergedNullEntry, mergedHasNull, mergedNullMiss = workers[i].nullEntry, true, workers[i].nullMiss
+		}
+	}
+
+	if !spilled.Load() {
+		var totalBytes int64
+		for p := range shards {
+			totalBytes += shards[p].entryBytes
+		}
+		if ec.budget != nil && totalBytes > 0 {
+			if err := ec.budget.addBytes(totalBytes); err != nil {
+				ec.budget.releaseBytes(totalBytes)
+				return true, err
+			}
+		}
+		var emitErr error
+		for p := range shards {
+			if emitErr = emitMap(shards[p].entries); emitErr != nil {
+				break
+			}
+			shards[p].entries = nil
+		}
+		if ec.budget != nil && totalBytes > 0 {
+			ec.budget.releaseBytes(totalBytes)
+		}
+		if emitErr != nil {
+			return true, emitErr
+		}
+		if mergedHasNull {
+			row := make([]query.Value, nOut)
+			fillRow(row, 0, true, mergedNullMiss, &mergedNullEntry)
+			return true, emitRow(row)
+		}
+		return true, nil
+	}
+
+	for p := range shards {
+		if err := flushShardLocked(p, &shards[p]); err != nil {
+			return true, err
+		}
+	}
+	if err := spillStore.SealForRead(); err != nil {
+		return true, err
+	}
+	if hk := testCB1B4TopKSpillHook.Load(); hk != nil && *hk != nil {
+		(*hk)(spillStore.SpilledBytes(), spillStore.SpilledChunks())
+	}
+
+	var scratch []byte
+	for p := 0; p < numParts; p++ {
+		if !spillStore.HasSpilled(p) {
+			continue
+		}
+		if ec.budget != nil && ec.budget.limit > 0 {
+			readNeed := int64(spillStore.ReaderBufSize()) + spillStore.PartitionMaxChunkBytes(p)
+			if ec.budget.used+spillCurMem.Load()+readNeed > ec.budget.limit {
+				return true, fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used+spillCurMem.Load()+readNeed, ec.budget.limit)
+			}
+		}
+		partMap := make(map[int64]typedTop1Entry)
+		var bucketCharged int64
+		releaseBucket := func() {
+			if bucketCharged > 0 {
+				ec.budget.releaseBytes(bucketCharged)
+				bucketCharged = 0
+			}
+		}
+		readErr := spillStore.ForEachChunk(ec.ctx, p, &scratch, func(chunk []byte, recs int) error {
+			if len(chunk) < recs*recSize {
+				return errors.New("window topk typed spill: truncated chunk")
+			}
+			cur := chunk
+			for i := 0; i < recs; i++ {
+				k := int64(binary.LittleEndian.Uint64(cur[0:8]))
+				en := typedTop1Entry{ord0: int64(binary.LittleEndian.Uint64(cur[8:16]))}
+				off := 16
+				if ordSpec.nOrd == 2 {
+					en.ord1 = int64(binary.LittleEndian.Uint64(cur[off : off+8]))
+					off += 8
+				}
+				for j := 0; j < nPay; j++ {
+					en.pay[j] = int64(binary.LittleEndian.Uint64(cur[off : off+8]))
+					off += 8
+				}
+				en.ordNull, en.payNull, en.miss = cur[off], cur[off+1], cur[off+2]
+				cur = cur[recSize:]
+
+				if existing, exists := partMap[k]; exists {
+					if typedTop1BetterVals(en.ord0, en.ord1, en.ordNull, &existing, &ordSpec) {
+						partMap[k] = en
+					}
+					continue
+				}
+				if ec.budget != nil && ec.budget.limit > 0 {
+					if ec.budget.used+spillCurMem.Load()+typedTop1EntryMemBytes > ec.budget.limit {
+						return fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used+spillCurMem.Load()+typedTop1EntryMemBytes, ec.budget.limit)
+					}
+					if err := ec.budget.addBytes(typedTop1EntryMemBytes); err != nil {
+						ec.budget.releaseBytes(typedTop1EntryMemBytes)
+						return err
+					}
+					bucketCharged += typedTop1EntryMemBytes
+				}
+				partMap[k] = en
+			}
+			return nil
+		})
+		spillStore.ReleasePartition(p)
+		if readErr != nil {
+			releaseBucket()
+			return true, readErr
+		}
+		emitErr := emitMap(partMap)
+		partMap = nil
+		releaseBucket()
+		if emitErr != nil {
+			return true, emitErr
+		}
+	}
+	if mergedHasNull {
+		row := make([]query.Value, nOut)
+		fillRow(row, 0, true, mergedNullMiss, &mergedNullEntry)
+		return true, emitRow(row)
+	}
 	return true, nil
 }

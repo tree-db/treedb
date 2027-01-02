@@ -3,6 +3,7 @@ package caching
 import (
 	"errors"
 	"fmt"
+	"math/bits"
 	"sync"
 	"unsafe"
 
@@ -33,6 +34,62 @@ type cowReadDecoder interface {
 	Close()
 }
 
+const (
+	cowCodecBufPoolMinShift = 10 // 1 KiB (matches cowReadCapacity floor)
+	cowCodecBufPoolMaxShift = 20 // 1 MiB
+	cowCodecBufPoolBuckets  = cowCodecBufPoolMaxShift - cowCodecBufPoolMinShift + 1
+)
+
+type cowCodecBuf struct {
+	b []byte
+}
+
+var cowCodecBufPools [cowCodecBufPoolBuckets]sync.Pool
+
+func cowCodecBufPoolIndex(n uint64) (int, bool) {
+	if n < (1<<cowCodecBufPoolMinShift) || n > (1<<cowCodecBufPoolMaxShift) || (n&(n-1)) != 0 {
+		return 0, false
+	}
+	return bits.TrailingZeros64(n) - cowCodecBufPoolMinShift, true
+}
+
+func getCOWCodecBuf(n uint64) ([]byte, *cowCodecBuf) {
+	if idx, ok := cowCodecBufPoolIndex(n); ok {
+		if cb, ok := cowCodecBufPools[idx].Get().(*cowCodecBuf); ok && cb != nil && uint64(cap(cb.b)) == n {
+			return cb.b[:n], cb
+		}
+		b := make([]byte, n)
+		return b, &cowCodecBuf{b: b}
+	}
+	return make([]byte, n), nil
+}
+
+func putCOWCodecBuf(cb *cowCodecBuf) {
+	if cb == nil {
+		return
+	}
+	if idx, ok := cowCodecBufPoolIndex(uint64(cap(cb.b))); ok {
+		cb.b = cb.b[:cap(cb.b)]
+		cowCodecBufPools[idx].Put(cb)
+	}
+}
+
+func isZSTDBlockCodec(codec valuelog.BlockCodec) bool {
+	return codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecZSTDByteSplit4
+}
+
+func cowCodecCompatible(cachedID uint64, cachedCodec valuelog.BlockCodec, shape valuelog.COWRecordShape) bool {
+	if cachedID != shape.DictID {
+		return false
+	}
+	if cachedCodec == shape.Codec {
+		return true
+	}
+	// COWBoundedDecoder with producerID==0 handles both BlockCodecZSTD and
+	// BlockCodecZSTDByteSplit4 with the same decoder state and buffers.
+	return cachedID == 0 && isZSTDBlockCodec(cachedCodec) && isZSTDBlockCodec(shape.Codec)
+}
+
 type cowReadCodec struct {
 	id         uint64
 	codec      valuelog.BlockCodec
@@ -40,6 +97,8 @@ type cowReadCodec struct {
 	decode     valuelog.COWDecodeFunc
 	definition *dictdb.DictionaryReadDefinition // nil when borrowed from the cut
 	input, raw []byte
+	inputPool  *cowCodecBuf
+	rawPool    *cowCodecBuf
 	lease      *memtable.COWExternalLease
 	charge     uint64
 }
@@ -377,7 +436,7 @@ func (w *cowReadWorkspace) codecWithDictionary(shape valuelog.COWRecordShape, in
 	dictLZ4 := shape.DictID != 0 && shape.Codec == valuelog.BlockCodecLZ4
 	if !blockOnly && w.snapshot == nil && w.basis == nil {
 		for i, c := range w.codecs {
-			if c != nil && !(c.id == 0 && isStatelessBlockCodec(c.codec)) && (c.id != shape.DictID || c.codec != shape.Codec) {
+			if c != nil && !(c.id == 0 && isStatelessBlockCodec(c.codec)) && !cowCodecCompatible(c.id, c.codec, shape) {
 				w.codecs[i] = nil
 				c.close()
 			}
@@ -391,7 +450,7 @@ func (w *cowReadWorkspace) codecWithDictionary(shape valuelog.COWRecordShape, in
 			}
 			continue
 		}
-		if c.id == shape.DictID && c.codec == shape.Codec {
+		if cowCodecCompatible(c.id, c.codec, shape) {
 			if bounded, ok := c.decoder.(*valuelog.COWBoundedDecoder); ok && bounded.Closed() {
 				slot = i
 				break
@@ -519,12 +578,18 @@ func (w *cowReadWorkspace) codecWithDictionary(shape valuelog.COWRecordShape, in
 		owner.Close()
 		return nil, err
 	}
-	c := &cowReadCodec{id: shape.DictID, codec: shape.Codec, decoder: decoder, decode: decoder.Decode, definition: owner, input: make([]byte, input), raw: make([]byte, raw), lease: lease, charge: bytes}
+	inputBuf, inputPool := getCOWCodecBuf(input)
+	rawBuf, rawPool := getCOWCodecBuf(raw)
+	c := &cowReadCodec{id: shape.DictID, codec: shape.Codec, decoder: decoder, decode: decoder.Decode, definition: owner, input: inputBuf, raw: rawBuf, inputPool: inputPool, rawPool: rawPool, lease: lease, charge: bytes}
 	w.codecs[slot] = c
 	return c, nil
 }
 
 func (c *cowReadCodec) close() {
+	inPool := c.inputPool
+	rawPool := c.rawPool
+	c.inputPool = nil
+	c.rawPool = nil
 	c.decoder.Close()
 	c.decoder = nil
 	c.decode = nil
@@ -535,6 +600,8 @@ func (c *cowReadCodec) close() {
 	lease := c.lease
 	c.lease = nil
 	lease.Close()
+	putCOWCodecBuf(inPool)
+	putCOWCodecBuf(rawPool)
 }
 
 func (c *cowReadCodec) reusableIdleBlockCodec() bool {

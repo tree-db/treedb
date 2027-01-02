@@ -1721,11 +1721,9 @@ func (c *connHandler) acquireQueryAdmissionForPortal(ctx context.Context, sql st
 	if isLightweightAdmissionBypassSQL(sql) {
 		return nil, nil, nil
 	}
-	// If resuming a suspended portal or executing alongside another open portal
-	// on this same single-threaded connection, acquire only the execution slot
-	// and reuse/bypass pool reservation so the connection cannot deadlock on
-	// memory held by its own suspended cursor.
-	skipPoolReserve := p != nil && (p.rows != nil || p.directRows != nil || p.budgetRelease != nil || c.hasOtherOpenPortal(p))
+	// Only a portal that already owns a reservation reuses it when resuming;
+	// new portals and simple queries must reserve from the pool normally.
+	skipPoolReserve := p != nil && (p.rows != nil || p.directRows != nil || p.budgetRelease != nil)
 	var (
 		rel           func()
 		err           error
@@ -1767,10 +1765,15 @@ func (c *connHandler) acquireQueryAdmissionForPortal(ctx context.Context, sql st
 		if ok {
 			break
 		}
-		// Shared query memory pool is currently exhausted; release the permit
-		// and wait on poolWaitCh (never woken by our own permit release) until
-		// another query releases its reservation or ctx cancels.
+		// Shared query memory pool is currently exhausted; release the permit.
 		rel()
+		// Never wait on memory held by another open portal on this same
+		// single-threaded connection, which could not process Close/Sync.
+		if c.hasOtherOpenPortal(p) {
+			return nil, fmt.Errorf("%w: shared query memory pool exhausted while another portal is open on this connection", query.ErrMemoryLimitExceeded), nil
+		}
+		// Wait on poolWaitCh (never woken by our own permit release) until
+		// another query releases its reservation or ctx cancels.
 		if !flushed {
 			if wErr := c.flushBufferedReplies(); wErr != nil {
 				return nil, nil, wErr

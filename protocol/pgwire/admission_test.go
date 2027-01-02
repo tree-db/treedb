@@ -1,11 +1,13 @@
 package pgwire
 
 import (
+	"bytes"
 	"context"
 	stdsql "database/sql"
 	"database/sql/driver"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"net"
 	"strconv"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"treedb.dev/query"
+	tdbsql "treedb.dev/sql"
 )
 
 func startAdmissionTestServer(t *testing.T, drv *disconnectTestDriver, maxConcurrent int) (*Server, string) {
@@ -2345,8 +2348,9 @@ func TestPGWire_ProcessSharedQueryBudget_ScalesUnder4ParallelWorkers(t *testing.
 		cfg:       Config{MaxMemoryBytes: 4 * GiB, MaxConcurrentQueries: 2, SharedQueryMemoryPoolBytes: 4 * GiB},
 		admission: pPool,
 	}
-	pc := &connHandler{srv: pSrv, session: make(map[string]string)}
+	pc := &connHandler{srv: pSrv, session: make(map[string]string), portals: make(map[string]*portal)}
 	p := &portal{owner: pc}
+	pc.portals["p1"] = p
 	pRel, _, _ := pc.acquireQueryAdmissionForPortal(context.Background(), "SELECT * FROM hits", p)
 	if pRel == nil {
 		t.Fatal("expected pRel")
@@ -2364,6 +2368,17 @@ func TestPGWire_ProcessSharedQueryBudget_ScalesUnder4ParallelWorkers(t *testing.
 		t.Fatalf("resume suspended portal failed: relNil=%v err=%v", pRel2 == nil, aErr2)
 	}
 	pRel2()
+	// A second distinct portal on the same connection must NOT bypass reservation or deadlock.
+	pOther := &portal{owner: pc}
+	p.directRows = &tdbsql.DirectRows{} // mark p as open on pc
+	pOtherRel, pOtherErr, _ := pc.acquireQueryAdmissionForPortal(context.Background(), "SELECT * FROM hits", pOther)
+	p.directRows = nil
+	if pOtherRel != nil || !errors.Is(pOtherErr, query.ErrMemoryLimitExceeded) {
+		if pOtherRel != nil {
+			pOtherRel()
+		}
+		t.Fatalf("second portal while pool exhausted by own portal = (relNil=%v, err=%v), want ErrMemoryLimitExceeded", pOtherRel == nil, pOtherErr)
+	}
 	// closeRows() releases the pool reservation idempotently.
 	p.closeRows()
 	p.closeRows()
@@ -2372,5 +2387,73 @@ func TestPGWire_ProcessSharedQueryBudget_ScalesUnder4ParallelWorkers(t *testing.
 	pPool.poolMu.Unlock()
 	if afterCnt != 0 || afterBytes != 0 {
 		t.Fatalf("closeRows leaked reservation: count=%d bytes=%d want (0, 0)", afterCnt, afterBytes)
+	}
+}
+
+func TestPGWire_CopyFromStdin_EnforcesSharedPoolGrant(t *testing.T) {
+	const poolBytes = 1024
+	env := startTestServer(t, Config{
+		DefaultEngine:              "row",
+		MaxConcurrentQueries:       2,
+		MaxMemoryBytes:             poolBytes,
+		SharedQueryMemoryPoolBytes: poolBytes,
+	})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE cp_budget_row (id bigint NOT NULL PRIMARY KEY, name text NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE row table: %v", res.err)
+	}
+	if res := c.simpleQuery(`CREATE TABLE cp_budget_doc (_id text, body text)`); res.err != nil {
+		t.Fatalf("CREATE doc table: %v", res.err)
+	}
+
+	// Row-schema COPY exceeding the 1024-byte grant must fail before publishing rows.
+	_ = c.writeMsg(msgQuery, append([]byte("COPY cp_budget_row FROM STDIN (FORMAT text)"), 0))
+	_ = c.w.Flush()
+	expectMsg(t, c, respCopyInResponse)
+	var buf bytes.Buffer
+	big := strings.Repeat("x", 400)
+	for i := 0; i < 6; i++ {
+		fmt.Fprintf(&buf, "%d\t%s\n", i, big)
+	}
+	_ = c.writeMsg(msgCopyData, buf.Bytes())
+	_ = c.writeMsg(msgCopyDone, nil)
+	_ = c.w.Flush()
+
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respError {
+		t.Fatalf("row COPY expected ErrorResponse on budget exceeded, got typ=%q err=%v", typ, err)
+	}
+	if pgErr := parseErrorPayload(payload); !strings.Contains(pgErr.Message, "admitted query memory budget") {
+		t.Fatalf("row COPY unexpected error: %+v", pgErr)
+	}
+	expectReady(t, c, 'I')
+	if res := c.simpleQuery("SELECT COUNT(*) FROM cp_budget_row"); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
+		t.Fatalf("row COPY expected 0 rows after budget failure, got %+v", res)
+	}
+
+	// Document COPY exceeding the 1024-byte grant must fail before publishing rows.
+	_ = c.writeMsg(msgQuery, append([]byte("COPY cp_budget_doc (_id, body) FROM STDIN (FORMAT text)"), 0))
+	_ = c.w.Flush()
+	expectMsg(t, c, respCopyInResponse)
+	buf.Reset()
+	for i := 0; i < 6; i++ {
+		fmt.Fprintf(&buf, "d%d\t%s\n", i, big)
+	}
+	_ = c.writeMsg(msgCopyData, buf.Bytes())
+	_ = c.writeMsg(msgCopyDone, nil)
+	_ = c.w.Flush()
+
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respError {
+		t.Fatalf("doc COPY expected ErrorResponse on budget exceeded, got typ=%q err=%v", typ, err)
+	}
+	if pgErr := parseErrorPayload(payload); !strings.Contains(pgErr.Message, "admitted query memory budget") {
+		t.Fatalf("doc COPY unexpected error: %+v", pgErr)
+	}
+	expectReady(t, c, 'I')
+	if res := c.simpleQuery("SELECT COUNT(*) FROM cp_budget_doc"); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
+		t.Fatalf("doc COPY expected 0 rows after budget failure, got %+v", res)
 	}
 }

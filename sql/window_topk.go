@@ -1185,11 +1185,12 @@ func newCB1B4TopKReducer(kind windowTopKKind, maxRN int, orderBy []OrderByItem, 
 }
 
 func (r *cb1b4TopKReducer) reset() {
+	clear(r.parts)
 	if !r.hasPart {
 		r.parts = make([]cb1b4TopKPartition, 1)
 		r.buckets = nil
 	} else {
-		r.parts = r.parts[:0]
+		r.parts = nil
 		clear(r.buckets)
 	}
 	r.bytesUsed = 0
@@ -2307,14 +2308,22 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 	}
 
 	colTypeByLower := make(map[string]collections.ColumnStoreColumn, len(meta.Options.ColumnStore.Columns))
+	allDeclaredLower := make(map[string]bool, len(meta.Options.ColumnStore.Columns))
 	for _, f := range meta.Options.ColumnStore.Columns {
+		low := strings.ToLower(f.Name)
+		// Decline streaming Top-K when declared column names collide under
+		// case folding (e.g. "AMOUNT" and "amount") so exact bindings survive.
+		if allDeclaredLower[low] {
+			return nil, false, nil
+		}
+		allDeclaredLower[low] = true
 		if !collections.ColumnarProjectedScanSupportsType(f.ValueType) {
 			continue
 		}
 		if _, needsDecode := rowSchemaArrayReadDecodeTarget(meta.Options.RowSchema, f.Name); needsDecode {
 			continue
 		}
-		colTypeByLower[strings.ToLower(f.Name)] = f
+		colTypeByLower[low] = f
 	}
 	if len(colTypeByLower) == 0 {
 		return nil, false, nil
@@ -2674,6 +2683,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 				outTbl.rows = append(outTbl.rows, outRow)
 				return nil
 			})
+			rd.parts[i] = cb1b4TopKPartition{}
 			if err != nil {
 				return err
 			}
@@ -2682,8 +2692,21 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 	}
 
 	if !spilled {
-		if err := emitFromReducer(red); err != nil {
-			return nil, false, err
+		redBytes := red.bytesUsed
+		if ec.budget != nil && redBytes > 0 {
+			if err := ec.budget.addBytes(redBytes); err != nil {
+				ec.budget.releaseBytes(redBytes)
+				red.reset()
+				return nil, false, err
+			}
+		}
+		emitErr := emitFromReducer(red)
+		red.reset()
+		if ec.budget != nil && redBytes > 0 {
+			ec.budget.releaseBytes(redBytes)
+		}
+		if emitErr != nil {
+			return nil, false, emitErr
 		}
 	} else {
 		// Flush remaining mini-reducer rows, seal, and reduce partition-by-partition.

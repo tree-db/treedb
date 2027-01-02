@@ -2656,6 +2656,31 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	if rows, used, err := cp.tryExecColumnarGlobalStringCountDistinct(ctx, workers, maxMem, maxScan, stats); err != nil || used {
 		return rows, err
 	}
+	var roaringScanCount atomic.Int64
+	{
+		var roaringStats ExecutionStats
+		if stats != nil {
+			roaringStats = *stats
+		}
+		if rows, used, err := cp.tryExecColumnarRoaringCountDistinct(ctx, workers, maxMem, maxScan, &roaringScanCount, &roaringStats); err != nil || used {
+			if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+				return cp.execColumnarFallbackWithPriorScan(ctx, stats, roaringScanCount.Load())
+			}
+			if !(errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes && maxScan <= 0) {
+				if stats != nil {
+					*stats = roaringStats
+				}
+				return rows, err
+			}
+		}
+	}
+	roaringPriorScanned := roaringScanCount.Load()
+	if maxScan > 0 && roaringPriorScanned > 0 {
+		if roaringPriorScanned > maxScan {
+			return nil, ErrScanLimitExceeded
+		}
+		return cp.execColumnarFallbackWithPriorScan(ctx, stats, roaringPriorScanned)
+	}
 	if !compiledExprHasDictRangePred(cp.filterExpr) {
 		if phPlan, ok := cp.compilePairHashCountDistinct(); ok {
 			var phSinkInvoked atomic.Bool

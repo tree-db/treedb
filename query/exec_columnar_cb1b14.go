@@ -247,6 +247,9 @@ func (cp *CompiledPlan) compileCB1B14PartGroupByPlan(allowAllShapes bool) (cb1b1
 	for i, a := range cp.groupAggs {
 		switch a.op {
 		case AggCountStar:
+			if len(plan.siblingAggs) >= 16 {
+				return cb1b14PartPlan{}, false
+			}
 			plan.siblingAggs = append(plan.siblingAggs, distinctSiblingAggSpec{
 				aggIdx:  i,
 				op:      AggCountStar,
@@ -658,8 +661,11 @@ func (c *cb1b14ColDistAccum) ensureGID(gid int, mem *pairDistMemTracker) error {
 	newCap := max(cap(c.states)*2, max(gid+1, 64))
 	newBytes := int64(newCap) * 17 // 1B state + 8B v0 + 8B v1
 	delta := newBytes - c.slicesBytes
-	if delta > 0 && !mem.reserve(delta) {
-		return ErrMemoryLimitExceeded
+	if delta > 0 {
+		if !mem.reserve(delta) {
+			return ErrMemoryLimitExceeded
+		}
+		c.slicesBytes += delta
 	}
 	ns := make([]uint8, gid+1, newCap)
 	copy(ns, c.states)
@@ -671,14 +677,15 @@ func (c *cb1b14ColDistAccum) ensureGID(gid int, mem *pairDistMemTracker) error {
 	c.v0 = nv0
 	c.v1 = nv1
 	actual := int64(cap(c.states)) + int64(cap(c.v0))*8 + int64(cap(c.v1))*8
-	if actual > c.slicesBytes+delta {
-		if !mem.reserve(actual - (c.slicesBytes + delta)) {
+	if actual > c.slicesBytes {
+		if !mem.reserve(actual - c.slicesBytes) {
 			return ErrMemoryLimitExceeded
 		}
-	} else if actual < c.slicesBytes+delta {
-		mem.release((c.slicesBytes + delta) - actual)
+		c.slicesBytes = actual
+	} else if actual < c.slicesBytes {
+		mem.release(c.slicesBytes - actual)
+		c.slicesBytes = actual
 	}
-	c.slicesBytes = actual
 	return nil
 }
 
@@ -702,10 +709,9 @@ func (c *cb1b14ColDistAccum) addU64(gid int, u uint64, mem *pairDistMemTracker) 
 			return nil
 		}
 		if c.kind == cb1b14DistNarrowU32 {
-			const accumStructBytes = int64(96)
 			if len(c.narrowOver) == cap(c.narrowOver) {
 				newCap := max(cap(c.narrowOver)*2, 16)
-				delta := int64(newCap)*accumStructBytes - c.narrowOverMem
+				delta := int64(newCap)*roaringColAccumSize - c.narrowOverMem
 				if delta > 0 && !mem.reserve(delta) {
 					return ErrMemoryLimitExceeded
 				}
@@ -1063,11 +1069,16 @@ func accumCB1B14SiblingRec(
 			cur := (*strArena)[off : off+blen]
 			cmp := bytes.Compare(b, cur)
 			if (op == AggMin && cmp < 0) || (op == AggMax && cmp > 0) {
-				nOff, nLen, fits, err := appendArenaStr(strArena, b, mem.maxMem, mem.cur, mem.peak)
-				if err != nil || !fits {
-					return fits, err
+				if len(b) <= int(blen) {
+					copy((*strArena)[off:off+uint32(len(b))], b)
+					acc.setStrRange(off, uint32(len(b)))
+				} else {
+					nOff, nLen, fits, err := appendArenaStr(strArena, b, mem.maxMem, mem.cur, mem.peak)
+					if err != nil || !fits {
+						return fits, err
+					}
+					acc.setStrRange(nOff, nLen)
 				}
-				acc.setStrRange(nOff, nLen)
 			}
 			acc.count++
 		}
@@ -1173,21 +1184,25 @@ func (t *cb1b14PartTable) ensureGroupSlots(gid int) error {
 				newCap := max(cap(t.sibAggs)*2, max(need, 64*t.schema.numSib))
 				newBytes := int64(newCap) * 40
 				delta := newBytes - t.sibAggsBytes
-				if delta > 0 && !t.mem.reserve(delta) {
-					return ErrMemoryLimitExceeded
+				if delta > 0 {
+					if !t.mem.reserve(delta) {
+						return ErrMemoryLimitExceeded
+					}
+					t.sibAggsBytes += delta
 				}
 				grown := make([]typedAggAccum, need, newCap)
 				copy(grown, t.sibAggs)
 				t.sibAggs = grown
 				actual := int64(cap(t.sibAggs)) * 40
-				if actual > t.sibAggsBytes+delta {
-					if !t.mem.reserve(actual - (t.sibAggsBytes + delta)) {
+				if actual > t.sibAggsBytes {
+					if !t.mem.reserve(actual - t.sibAggsBytes) {
 						return ErrMemoryLimitExceeded
 					}
-				} else if actual < t.sibAggsBytes+delta {
-					t.mem.release((t.sibAggsBytes + delta) - actual)
+					t.sibAggsBytes = actual
+				} else if actual < t.sibAggsBytes {
+					t.mem.release(t.sibAggsBytes - actual)
+					t.sibAggsBytes = actual
 				}
-				t.sibAggsBytes = actual
 			} else {
 				t.sibAggs = t.sibAggs[:need]
 			}
@@ -2115,7 +2130,7 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 
 	numKeys := len(p.keySlots)
 	tupleCols := numKeys + len(cp.groupAggs)
-	useSink := cp.opts.GroupRowSink != nil && cp.opts.MaxResultBytes <= 0 && len(cp.orderBy) == 0 && cp.plan.Limit == 0 && cp.plan.Offset == 0 && !cp.plan.Distinct
+	useSink := cp.canStreamGroupRowsNoDistinct()
 	useTopK := false
 	keep := 0
 	offset := max(cp.plan.Offset, 0)
@@ -2346,11 +2361,23 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 					if schema.singleIntK {
 						firstI64 = rec.keyI64
 					} else if !rec.keyNull {
-						if !mem.reserve(int64(len(rec.keyBytes))) {
-							return ErrMemoryLimitExceeded
+						needKey := len(rec.keyBytes)
+						if needKey > 0 {
+							if !mem.reserve(int64(needKey)) {
+								return ErrMemoryLimitExceeded
+							}
+							firstKey = make([]byte, needKey)
+							copy(firstKey, rec.keyBytes)
+							actualCap := int64(cap(firstKey))
+							if actualCap > int64(needKey) {
+								if !mem.reserve(actualCap - int64(needKey)) {
+									mem.release(int64(needKey))
+									firstKey = nil
+									return ErrMemoryLimitExceeded
+								}
+							}
+							firstKeyMem = actualCap
 						}
-						firstKey = append([]byte(nil), rec.keyBytes...)
-						firstKeyMem = int64(cap(firstKey))
 					}
 				} else if !multiKey {
 					if rec.keyNull != firstNull {
@@ -2397,9 +2424,10 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 			return err
 		}
 
-		if !multiKey && hasFirst && schema.numDist > 0 {
-			// Single hot group key whose distinct sets exceeded RAM: compute sibling aggs
-			// in O(1) state and count each distinct column separately by hash-partitioning its values.
+		if !multiKey && hasFirst {
+			// Single hot group key whose distinct sets or string arenas exceeded RAM:
+			// compute sibling aggs in O(1) state and (when schema.numDist > 0) count
+			// each distinct column separately by hash-partitioning its values.
 			var singleSib []typedAggAccum
 			var singleSibArena []byte
 			if schema.numSib > 0 {
@@ -2417,6 +2445,51 @@ func (cp *CompiledPlan) tryExecColumnarCB1B14PartitionedGroupBy(
 			}()
 
 			var distCounts [8]int64
+			if schema.numDist == 0 && schema.numSib > 0 {
+				for si := 0; si < subParts; si++ {
+					if !child.HasSpilled(si) {
+						continue
+					}
+					ferr := child.ForEachChunk(ctx, si, &readScratch, func(chunk []byte, _ int) error {
+						pos := 0
+						for pos < len(chunk) {
+							rec, derr := schema.decodeRecord(chunk, pos)
+							if derr != nil {
+								return derr
+							}
+							pos = rec.nextOff
+							if rec.sibMask != 0 {
+								for sIdx := 0; sIdx < schema.numSib; sIdx++ {
+									if (rec.sibMask & (uint16(1) << sIdx)) == 0 {
+										continue
+									}
+									sp := p.siblingAggs[sIdx]
+									safe, serr := accumCB1B14SiblingRec(
+										&singleSib[sIdx],
+										sp.op,
+										schema.sibKinds[sIdx],
+										rec.sibU64[sIdx],
+										rec.sibBytes[sIdx],
+										&singleSibArena,
+										schema.sem,
+										&mem,
+									)
+									if serr != nil {
+										return serr
+									}
+									if !safe {
+										return collections.ErrColumnQueryPlanUnsupported
+									}
+								}
+							}
+						}
+						return nil
+					})
+					if ferr != nil {
+						return ferr
+					}
+				}
+			}
 			for di := 0; di < schema.numDist; di++ {
 				valStore := newPairDistinctSpillStore(subParts, subParts, maxMem, &usedMem, &peakMem, child.Dir())
 				isStr := p.distinctCols[di].kind == cb1b14DistString

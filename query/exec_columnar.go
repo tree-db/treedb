@@ -2691,6 +2691,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 					spillStats = *stats
 				}
 				if sRows, sUsed, sErr := roaringCP.tryExecColumnarCB1B14PartitionedGroupBy(ctx, workers, maxMem, 0, true, &spillStats); sErr != nil || sUsed {
+					if !roaringSinkInvoked.Load() && errors.Is(sErr, collections.ErrColumnQueryPlanUnsupported) {
+						return cp.execColumnarFallback(ctx, stats)
+					}
 					if stats != nil && (sErr == nil || roaringSinkInvoked.Load()) {
 						*stats = spillStats
 					}

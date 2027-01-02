@@ -569,6 +569,34 @@ func TestColumnarDateMinMax_Q064PartitionedSpillAndSink(t *testing.T) {
 		Workers:        4,
 		MaxMemoryBytes: 192 << 10,
 	})
+
+	// 4. >16 sibling aggregates ending in AggCountStar must decline CB1B-14 16-bit sibMask cleanly
+	// and match reference COUNT(*) without shifting bit >= 16 to zero.
+	manySibAggs := make([]AggSpec, 0, 18)
+	manySibAggs = append(manySibAggs,
+		AggSpec{Name: "min_d", Op: AggMin, Expr: Field("EventDate")},
+		AggSpec{Name: "max_d", Op: AggMax, Expr: Field("EventDate")},
+	)
+	for i := 0; i < 15; i++ {
+		manySibAggs = append(manySibAggs, AggSpec{
+			Name: fmt.Sprintf("s_%d", i),
+			Op:   AggSum,
+			Expr: Field("Age"),
+		})
+	}
+	manySibAggs = append(manySibAggs, AggSpec{Name: "trailing_cnt", Op: AggCountStar})
+	manySibPlan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "cid", Expr: Field("CounterID")}},
+			Aggs: manySibAggs,
+		},
+		OrderBy: []OrderBySpec{{Field: "cid", Desc: false}},
+	}
+	runCB1B14Parity(t, ctx, col, mgr, "q064_gt16_sibling_aggs_trailing_count_star", manySibPlan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        2,
+		MaxMemoryBytes: 16 << 20,
+	})
 }
 
 func BenchmarkColumnarCB1B14FastPaths(b *testing.B) {

@@ -675,15 +675,35 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 		return nil, false, err
 	}
 
+	// Validate OFFSET/LIMIT up front and apply them after outerStmt finishes
+	// projecting all groups, so ungrouped pre-projection slicing in
+	// sql/subquery.go never skips fallible/volatile grouped projections.
+	postOffset := 0
+	if stmt.Offset != nil {
+		v, oErr := evalStaticParamExpr(stmt.Offset, ec.params)
+		if oErr != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
+			return nil, false, nil
+		}
+		postOffset = int(v.I64)
+	}
+	hasPostLimit := false
+	postLimit := 0
+	if stmt.Limit != nil {
+		v, lErr := evalStaticParamExpr(stmt.Limit, ec.params)
+		if lErr != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
+			return nil, false, nil
+		}
+		hasPostLimit = true
+		postLimit = int(v.I64)
+	}
+
 	// Execute window evaluation (including rnHint Top-K), projection, DISTINCT,
-	// ORDER BY, and LIMIT/OFFSET against the small aggregated memTable.
+	// and ORDER BY against the small aggregated memTable without LIMIT/OFFSET.
 	outerStmt := &SelectStmt{
 		From:        TableRef{Name: synthCTEName},
 		Select:      outerSelect,
 		Distinct:    stmt.Distinct,
 		OrderBy:     outerOrderBy,
-		Limit:       stmt.Limit,
-		Offset:      stmt.Offset,
 		HasExtended: true,
 	}
 	if ec.ctes == nil {
@@ -695,6 +715,15 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 	res, err := ec.evalSelectWithModeHint(outerStmt, nil, false, rnHint)
 	if err != nil {
 		return nil, false, err
+	}
+	if postOffset >= len(res.rows) {
+		res.rows = nil
+	} else {
+		rem := res.rows[postOffset:]
+		if hasPostLimit && postLimit < len(rem) {
+			rem = rem[:postLimit]
+		}
+		res.rows = rem
 	}
 	return res, true, nil
 }

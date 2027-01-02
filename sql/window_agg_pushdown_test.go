@@ -1124,3 +1124,24 @@ func TestWindowAggPushdown_Round4GroupByBindingFixes(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowAggPushdown_ProjectionEvaluatedBeforeLimit(t *testing.T) {
+	db, cleanup := openRNTopKTestDB(t)
+	defer cleanup()
+
+	execRNMust(t, db, `CREATE TABLE wap_lim (k TEXT)`)
+	execRNMust(t, db, `INSERT INTO wap_lim VALUES ('1'), ('not_an_int')`)
+
+	rows, err := db.Query(`SELECT CAST(k AS INT), ROW_NUMBER() OVER (ORDER BY k ASC) AS rn FROM wap_lim GROUP BY k ORDER BY k ASC LIMIT 1`)
+	if err == nil {
+		for rows.Next() {
+		}
+		if rErr := rows.Err(); rErr != nil {
+			err = rErr
+		}
+		_ = rows.Close()
+	}
+	if err == nil {
+		t.Fatalf("expected CAST error on group excluded by LIMIT 1, got nil")
+	}
+}

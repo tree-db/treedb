@@ -479,4 +479,87 @@ func TestStreamOuterGroupBy_DeclinesAndSemantics(t *testing.T) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
 	})
+
+	t.Run("qualified_source_refs_and_exact_case_orderby_aliases", func(t *testing.T) {
+		qualSQL := `
+			WITH u AS (
+				SELECT UserID, COUNT(*) AS cnt, MAX(ClientIP) AS max_ip
+				FROM hits
+				GROUP BY UserID
+			),
+			b AS (
+				SELECT u.cnt AS c, u.max_ip AS ip
+				FROM u
+				WHERE u.cnt >= 1
+			)
+			SELECT SUM(b.c) AS total_c, MAX(b.ip) AS top_ip
+			FROM b
+		`
+		refQual, err := runWithoutHook(t, mgr, qualSQL, 16<<20)
+		if err != nil {
+			t.Fatalf("qualified ref failed: %v", err)
+		}
+		beforeHits := streamOuterGroupByHits.Load()
+		gotQual := cb1b4QueryRows(t, db, qualSQL)
+		if streamOuterGroupByHits.Load() <= beforeHits {
+			t.Fatalf("expected streaming path for qualified refs")
+		}
+		assertSQLRowsEqual(t, "qualified_source_refs", gotQual, memTableToAnyRows(refQual))
+
+		// Qualified ref with FROM alias (FROM u AS x).
+		aliasSQL := `
+			WITH u AS (
+				SELECT UserID, COUNT(*) AS cnt
+				FROM hits
+				GROUP BY UserID
+			)
+			SELECT SUM(x.cnt) AS total_cnt
+			FROM u AS x
+		`
+		refAlias, err := runWithoutHook(t, mgr, aliasSQL, 16<<20)
+		if err != nil {
+			t.Fatalf("alias ref failed: %v", err)
+		}
+		gotAlias := cb1b4QueryRows(t, db, aliasSQL)
+		assertSQLRowsEqual(t, "qualified_alias_ref", gotAlias, memTableToAnyRows(refAlias))
+
+		// Exact-case ORDER BY alias resolution ("X" vs "x" must NOT fold/collide!).
+		caseUpSQL := `
+			WITH u AS (
+				SELECT CounterID AS k, COUNT(*) AS cnt
+				FROM hits
+				GROUP BY CounterID
+			)
+			SELECT u.k AS "X", -u.k AS "x", COUNT(*) AS c
+			FROM u
+			GROUP BY u.k
+			ORDER BY "X" ASC
+			LIMIT 1
+		`
+		refUp, err := runWithoutHook(t, mgr, caseUpSQL, 16<<20)
+		if err != nil {
+			t.Fatalf("caseUp ref failed: %v", err)
+		}
+		gotUp := cb1b4QueryRows(t, db, caseUpSQL)
+		assertSQLRowsEqual(t, "exact_case_orderby_X", gotUp, memTableToAnyRows(refUp))
+
+		caseLoSQL := `
+			WITH u AS (
+				SELECT CounterID AS k, COUNT(*) AS cnt
+				FROM hits
+				GROUP BY CounterID
+			)
+			SELECT u.k AS "X", -u.k AS "x", COUNT(*) AS c
+			FROM u
+			GROUP BY u.k
+			ORDER BY "x" ASC
+			LIMIT 1
+		`
+		refLo, err := runWithoutHook(t, mgr, caseLoSQL, 16<<20)
+		if err != nil {
+			t.Fatalf("caseLo ref failed: %v", err)
+		}
+		gotLo := cb1b4QueryRows(t, db, caseLoSQL)
+		assertSQLRowsEqual(t, "exact_case_orderby_x", gotLo, memTableToAnyRows(refLo))
+	})
 }

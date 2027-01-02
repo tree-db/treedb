@@ -762,4 +762,73 @@ func TestStreamOuterGroupBy_DeclinesAndSemantics(t *testing.T) {
 		}
 		assertSQLRowsEqual(t, "pg_array_metadata_preserved", gotArr, refArr)
 	})
+
+	t.Run("stage2_minmax_growth_cap_and_shared_budget", func(t *testing.T) {
+		// 1. Oversized MAX string update on an existing Stage 2 group must be
+		// bounded by budget (return ErrMemoryLimitExceeded on single-group
+		// overflow, and spill cleanly without double-applying when >1 group).
+		sel := parseSelectStmtForTest(t, mgr, `
+			WITH u AS (SELECT CounterID, URL FROM hits GROUP BY CounterID, URL),
+			c AS (SELECT CounterID, MAX(URL) AS mx FROM u GROUP BY CounterID)
+			SELECT COUNT(*) AS cnt FROM c
+		`)
+		spec := &streamGroupStageSpec{stmt: sel.With[1].Query}
+		inSchema := newMemTable([]string{"CounterID", "URL"})
+		compiled, ok := compileStreamGroupStage(spec, inSchema, nil)
+		if !ok {
+			t.Fatalf("compileStreamGroupStage failed")
+		}
+
+		// Case A: single group with oversized MAX update -> ErrMemoryLimitExceeded.
+		bigStr := strings.Repeat("z", 8192)
+		sharedA := &memBudget{limit: 1024}
+		sA, ok := newStreamStage2Aggregator(context.Background(), compiled, nil, 1024, sharedA, func([]query.Value) error { return nil })
+		if !ok {
+			t.Fatalf("newStreamStage2Aggregator failed")
+		}
+		if err := sA.add([]query.Value{query.Int64Value(1), query.StringValue("a")}); err != nil {
+			sA.close()
+			t.Fatalf("initial small add failed: %v", err)
+		}
+		err := sA.add([]query.Value{query.Int64Value(1), query.StringValue(bigStr)})
+		sA.close()
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on oversized MAX update, got %v", err)
+		}
+		if sharedA.used != 0 {
+			t.Fatalf("expected balanced shared budget (0) after close, got %d", sharedA.used)
+		}
+
+		// Case B: Stage 2 + outer state each fit individually under shared
+		// budget (4096 bytes), but together exceed it -> ErrMemoryLimitExceeded
+		// and balanced ec.budget.used afterwards.
+		sharedB := &memBudget{limit: 4096}
+		var outerUsed int64
+		sB, ok := newStreamStage2Aggregator(context.Background(), compiled, nil, 4096, sharedB, func(_ []query.Value) error {
+			// Simulate outer accumulator charging 3000 bytes while Stage 2 still holds ~2400 bytes.
+			outerUsed += 3000
+			return sharedB.addBytes(3000)
+		})
+		if !ok {
+			t.Fatalf("newStreamStage2Aggregator B failed")
+		}
+		for i := 0; i < 4; i++ {
+			if err := sB.add([]query.Value{query.Int64Value(int64(i)), query.StringValue(strings.Repeat("x", 400))}); err != nil {
+				sB.close()
+				t.Fatalf("sB.add(%d) failed: %v", i, err)
+			}
+		}
+		if sharedB.used == 0 || sharedB.used > sharedB.limit {
+			sB.close()
+			t.Fatalf("expected Stage 2 shared usage in (0, %d], got %d", sharedB.limit, sharedB.used)
+		}
+		finishErr := sB.finish()
+		sB.close()
+		if !errors.Is(finishErr, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded when Stage 2 + outer exceed shared budget, got %v", finishErr)
+		}
+		if sharedB.used != outerUsed {
+			t.Fatalf("expected sharedB.used=%d (outer only) after Stage 2 close, got %d", outerUsed, sharedB.used)
+		}
+	})
 }

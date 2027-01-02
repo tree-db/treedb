@@ -29,6 +29,30 @@ var (
 	streamOuterGroupByHits       atomic.Int64
 	streamOuterStage2SpillEvents atomic.Int64
 	streamOuterStage2SpillChunks atomic.Int64
+
+	// Optional nil-default dispatch hooks invoked by extendedExecCtx.evalSelectWithModeHint.
+	// CB1B-10 (#2567) binds tryEvalSelfCTEScalarAggHook; CB1B-9 (#2566) binds the
+	// two deferred window Top-K CTE hooks via init().
+	tryEvalSelfCTEScalarAggHook func(
+		ec *extendedExecCtx,
+		stmt *SelectStmt,
+		outer *outerScope,
+	) (*memTable, bool, error)
+
+	tryDeferGroupByCTEForWindowTopKHook func(
+		ec *extendedExecCtx,
+		stmt *SelectStmt,
+		cteIdx int,
+		deferredCTEs map[string]*CTEDef,
+	) (deferCTE bool, err error)
+
+	tryEvalDeferredWindowTopKCTEHook func(
+		ec *extendedExecCtx,
+		stmt *SelectStmt,
+		cteIdx int,
+		cteHint *rowNumberTopKHint,
+		deferredCTEs map[string]*CTEDef,
+	) (mat *memTable, handled bool, err error)
 )
 
 type streamProjStage struct {
@@ -428,7 +452,8 @@ func tryEvalStreamingOuterGroupBy(
 		return branchTbls[0], true, nil
 	}
 
-	// Combine UNION ALL branches (inheriting column names/metadata from branch 0).
+	// Combine UNION ALL branches, reconciling column metadata left-to-right to
+	// match evalValuesSetOp (JSONB, decoded JSON, scalar types, and PG arrays).
 	lhsTbl := branchTbls[0]
 	combined := newMemTable(lhsTbl.columns)
 	combined.databaseName = lhsTbl.databaseName
@@ -439,23 +464,89 @@ func tryEvalStreamingOuterGroupBy(
 	if len(lhsTbl.asPGArrayCols) > 0 {
 		combined.asPGArrayCols = append([]bool(nil), lhsTbl.asPGArrayCols...)
 	}
-	for i, bt := range branchTbls {
+	rows := make([][]query.Value, 0, len(lhsTbl.rows))
+	rows = append(rows, lhsTbl.rows...)
+	for i := 1; i < len(branchTbls); i++ {
+		bt := branchTbls[i]
 		if len(bt.columns) != len(combined.columns) {
 			return nil, true, fmt.Errorf("%w: each UNION ALL query must have the same number of columns (expected %d, got %d)", ErrSyntax, len(combined.columns), len(bt.columns))
 		}
-		if i == 0 {
-			combined.rows = append(combined.rows, bt.rows...)
-			continue
+		rhsRows := bt.rows
+		var keepJSONB []bool
+		for ci := range combined.columns {
+			lhsDec := combined.isDecodedJSON(ci)
+			rhsDec := bt.isDecodedJSON(ci)
+			if lhsDec == rhsDec {
+				continue
+			}
+			lhsIsJSONB := combined.isJSONB(ci)
+			rhsIsJSONB := bt.isJSONB(ci)
+			if lhsDec {
+				if allRowsNullOrMissing(rhsRows, ci) {
+					continue
+				}
+				if rhsIsJSONB || allNonNullValidJSONStrings(rhsRows, ci) {
+					rows = encodeDecodedJSONStringCol(rows, ci)
+					if !rhsIsJSONB {
+						markAsPGArrayCol(&keepJSONB, ci)
+					}
+				}
+				if ci < len(combined.decodedJSONCols) {
+					combined.decodedJSONCols[ci] = false
+				}
+				continue
+			}
+			if allRowsNullOrMissing(rows, ci) {
+				markAsPGArrayCol(&combined.decodedJSONCols, ci)
+				continue
+			}
+			if lhsIsJSONB || allNonNullValidJSONStrings(rows, ci) {
+				rhsRows = encodeDecodedJSONStringCol(rhsRows, ci)
+				if !lhsIsJSONB {
+					markAsPGArrayCol(&keepJSONB, ci)
+				}
+			}
 		}
-		for _, r := range bt.rows {
+		for ci := range combined.columns {
+			if ci < len(keepJSONB) && keepJSONB[ci] {
+				markAsPGArrayCol(&combined.asJSONBCols, ci)
+				continue
+			}
+			lhsJSONB := combined.isJSONB(ci)
+			rhsJSONB := bt.isJSONB(ci)
+			if lhsJSONB && !rhsJSONB {
+				if !allRowsNullOrMissing(rhsRows, ci) {
+					combined.asJSONBCols[ci] = false
+				}
+			} else if !lhsJSONB && rhsJSONB && allRowsNullOrMissing(rows, ci) {
+				markAsPGArrayCol(&combined.asJSONBCols, ci)
+			}
+		}
+		for ci, typ := range combined.scalarTypes {
+			if ci >= len(bt.scalarTypes) || typ != bt.scalarTypes[ci] {
+				combined.scalarTypes[ci] = ""
+			}
+		}
+		for ci, isArr := range bt.asPGArrayCols {
+			if isArr {
+				if len(combined.asPGArrayCols) < len(combined.columns) {
+					expanded := make([]bool, len(combined.columns))
+					copy(expanded, combined.asPGArrayCols)
+					combined.asPGArrayCols = expanded
+				}
+				combined.asPGArrayCols[ci] = true
+			}
+		}
+		for _, r := range rhsRows {
 			if ec.budget != nil {
 				if err := ec.budget.addValues(r); err != nil {
 					return nil, true, err
 				}
 			}
-			combined.rows = append(combined.rows, r)
+			rows = append(rows, r)
 		}
 	}
+	combined.rows = rows
 
 	if len(plan.setOpOrderBy) == 0 && plan.setOpLimit == nil && plan.setOpOffset == nil {
 		return combined, true, nil
@@ -598,11 +689,26 @@ func matchStreamOuterPlan(ec *extendedExecCtx, stmt *SelectStmt) (*streamOuterPl
 		if len(cteMap) > 0 || plan.isSetOp {
 			return nil, false
 		}
-		sub := tailRef.Subquery
-		if sub.setOp != nil || sub.recursive != nil || sub.Values != nil || len(sub.With) > 0 {
+		curSub := tailRef.Subquery
+		for curSub != nil {
+			if curSub.setOp != nil || curSub.recursive != nil || curSub.Values != nil || len(curSub.With) > 0 {
+				return nil, false
+			}
+			if curSub.Join != nil || len(curSub.ExtraJoins) > 0 || curSub.Unnest != nil {
+				return nil, false
+			}
+			if curSub.From.TableFunc != nil || curSub.From.Lateral || len(curSub.From.ColumnAliases) > 0 {
+				return nil, false
+			}
+			if curSub.From.Subquery == nil && curSub.From.Name == "" {
+				return nil, false
+			}
+			chain = append(chain, chainNode{stmt: curSub})
+			curSub = curSub.From.Subquery
+		}
+		if len(chain) == 0 {
 			return nil, false
 		}
-		chain = append(chain, chainNode{stmt: sub})
 	} else {
 		if tailRef.Name == "" || len(cteMap) == 0 {
 			return nil, false
@@ -666,12 +772,17 @@ func matchStreamOuterPlan(ec *extendedExecCtx, stmt *SelectStmt) (*streamOuterPl
 		plan.innerCTERename = append([]string(nil), innerNode.cte.Columns...)
 	}
 
-	// Classify intermediate stages (chain[1:]): projection CTEs and at most 1
-	// intermediate GROUP BY CTE (Stage 2, e.g. q039's `c`).
-	for _, node := range chain[1:] {
+	// Classify intermediate stages (chain[1:]): projection stages and at most 1
+	// intermediate GROUP BY stage (Stage 2, e.g. q039's `c`).
+	for idx := 1; idx < len(chain); idx++ {
+		node := chain[idx]
+		prev := chain[idx-1]
 		s := node.stmt
 		if s.Join != nil || len(s.ExtraJoins) > 0 || s.Unnest != nil ||
-			s.From.Subquery != nil || s.From.TableFunc != nil || s.From.Lateral {
+			s.From.TableFunc != nil || s.From.Lateral {
+			return nil, false
+		}
+		if s.From.Subquery != nil && (node.cte != nil || s.From.Subquery != prev.stmt) {
 			return nil, false
 		}
 		if s.Distinct || s.Limit != nil || s.Offset != nil || len(s.OrderBy) > 0 {
@@ -827,12 +938,32 @@ func selectEligibleForOuterStream(s *SelectStmt) bool {
 	return true
 }
 
+func exprHasAnySubquery(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	found := false
+	_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if found {
+			return cur, false, false, nil
+		}
+		switch cur.(type) {
+		case *SubqueryExpr, *InSubqueryExpr, *ExistsExpr,
+			*resolvedInSubqueryExpr, *resolvedExistsExpr, *resolvedScalarAggSubqueryExpr:
+			found = true
+			return cur, false, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return found
+}
+
 func exprDisallowedForStreamOuter(e Expr) bool {
 	if e == nil {
 		return false
 	}
 	return exprHasWindow(e) ||
-		exprHasSubquery(e) ||
+		exprHasAnySubquery(e) ||
 		exprHasAdvisoryLockFunc(e) ||
 		exprIsVolatileForDecorrelate(e)
 }
@@ -2815,4 +2946,711 @@ func mergeWindowAggAcc(dst, src *windowAggAcc) int64 {
 		}
 	}
 	return added
+}
+
+// ============================================================================
+// T2 (q010) single-consumer CTE pair streaming & deferred CTE helpers
+// ============================================================================
+
+var streamCTEPairHits atomic.Int64
+
+func countCTENameDefs(with []*CTEDef, name string) int {
+	n := 0
+	for _, c := range with {
+		if c != nil && c.Name == name {
+			n++
+		}
+	}
+	return n
+}
+
+func countExactCTERefsInExpr(e Expr, name string) int {
+	if e == nil || name == "" {
+		return 0
+	}
+	count := 0
+	switch n := e.(type) {
+	case *SubqueryExpr:
+		count += countExactCTERefsInSelect(n.Query, name)
+	case *InSubqueryExpr:
+		count += countExactCTERefsInExpr(n.Child, name)
+		count += countExactCTERefsInSelect(n.Query, name)
+	case *ExistsExpr:
+		count += countExactCTERefsInSelect(n.Query, name)
+	case *resolvedInSubqueryExpr:
+		count += countExactCTERefsInExpr(n.Child, name)
+	case *resolvedExistsExpr:
+		for _, oe := range n.OuterExprs {
+			count += countExactCTERefsInExpr(oe, name)
+		}
+		for _, oe := range n.CmpOuterExprs {
+			count += countExactCTERefsInExpr(oe, name)
+		}
+	case *resolvedScalarAggSubqueryExpr:
+		for _, oe := range n.OuterExprs {
+			count += countExactCTERefsInExpr(oe, name)
+		}
+	case *BinaryExpr:
+		count += countExactCTERefsInExpr(n.Left, name)
+		count += countExactCTERefsInExpr(n.Right, name)
+	case *UnaryExpr:
+		count += countExactCTERefsInExpr(n.Child, name)
+	case *BetweenExpr:
+		count += countExactCTERefsInExpr(n.Child, name)
+		count += countExactCTERefsInExpr(n.Low, name)
+		count += countExactCTERefsInExpr(n.High, name)
+	case *InExpr:
+		count += countExactCTERefsInExpr(n.Child, name)
+		for _, item := range n.List {
+			count += countExactCTERefsInExpr(item, name)
+		}
+	case *LikeExpr:
+		count += countExactCTERefsInExpr(n.Child, name)
+		count += countExactCTERefsInExpr(n.Pattern, name)
+	case *JSONPathExpr:
+		count += countExactCTERefsInExpr(n.Target, name)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			count += countExactCTERefsInExpr(a, name)
+		}
+		for _, ob := range n.OrderBy {
+			count += countExactCTERefsInExpr(ob.Expr, name)
+		}
+		for _, ob := range n.WithinGroup {
+			count += countExactCTERefsInExpr(ob.Expr, name)
+		}
+	case *CastExpr:
+		count += countExactCTERefsInExpr(n.Expr, name)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			count += countExactCTERefsInExpr(elem, name)
+		}
+	case *SubscriptExpr:
+		count += countExactCTERefsInExpr(n.Target, name)
+		count += countExactCTERefsInExpr(n.Index, name)
+	case *CaseExpr:
+		count += countExactCTERefsInExpr(n.Operand, name)
+		count += countExactCTERefsInExpr(n.Else, name)
+		for _, w := range n.Whens {
+			count += countExactCTERefsInExpr(w.Cond, name)
+			count += countExactCTERefsInExpr(w.Result, name)
+		}
+	case *WindowExpr:
+		count += countExactCTERefsInExpr(n.Func, name)
+		if n.Over != nil {
+			for _, pe := range n.Over.PartitionBy {
+				count += countExactCTERefsInExpr(pe, name)
+			}
+			for _, ob := range n.Over.OrderBy {
+				count += countExactCTERefsInExpr(ob.Expr, name)
+			}
+			if n.Over.Frame != nil {
+				count += countExactCTERefsInExpr(n.Over.Frame.Start.Offset, name)
+				count += countExactCTERefsInExpr(n.Over.Frame.End.Offset, name)
+			}
+		}
+	}
+	return count
+}
+
+func countExactCTERefsInJoin(j *JoinClause, name string) int {
+	if j == nil || name == "" {
+		return 0
+	}
+	count := 0
+	if j.Subquery != nil {
+		count += countExactCTERefsInSelect(j.Subquery, name)
+	} else if j.TableFunc != nil {
+		if j.TableFunc.JSONTable != nil {
+			return 2
+		}
+		for _, a := range j.TableFunc.Args {
+			count += countExactCTERefsInExpr(a, name)
+		}
+	} else if j.Table == name {
+		count++
+	}
+	count += countExactCTERefsInExpr(j.OnExpr, name)
+	return count
+}
+
+func countExactCTERefsInSelectBody(stmt *SelectStmt, name string) int {
+	if stmt == nil || name == "" {
+		return 0
+	}
+	count := 0
+	if stmt.From.Subquery != nil {
+		count += countExactCTERefsInSelect(stmt.From.Subquery, name)
+	} else if stmt.From.TableFunc != nil {
+		if stmt.From.TableFunc.JSONTable != nil {
+			return 2
+		}
+		for _, a := range stmt.From.TableFunc.Args {
+			count += countExactCTERefsInExpr(a, name)
+		}
+	} else if stmt.From.Name == name {
+		count++
+	}
+	if stmt.Unnest != nil {
+		count += countExactCTERefsInExpr(stmt.Unnest.PathIdent, name)
+	}
+	count += countExactCTERefsInJoin(stmt.Join, name)
+	for _, ej := range stmt.ExtraJoins {
+		count += countExactCTERefsInJoin(ej, name)
+	}
+	for _, item := range stmt.Select {
+		if !item.Star {
+			count += countExactCTERefsInExpr(item.Expr, name)
+		}
+	}
+	for _, row := range stmt.Values {
+		for _, e := range row {
+			count += countExactCTERefsInExpr(e, name)
+		}
+	}
+	count += countExactCTERefsInExpr(stmt.Where, name)
+	for _, g := range stmt.GroupBy {
+		count += countExactCTERefsInExpr(g, name)
+	}
+	count += countExactCTERefsInExpr(stmt.Having, name)
+	for _, ob := range stmt.OrderBy {
+		count += countExactCTERefsInExpr(ob.Expr, name)
+	}
+	count += countExactCTERefsInExpr(stmt.Limit, name)
+	count += countExactCTERefsInExpr(stmt.Offset, name)
+	if stmt.setOp != nil {
+		for _, br := range stmt.setOp.branches {
+			if br.rhs != nil {
+				count += countExactCTERefsInSelect(br.rhs, name)
+			}
+		}
+		for _, ob := range stmt.setOp.orderBy {
+			count += countExactCTERefsInExpr(ob.Expr, name)
+		}
+		count += countExactCTERefsInExpr(stmt.setOp.limit, name)
+		count += countExactCTERefsInExpr(stmt.setOp.offset, name)
+	}
+	if stmt.recursive != nil {
+		// Conservatively fail closed on recursive CTEs.
+		return 2
+	}
+	return count
+}
+
+func countExactCTERefsInSelect(stmt *SelectStmt, name string) int {
+	if stmt == nil || name == "" {
+		return 0
+	}
+	count := 0
+	for _, c := range stmt.With {
+		if c == nil {
+			continue
+		}
+		if c.Name == name {
+			// Inner CTE shadows name; bail out conservatively.
+			return 2
+		}
+		count += countExactCTERefsInSelect(c.Query, name)
+	}
+	return count + countExactCTERefsInSelectBody(stmt, name)
+}
+
+func isSingleConsumerCTESource(consumer *SelectStmt, name string) bool {
+	if consumer == nil || name == "" {
+		return false
+	}
+	if consumer.setOp != nil || consumer.recursive != nil || consumer.Values != nil || len(consumer.With) > 0 {
+		return false
+	}
+	if consumer.Join != nil || len(consumer.ExtraJoins) > 0 || consumer.Unnest != nil {
+		return false
+	}
+	if consumer.From.Subquery != nil || consumer.From.TableFunc != nil || consumer.From.Lateral || len(consumer.From.ColumnAliases) > 0 {
+		return false
+	}
+	if consumer.From.Name != name {
+		return false
+	}
+	return countExactCTERefsInSelectBody(consumer, name) == 1
+}
+
+// findSingleCTEConsumerIdx returns the index of the sole downstream CTE (idx > cteIdx)
+// referencing cteName (with exact name matching), or -1 if cteName is referenced by
+// the main query, by multiple CTEs, by an earlier/self CTE, or by a non-simple source.
+func findSingleCTEConsumerIdx(stmt *SelectStmt, cteIdx int, cteName string) int {
+	if stmt == nil || cteName == "" || countCTENameDefs(stmt.With, cteName) != 1 {
+		return -1
+	}
+	if countExactCTERefsInSelectBody(stmt, cteName) != 0 {
+		return -1
+	}
+	consumerIdx := -1
+	for i, c := range stmt.With {
+		if c == nil || c.Query == nil {
+			continue
+		}
+		refs := countExactCTERefsInSelect(c.Query, cteName)
+		if refs == 0 {
+			continue
+		}
+		if i <= cteIdx || refs != 1 || consumerIdx >= 0 {
+			return -1
+		}
+		consumerIdx = i
+	}
+	if consumerIdx < 0 {
+		return -1
+	}
+	if !isSingleConsumerCTESource(stmt.With[consumerIdx].Query, cteName) {
+		return -1
+	}
+	return consumerIdx
+}
+
+func isSoleMainQueryCTEConsumer(stmt *SelectStmt, cteIdx int, cteName string) bool {
+	if stmt == nil || cteName == "" || countCTENameDefs(stmt.With, cteName) != 1 {
+		return false
+	}
+	for i, c := range stmt.With {
+		if c == nil || c.Query == nil {
+			continue
+		}
+		if countExactCTERefsInSelect(c.Query, cteName) != 0 {
+			_ = i
+			return false
+		}
+	}
+	if stmt.setOp != nil || stmt.recursive != nil || stmt.Values != nil {
+		return false
+	}
+	if stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.Unnest != nil {
+		return false
+	}
+	if stmt.From.Subquery != nil || stmt.From.TableFunc != nil || stmt.From.Lateral || len(stmt.From.ColumnAliases) > 0 {
+		return false
+	}
+	if stmt.From.Name != cteName {
+		return false
+	}
+	return countExactCTERefsInSelectBody(stmt, cteName) == 1
+}
+
+func collectSelectRelationNames(s *SelectStmt, out map[string]struct{}) {
+	if s == nil {
+		return
+	}
+	var walkExpr func(e Expr)
+	walkExpr = func(e Expr) {
+		if e == nil {
+			return
+		}
+		_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+			switch n := cur.(type) {
+			case *SubqueryExpr:
+				collectSelectRelationNames(n.Query, out)
+				return cur, false, false, nil
+			case *InSubqueryExpr:
+				walkExpr(n.Child)
+				collectSelectRelationNames(n.Query, out)
+				return cur, false, false, nil
+			case *ExistsExpr:
+				collectSelectRelationNames(n.Query, out)
+				return cur, false, false, nil
+			}
+			return cur, false, true, nil
+		})
+	}
+	for _, c := range s.With {
+		if c != nil {
+			collectSelectRelationNames(c.Query, out)
+		}
+	}
+	if s.From.Subquery != nil {
+		collectSelectRelationNames(s.From.Subquery, out)
+	} else if s.From.Name != "" {
+		out[s.From.Name] = struct{}{}
+	}
+	if s.Join != nil {
+		if s.Join.Subquery != nil {
+			collectSelectRelationNames(s.Join.Subquery, out)
+		} else if s.Join.Table != "" {
+			out[s.Join.Table] = struct{}{}
+		}
+		walkExpr(s.Join.OnExpr)
+	}
+	for _, ej := range s.ExtraJoins {
+		if ej == nil {
+			continue
+		}
+		if ej.Subquery != nil {
+			collectSelectRelationNames(ej.Subquery, out)
+		} else if ej.Table != "" {
+			out[ej.Table] = struct{}{}
+		}
+		walkExpr(ej.OnExpr)
+	}
+	for _, item := range s.Select {
+		walkExpr(item.Expr)
+	}
+	walkExpr(s.Where)
+	for _, g := range s.GroupBy {
+		walkExpr(g)
+	}
+	walkExpr(s.Having)
+	for _, ob := range s.OrderBy {
+		walkExpr(ob.Expr)
+	}
+	walkExpr(s.Limit)
+	walkExpr(s.Offset)
+	if s.setOp != nil {
+		for _, br := range s.setOp.branches {
+			collectSelectRelationNames(br.rhs, out)
+		}
+		for _, ob := range s.setOp.orderBy {
+			walkExpr(ob.Expr)
+		}
+		walkExpr(s.setOp.limit)
+		walkExpr(s.setOp.offset)
+	}
+}
+
+// laterCTEShadowsRefs reports whether any sibling CTE defined after cteIdx
+// shares a name with a relation referenced by q (which would shadow q's
+// definition-time binding if q were deferred and evaluated later).
+func laterCTEShadowsRefs(with []*CTEDef, cteIdx int, q *SelectStmt) bool {
+	if cteIdx < 0 || cteIdx+1 >= len(with) || q == nil {
+		return false
+	}
+	refs := make(map[string]struct{}, 4)
+	collectSelectRelationNames(q, refs)
+	if len(refs) == 0 {
+		return false
+	}
+	for i := cteIdx + 1; i < len(with); i++ {
+		later := with[i]
+		if later == nil || later.Name == "" {
+			continue
+		}
+		if _, hit := refs[later.Name]; hit {
+			return true
+		}
+		for ref := range refs {
+			if len(ref) == len(later.Name) && ref != later.Name && equalFoldASCII(ref, later.Name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+// tryDeferStreamCTE decides whether stmt.With[cteIdx] should be deferred so a
+// downstream single-consumer aggregate CTE (T2 / q010) or unpartitioned
+// running-sum window query (T4 / q011) can stream directly via GroupRowSink
+// without materializing the intermediate GROUP BY CTE into ec.ctes.
+func tryDeferStreamCTE(
+	ec *extendedExecCtx,
+	stmt *SelectStmt,
+	outer *outerScope,
+	zeroRowMode bool,
+	cteIdx int,
+	streamDeferred map[string]*CTEDef,
+) bool {
+	if ec == nil || stmt == nil || ec.mgr == nil || ec.loadTable != nil {
+		return false
+	}
+	if outer != nil || zeroRowMode || ec.opts.MaxResultBytes > 0 {
+		return false
+	}
+	cte := stmt.With[cteIdx]
+	if cte == nil || cte.Name == "" || cte.Query == nil {
+		return false
+	}
+	if _, shadows := ec.ctes[cte.Name]; shadows {
+		return false
+	}
+	if countCTENameDefs(stmt.With, cte.Name) != 1 {
+		return false
+	}
+	q := cte.Query
+	if q.setOp != nil || q.recursive != nil || q.Values != nil || len(q.With) > 0 {
+		return false
+	}
+	// Preserve definition-time relation bindings: decline deferral if any later
+	// sibling CTE shares a name with a table or CTE referenced by q.
+	if laterCTEShadowsRefs(stmt.With, cteIdx, q) {
+		return false
+	}
+
+	// Case 1: T2 (q010) — eligible inner GROUP BY CTE consumed solely by a
+	// downstream aggregate CTE p (no shadowing of p.Name either).
+	if consumerIdx := findSingleCTEConsumerIdx(stmt, cteIdx, cte.Name); consumerIdx > cteIdx {
+		consumer := stmt.With[consumerIdx]
+		if consumer != nil && consumer.Name != "" && consumer.Query != nil {
+			if _, shadows := ec.ctes[consumer.Name]; !shadows && countCTENameDefs(stmt.With, consumer.Name) == 1 {
+				if isEligibleInnerGroupBy(ec, q, nil) &&
+					selectIsAggregateLike(consumer.Query) &&
+					selectEligibleForOuterStream(consumer.Query) {
+					return true
+				}
+			}
+			// Case 2a: T4 (q011) — eligible inner GROUP BY CTE (optionally with
+			// positive IN (SELECT col FROM small_cte) conjuncts) consumed solely
+			// by a downstream running-sum window CTE `ranked` that is consumed solely
+			// by the main query.
+			if isSoleMainQueryCTEConsumer(stmt, consumerIdx, consumer.Name) &&
+				isEligibleRunningSumWindowCTE(ec, q, consumer.Query, stmt) {
+				return true
+			}
+		}
+	}
+
+	// Case 2b: T4 (q011) — running-sum window CTE `ranked` whose source CTE
+	// `pages` is already deferred in streamDeferred, and `ranked` is consumed
+	// solely by an eligible main query.
+	if len(streamDeferred) > 0 && isSoleMainQueryCTEConsumer(stmt, cteIdx, cte.Name) {
+		if pagesCTE, ok := streamDeferred[q.From.Name]; ok && pagesCTE != nil {
+			if isEligibleRunningSumWindowCTE(ec, pagesCTE.Query, q, stmt) {
+				return true
+			}
+		}
+	}
+
+	// Case 2c: T4 (q011) — eligible inner GROUP BY CTE `pages` consumed directly
+	// by a main query containing running-sum/total-sum window(s).
+	if isSoleMainQueryCTEConsumer(stmt, cteIdx, cte.Name) {
+		if isEligibleRunningSumWindowMain(ec, q, stmt) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// tryEvalDeferredStreamCTE evaluates a downstream aggregate CTE `p` (T2 / q010)
+// directly by streaming its deferred single-consumer GROUP BY predecessor `m`
+// through tryEvalStreamingOuterGroupBy.
+func tryEvalDeferredStreamCTE(
+	ec *extendedExecCtx,
+	stmt *SelectStmt,
+	outer *outerScope,
+	zeroRowMode bool,
+	cteIdx int,
+	streamDeferred map[string]*CTEDef,
+) (*memTable, bool, error) {
+	if ec == nil || stmt == nil || outer != nil || zeroRowMode || len(streamDeferred) == 0 {
+		return nil, false, nil
+	}
+	p := stmt.With[cteIdx]
+	if p == nil || p.Query == nil {
+		return nil, false, nil
+	}
+	mName := p.Query.From.Name
+	m, ok := streamDeferred[mName]
+	if !ok || m == nil {
+		return nil, false, nil
+	}
+	if !isSingleConsumerCTESource(p.Query, mName) {
+		return nil, false, nil
+	}
+	if !selectIsAggregateLike(p.Query) || !selectEligibleForOuterStream(p.Query) {
+		return nil, false, nil
+	}
+	if _, shadows := ec.ctes[m.Name]; shadows {
+		return nil, false, nil
+	}
+
+	// Validate consumer CTE's OFFSET / LIMIT before streaming; route LIMIT 0
+	// through zeroRow evaluation so deferred predecessor m is never scanned.
+	if p.Query.Offset != nil {
+		v, err := evalStaticParamExpr(p.Query.Offset, ec.params)
+		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
+			return nil, false, nil
+		}
+	}
+	if p.Query.Limit != nil {
+		v, err := evalStaticParamExpr(p.Query.Limit, ec.params)
+		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
+			return nil, false, nil
+		}
+		if v.I64 == 0 {
+			if err := materializeOneDeferredCTE(ec, stmt, outer, true, m, -1); err != nil {
+				return nil, true, err
+			}
+			delete(streamDeferred, mName)
+			mat, err := ec.evalSelectWithModeHint(p.Query, outer, true, nil)
+			if err != nil {
+				return nil, true, err
+			}
+			return mat, true, nil
+		}
+	}
+
+	synth := *p.Query
+	synth.With = []*CTEDef{m}
+	mat, handled, err := tryEvalStreamingOuterGroupBy(ec, &synth, nil, false, nil)
+	if err != nil {
+		return nil, true, err
+	}
+	if !handled {
+		return nil, false, nil
+	}
+	delete(streamDeferred, mName)
+	streamCTEPairHits.Add(1)
+	return mat, true, nil
+}
+
+// tryEvalDeferredStreamCTEsForMain evaluates deferred T4 (q011) running-sum
+// window CTE chains directly for the terminal query.
+func tryEvalDeferredStreamCTEsForMain(
+	ec *extendedExecCtx,
+	stmt *SelectStmt,
+	outer *outerScope,
+	zeroRowMode bool,
+	streamDeferred map[string]*CTEDef,
+) (*memTable, bool, error) {
+	if ec == nil || stmt == nil || outer != nil || zeroRowMode || len(streamDeferred) == 0 {
+		return nil, false, nil
+	}
+	srcName := stmt.From.Name
+	srcCTE, ok := streamDeferred[srcName]
+	if !ok || srcCTE == nil || srcCTE.Query == nil {
+		return nil, false, nil
+	}
+
+	// Shape A: pages -> ranked -> main
+	if rankedFrom := srcCTE.Query.From.Name; rankedFrom != "" {
+		if pagesCTE, ok2 := streamDeferred[rankedFrom]; ok2 && pagesCTE != nil && pagesCTE.Name != srcCTE.Name {
+			mat, handled, err := tryEvalRunningSumWindowSpill(ec, stmt, pagesCTE, srcCTE)
+			if err != nil {
+				return nil, true, err
+			}
+			if handled {
+				delete(streamDeferred, srcCTE.Name)
+				delete(streamDeferred, pagesCTE.Name)
+				return mat, true, nil
+			}
+			return nil, false, nil
+		}
+	}
+
+	// Shape B: pages -> main (no intermediate `ranked` CTE)
+	mat, handled, err := tryEvalRunningSumWindowSpill(ec, stmt, srcCTE, nil)
+	if err != nil {
+		return nil, true, err
+	}
+	if handled {
+		delete(streamDeferred, srcCTE.Name)
+		return mat, true, nil
+	}
+	return nil, false, nil
+}
+
+func materializeOneDeferredCTE(
+	ec *extendedExecCtx,
+	stmt *SelectStmt,
+	outer *outerScope,
+	zeroRowMode bool,
+	cte *CTEDef,
+	cteIdx int,
+) error {
+	var cteHint *rowNumberTopKHint
+	if !zeroRowMode && cteIdx >= 0 {
+		if h, ok := matchSingleRowNumberCTE(stmt, cteIdx, ec.params); ok {
+			cteHint = h
+		}
+	}
+	mat, err := ec.evalSelectWithModeHint(cte.Query, outer, zeroRowMode, cteHint)
+	if err != nil {
+		return err
+	}
+	if len(cte.Columns) > 0 {
+		if len(cte.Columns) != len(mat.columns) {
+			return fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
+		}
+		renamed := newMemTable(cte.Columns)
+		renamed.inheritColumnMetadata(mat)
+		renamed.rows = mat.rows
+		mat = renamed
+	} else {
+		mat = normalizeDerivedMemTable(mat, cte.Query)
+	}
+	ec.ctes[cte.Name] = mat
+	return nil
+}
+
+func materializeDeferredCTEsForQuery(
+	ec *extendedExecCtx,
+	stmt *SelectStmt,
+	outer *outerScope,
+	zeroRowMode bool,
+	queryStmt *SelectStmt,
+	deferred map[string]*CTEDef,
+) error {
+	if len(deferred) == 0 || queryStmt == nil {
+		return nil
+	}
+	for i, cte := range stmt.With {
+		if cte == nil {
+			continue
+		}
+		if _, isDef := deferred[cte.Name]; !isDef {
+			continue
+		}
+		if countExactCTERefsInSelect(queryStmt, cte.Name) == 0 {
+			continue
+		}
+		delete(deferred, cte.Name)
+		// Recursively materialize any earlier deferred CTEs referenced by cte.Query.
+		if err := materializeDeferredCTEsForQuery(ec, stmt, outer, zeroRowMode, cte.Query, deferred); err != nil {
+			return err
+		}
+		if err := materializeOneDeferredCTE(ec, stmt, outer, zeroRowMode, cte, i); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func materializeRemainingDeferredCTEs(
+	ec *extendedExecCtx,
+	stmt *SelectStmt,
+	outer *outerScope,
+	zeroRowMode bool,
+	deferred map[string]*CTEDef,
+) error {
+	if len(deferred) == 0 {
+		return nil
+	}
+	for i, cte := range stmt.With {
+		if cte == nil {
+			continue
+		}
+		if _, isDef := deferred[cte.Name]; !isDef {
+			continue
+		}
+		delete(deferred, cte.Name)
+		if err := materializeOneDeferredCTE(ec, stmt, outer, zeroRowMode, cte, i); err != nil {
+			return err
+		}
+	}
+	return nil
 }

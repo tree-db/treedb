@@ -919,6 +919,14 @@ func (ec *extendedExecCtx) cb1b5WithBoundFrom(stmt *SelectStmt, tbl *memTable, n
 	}
 }
 
+func (ec *extendedExecCtx) cb1b5IsBoundFrom(stmt *SelectStmt) bool {
+	if ec == nil || ec.ctx == nil || stmt == nil {
+		return false
+	}
+	b, ok := ec.ctx.Value(cb1b5BoundFromCtxKey{}).(*cb1b5BoundFrom)
+	return ok && b != nil && b.stmt == stmt && b.tbl != nil
+}
+
 func (ec *extendedExecCtx) cb1b5LookupBoundFrom(stmt *SelectStmt, alias string) (*memTable, bool) {
 	if ec == nil || ec.ctx == nil || stmt == nil {
 		return nil, false

@@ -2093,7 +2093,7 @@ func isFatalNativeScalarSubqueryErr(err error) bool {
 // already-resolved WHERE/SELECT/HAVING clauses so evalSelectWithMode does not
 // re-evaluate inner subqueries.
 func (ec *extendedExecCtx) tryExecNativeDecorrelatedWhere(stmt *SelectStmt, outer *outerScope) (*memTable, Expr, []SelectItem, Expr, bool, error) {
-	if outer != nil || stmt == nil || ec.loadTable != nil {
+	if outer != nil || stmt == nil || ec.loadTable != nil || ec.cb1b5IsBoundFrom(stmt) {
 		return nil, nil, nil, nil, false, nil
 	}
 	if stmt.From.Name == "" && stmt.From.Subquery != nil && outer == nil && stmt.Join == nil && len(stmt.ExtraJoins) == 0 && stmt.Unnest == nil && stmt.Where != nil {
@@ -3214,7 +3214,7 @@ func (ec *extendedExecCtx) cb1b5ExtractMemTableCandidateDomain(
 // CRITICAL: Never returns ErrUnsupportedSQL when declining — returns handled=false
 // so the existing decorrelator runs cleanly.
 func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, outer *outerScope) (*memTable, bool, error) {
-	if outer != nil || stmt == nil || stmt.Where == nil {
+	if outer != nil || stmt == nil || stmt.Where == nil || ec.cb1b5IsBoundFrom(stmt) {
 		return nil, false, nil
 	}
 	if stmt.Join != nil || len(stmt.ExtraJoins) > 0 || stmt.Unnest != nil || len(stmt.From.ColumnAliases) > 0 {

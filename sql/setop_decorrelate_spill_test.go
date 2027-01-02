@@ -1139,5 +1139,34 @@ func TestDecorrelate_OuterFilterPushdown_RegionAgg_AndQuerySpillSemiJoin_Q027_Q0
 		}
 	})
 
+	// --- Two correlated EXISTS conjuncts on a CTE must not drop the first filter ---
+	t.Run("cte_two_exists_conjuncts_preserves_bound_source", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE cb1b5_outer2 (id BIGINT)`); err != nil {
+			t.Fatalf("create cb1b5_outer2: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cb1b5_outer2 (id) VALUES (1), (2)`); err != nil {
+			t.Fatalf("insert cb1b5_outer2: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE cb1b5_in_a (k BIGINT)`); err != nil {
+			t.Fatalf("create cb1b5_in_a: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cb1b5_in_a (k) VALUES (1)`); err != nil {
+			t.Fatalf("insert cb1b5_in_a: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE cb1b5_in_b (k BIGINT)`); err != nil {
+			t.Fatalf("create cb1b5_in_b: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cb1b5_in_b (k) VALUES (2)`); err != nil {
+			t.Fatalf("insert cb1b5_in_b: %v", err)
+		}
+		got := cb1b5ReadAllRows(t, db, `WITH c AS (SELECT id FROM cb1b5_outer2)
+			SELECT c.id FROM c
+			WHERE EXISTS (SELECT 1 FROM cb1b5_in_a a WHERE a.k = c.id)
+			  AND EXISTS (SELECT 1 FROM cb1b5_in_b b WHERE b.k = c.id)`)
+		if len(got) != 0 {
+			t.Fatalf("expected 0 rows for disjoint dual EXISTS on CTE, got %v", got)
+		}
+	})
+
 	cb1b5AssertNoLeakedSpillDirs(t)
 }

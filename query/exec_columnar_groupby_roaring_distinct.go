@@ -218,6 +218,20 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 		return roaringCountDistinctPlan{}, false
 	}
 
+	hasUint64Col := false
+	for slot := 0; slot < len(cp.columnarFields); slot++ {
+		cf, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[slot])
+		if !ok && slot < len(cp.projectedFields) {
+			cf, ok = cachedLayout.FieldByNameOrPath(cp.projectedFields[slot])
+		}
+		if !ok || cf.Owner != collections.TypedStorageOwnerColumnPart {
+			return roaringCountDistinctPlan{}, false
+		}
+		if cf.ValueType == collections.ColumnStoreValueUint64 {
+			hasUint64Col = true
+		}
+	}
+
 	for _, slot := range keySlots {
 		kf, ok := cachedLayout.FieldByNameOrPath(cp.columnarFields[slot])
 		if !ok && slot < len(cp.projectedFields) {
@@ -375,11 +389,12 @@ func (cp *CompiledPlan) compileRoaringCountDistinctPlan() (roaringCountDistinctP
 	}
 
 	// Under MaxScanDocs > 0, decline plans that can bail out mid-scan (speculative
-	// dynamic-span 64-bit integer columns, fallible float SUM/AVG overflow/NaN
-	// guards, or non-SQL null semantics) so fallback never rescans rows against
-	// the caller's scan-doc budget.
+	// dynamic-span 64-bit integer columns, uint64 filter/key/agg columns whose values
+	// > math.MaxInt64 fail signed projected-column decoding, fallible float SUM/AVG
+	// overflow/NaN guards, or non-SQL null semantics) so fallback never rescans rows
+	// against the caller's scan-doc budget.
 	if cp.opts.MaxScanDocs > 0 {
-		if hasFloatSumAvg || cp.opts.NullSemantics != NullSemanticsSQL {
+		if hasFloatSumAvg || hasUint64Col || cp.opts.NullSemantics != NullSemanticsSQL {
 			return roaringCountDistinctPlan{}, false
 		}
 		for i := range plan.distinctCols {
@@ -445,6 +460,30 @@ func (s *roaringGlobalDictShard) approxBytes() int64 {
 		int64(cap(s.spans))*8 +
 		int64(cap(s.ids))*4 +
 		int64(cap(s.arena))
+}
+
+func (s *roaringGlobalDictShard) projectedBytesAfterInsertLocked(addLen int) int64 {
+	tagsLen := int64(len(s.tags))
+	if len(s.hashes) >= s.limit {
+		tagsLen = max(tagsLen*2, 64)
+	}
+	hashesCap := int64(cap(s.hashes))
+	if len(s.hashes)+1 > cap(s.hashes) {
+		hashesCap = max(hashesCap*2, max(int64(len(s.hashes)+1), 8))
+	}
+	spansCap := int64(cap(s.spans))
+	if len(s.spans)+1 > cap(s.spans) {
+		spansCap = max(spansCap*2, max(int64(len(s.spans)+1), 8))
+	}
+	idsCap := int64(cap(s.ids))
+	if len(s.ids)+1 > cap(s.ids) {
+		idsCap = max(idsCap*2, max(int64(len(s.ids)+1), 8))
+	}
+	arenaCap := int64(cap(s.arena))
+	if addLen > 0 && len(s.arena)+addLen > cap(s.arena) {
+		arenaCap = max(arenaCap*2, max(int64(len(s.arena)+addLen), 64))
+	}
+	return tagsLen*5 + hashesCap*8 + spansCap*8 + idsCap*4 + arenaCap
 }
 
 func (s *roaringGlobalDictShard) initLocked() {
@@ -518,8 +557,21 @@ func (u *roaringGlobalDictUnifier) resolveWithHash(
 				sh.mu.Unlock()
 				return 0, false, nil
 			}
+			var reserved int64
+			if proj := sh.projectedBytesAfterInsertLocked(len(b)); proj > sh.accounted {
+				reserved = proj - sh.accounted
+				if !pairHashChargeMem(usedMem, peakMem, maxMem, reserved) {
+					sh.mu.Unlock()
+					return 0, false, ErrMemoryLimitExceeded
+				}
+				sh.accounted = proj
+			}
 			rawID := u.nextID.Add(1) - 1
 			if rawID >= uint64(roaringDictUnresolved) {
+				if reserved > 0 && usedMem != nil {
+					usedMem.Add(-reserved)
+					sh.accounted -= reserved
+				}
 				sh.mu.Unlock()
 				return 0, false, nil
 			}
@@ -542,13 +594,20 @@ func (u *roaringGlobalDictUnifier) resolveWithHash(
 			sh.spans = append(spans, uint64(off)|(uint64(blen)<<32))
 			uid := uint32(rawID)
 			sh.ids = append(sh.ids, uid)
-			if nb := sh.approxBytes(); nb > sh.accounted {
-				delta := nb - sh.accounted
-				if !pairHashChargeMem(usedMem, peakMem, maxMem, delta) {
-					sh.mu.Unlock()
-					return 0, false, ErrMemoryLimitExceeded
+			actual := sh.approxBytes()
+			if diff := actual - sh.accounted; diff != 0 {
+				if usedMem != nil {
+					cur := usedMem.Add(diff)
+					if diff > 0 && peakMem != nil {
+						updateAtomicMax(peakMem, cur)
+					}
+					if maxMem > 0 && cur > maxMem {
+						sh.accounted = actual
+						sh.mu.Unlock()
+						return 0, false, ErrMemoryLimitExceeded
+					}
 				}
-				sh.accounted = nb
+				sh.accounted = actual
 			}
 			sh.mu.Unlock()
 			return uid, true, nil
@@ -1446,10 +1505,11 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 		nullIntStrArena  []byte
 
 		// Mode 2/3 (string or multi-column group key):
-		keys         *bytesKeyTypedGroupTable
-		keysBytes    int64
-		keyCodeCache roaringKeyCodeCache
-		multiKeyBuf  []byte
+		keys             *bytesKeyTypedGroupTable
+		keysBytes        int64
+		keyCodeCache     roaringKeyCodeCache
+		multiKeyBuf      []byte
+		multiKeyBufBytes int64
 
 		// Flat per-group distinct accumulators: group gid owns colAccums[gid*numDist : (gid+1)*numDist].
 		colAccums     []roaringColAccum
@@ -1522,6 +1582,11 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 			}
 			releaseBytesKeyTypedGroupTable(ws.keys)
 			ws.keys = nil
+		}
+		if ws.multiKeyBufBytes > 0 {
+			usedMem.Add(-ws.multiKeyBufBytes)
+			ws.multiKeyBufBytes = 0
+			ws.multiKeyBuf = nil
 		}
 		if ws.selRows != nil {
 			releaseSelRowsSlab(ws.selRows)
@@ -2054,14 +2119,12 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 					gid = lastIntGID
 				} else {
 					var inserted bool
-					gid, inserted = ws.intTable.findOrInsert(k)
+					var ierr error
+					gid, inserted, ierr = ws.intTable.findOrInsertCharged(k, &ws.intTableBytes, maxMem, &usedMem, &peakMem)
+					if ierr != nil {
+						return ierr
+					}
 					if inserted {
-						if nb := ws.intTable.approxBytes(); nb > ws.intTableBytes {
-							if !pairHashChargeMem(&usedMem, &peakMem, maxMem, nb-ws.intTableBytes) {
-								return ErrMemoryLimitExceeded
-							}
-							ws.intTableBytes = nb
-						}
 						if err := ensureGroupAccums(ws, gid); err != nil {
 							return err
 						}
@@ -2088,7 +2151,11 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 				var inserted bool
 				if isSingleStrKey {
 					if keyNullable0 && columnarRowIsNullOrMissing(keyCol0, r) {
-						gid, inserted = ws.keys.findOrInsertNull()
+						var kerr error
+						gid, inserted, kerr = ws.keys.findOrInsertNullCharged(&ws.keysBytes, maxMem, &usedMem, &peakMem)
+						if kerr != nil {
+							return kerr
+						}
 					} else if useKeyDictCache {
 						var code int
 						if keyCodesU32 != nil {
@@ -2102,7 +2169,11 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 							}
 						}
 						if code < 0 || code >= keyDictLen {
-							gid, inserted = ws.keys.findOrInsertNull()
+							var kerr error
+							gid, inserted, kerr = ws.keys.findOrInsertNullCharged(&ws.keysBytes, maxMem, &usedMem, &peakMem)
+							if kerr != nil {
+								return kerr
+							}
 						} else if cached := keyCodeMap[code]; cached >= 0 {
 							gid = int(cached)
 						} else {
@@ -2114,7 +2185,11 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 								kh = xxh3.Hash(b)
 							}
 							var fits bool
-							gid, inserted, fits = ws.keys.findOrInsertBytes(b, kh)
+							var kerr error
+							gid, inserted, fits, kerr = ws.keys.findOrInsertBytesCharged(b, kh, &ws.keysBytes, maxMem, &usedMem, &peakMem)
+							if kerr != nil {
+								return kerr
+							}
 							if !fits {
 								fallbackHit.Store(true)
 								return errUnnestEarlyStop
@@ -2124,10 +2199,18 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 					} else {
 						b, ok := readColumnStringBytes(keyCol0, r)
 						if !ok {
-							gid, inserted = ws.keys.findOrInsertNull()
+							var kerr error
+							gid, inserted, kerr = ws.keys.findOrInsertNullCharged(&ws.keysBytes, maxMem, &usedMem, &peakMem)
+							if kerr != nil {
+								return kerr
+							}
 						} else {
 							var fits bool
-							gid, inserted, fits = ws.keys.findOrInsertBytes(b, xxh3.Hash(b))
+							var kerr error
+							gid, inserted, fits, kerr = ws.keys.findOrInsertBytesCharged(b, xxh3.Hash(b), &ws.keysBytes, maxMem, &usedMem, &peakMem)
+							if kerr != nil {
+								return kerr
+							}
 							if !fits {
 								fallbackHit.Store(true)
 								return errUnnestEarlyStop
@@ -2135,14 +2218,40 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 						}
 					}
 				} else {
-					var ok bool
+					needLen, ok := encodedMultiKeyRowLen(batch, p.keySlots, lockedKeyKinds, r)
+					if !ok {
+						fallbackHit.Store(true)
+						return errUnnestEarlyStop
+					}
+					if needLen > cap(ws.multiKeyBuf) {
+						newCap := max(cap(ws.multiKeyBuf)*2, max(needLen, 64))
+						if maxMem > 0 && newCap > needLen {
+							avail := maxMem - usedMem.Load() + ws.multiKeyBufBytes
+							if avail >= int64(needLen) && avail < int64(newCap) {
+								newCap = int(avail)
+							}
+						}
+						delta := int64(newCap) - ws.multiKeyBufBytes
+						if !pairHashChargeMem(&usedMem, &peakMem, maxMem, delta) {
+							return ErrMemoryLimitExceeded
+						}
+						ws.multiKeyBuf = make([]byte, 0, newCap)
+						ws.multiKeyBufBytes = int64(cap(ws.multiKeyBuf))
+						if actualDelta := ws.multiKeyBufBytes - (int64(newCap) - delta); actualDelta != delta {
+							usedMem.Add(actualDelta - delta)
+						}
+					}
 					ws.multiKeyBuf, ok = encodeMultiKeyRow(ws.multiKeyBuf, batch, p.keySlots, lockedKeyKinds, r)
 					if !ok {
 						fallbackHit.Store(true)
 						return errUnnestEarlyStop
 					}
 					var fits bool
-					gid, inserted, fits = ws.keys.findOrInsertBytes(ws.multiKeyBuf, xxh3.Hash(ws.multiKeyBuf))
+					var kerr error
+					gid, inserted, fits, kerr = ws.keys.findOrInsertBytesCharged(ws.multiKeyBuf, xxh3.Hash(ws.multiKeyBuf), &ws.keysBytes, maxMem, &usedMem, &peakMem)
+					if kerr != nil {
+						return kerr
+					}
 					if !fits {
 						fallbackHit.Store(true)
 						return errUnnestEarlyStop
@@ -2150,12 +2259,6 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 				}
 
 				if inserted {
-					if nb := ws.keys.approxBytes(); nb > ws.keysBytes {
-						if !pairHashChargeMem(&usedMem, &peakMem, maxMem, nb-ws.keysBytes) {
-							return ErrMemoryLimitExceeded
-						}
-						ws.keysBytes = nb
-					}
 					if err := ensureGroupAccums(ws, gid); err != nil {
 						return err
 					}
@@ -2427,6 +2530,12 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 	case int64SingleMode && len(activeWorkers) == 1:
 		wi := activeWorkers[0]
 		ws := workerStates[wi]
+		if numSib > 0 {
+			if !validateAdoptedRoaringSibAggs(ws.intTable.aggs, len(ws.intTable.keys), p.siblingAggs, lockedSibKinds) ||
+				(ws.hasNullIntKey && !validateAdoptedRoaringSibAggs(ws.nullIntSibAggs, 1, p.siblingAggs, lockedSibKinds)) {
+				return nil, false, nil
+			}
+		}
 		globalIntTbl = ws.intTable
 		globalIntTblMem = ws.intTableBytes
 		ws.intTable = nil
@@ -2511,14 +2620,9 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 			lMap := allLocalMaps[mapCursor : mapCursor+nLocal]
 			mapCursor += nLocal
 			for li, k := range ws.intTable.keys {
-				gid, inserted := globalIntTbl.findOrInsert(k)
-				if inserted {
-					if nb := globalIntTbl.approxBytes(); nb > globalIntTblMem {
-						if !pairHashChargeMem(&usedMem, &peakMem, maxMem, nb-globalIntTblMem) {
-							return nil, true, ErrMemoryLimitExceeded
-						}
-						globalIntTblMem = nb
-					}
+				gid, _, kerr := globalIntTbl.findOrInsertCharged(k, &globalIntTblMem, maxMem, &usedMem, &peakMem)
+				if kerr != nil {
+					return nil, true, kerr
 				}
 				lMap[li] = int32(gid)
 				if numSib > 0 {
@@ -2632,6 +2736,9 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 	case len(activeWorkers) == 1:
 		wi := activeWorkers[0]
 		ws := workerStates[wi]
+		if numSib > 0 && !validateAdoptedRoaringSibAggs(ws.keys.aggs, len(ws.keys.keyHashes), p.siblingAggs, lockedSibKinds) {
+			return nil, false, nil
+		}
 		globalBytesTbl = ws.keys
 		globalBytesMem = ws.keysBytes
 		ws.keys = nil
@@ -2703,22 +2810,21 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 			for li := 0; li < nLocal; li++ {
 				kb, isNull := wt.keyBytes(li)
 				var gid int
-				var inserted bool
 				if isNull {
-					gid, inserted = globalBytesTbl.findOrInsertNull()
+					var kerr error
+					gid, _, kerr = globalBytesTbl.findOrInsertNullCharged(&globalBytesMem, maxMem, &usedMem, &peakMem)
+					if kerr != nil {
+						return nil, true, kerr
+					}
 				} else {
 					var fits bool
-					gid, inserted, fits = globalBytesTbl.findOrInsertBytes(kb, wt.keyHashes[li])
+					var kerr error
+					gid, _, fits, kerr = globalBytesTbl.findOrInsertBytesCharged(kb, wt.keyHashes[li], &globalBytesMem, maxMem, &usedMem, &peakMem)
+					if kerr != nil {
+						return nil, true, kerr
+					}
 					if !fits {
 						return nil, false, nil
-					}
-				}
-				if inserted {
-					if nb := globalBytesTbl.approxBytes(); nb > globalBytesMem {
-						if !pairHashChargeMem(&usedMem, &peakMem, maxMem, nb-globalBytesMem) {
-							return nil, true, ErrMemoryLimitExceeded
-						}
-						globalBytesMem = nb
 					}
 				}
 				lMap[li] = int32(gid)
@@ -3036,30 +3142,8 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 		}
 	}
 
-	finalizeMaxMem := maxMem
-	if maxMem > 0 {
-		rem := maxMem - usedMem.Load()
-		if rem <= 0 {
-			return nil, true, ErrMemoryLimitExceeded
-		}
-		finalizeMaxMem = rem
-		if !cp.canStreamGroupRows() {
-			outGroups := totalGroups
-			if !cp.plan.Distinct && cp.plan.Limit > 0 {
-				off := max(cp.plan.Offset, 0)
-				if len(cp.orderBy) == 0 && cp.havingExpr == nil && off < totalGroups && cp.plan.Limit < totalGroups-off {
-					outGroups = cp.plan.Limit
-				} else if len(cp.orderBy) > 0 && off < totalGroups/4 && cp.plan.Limit < totalGroups/4-off {
-					outGroups = min(cp.plan.Limit, totalGroups-off)
-				}
-			}
-			minOutBytes := int64(outGroups) * (int64(unsafe.Sizeof([]Value{})) + int64(tupleCols)*int64(unsafe.Sizeof(Value{})))
-			if !pairHashChargeMem(&usedMem, &peakMem, maxMem, minOutBytes) {
-				return nil, true, ErrMemoryLimitExceeded
-			}
-			defer usedMem.Add(-minOutBytes)
-			finalizeMaxMem = max(maxMem-usedMem.Load(), 1)
-		}
+	if maxMem > 0 && maxMem-usedMem.Load() <= 0 {
+		return nil, true, ErrMemoryLimitExceeded
 	}
 
 	roaringCountDistinctExecHits.Add(1)
@@ -3071,21 +3155,562 @@ func (cp *CompiledPlan) execColumnarRoaringCountDistinct(
 	stats.GroupsCreated = int64(totalGroups)
 	stats.MemoryBytesUsed = peakMem.Load()
 
-	rows, ferr := cp.finalizeTypedDistinctGroups(
+	rows, ferr := cp.finalizeRoaringDistinctGroups(
 		ctx,
 		totalGroups,
 		tupleCols,
-		func(idx int, dst []Value) { fillGroup(idx, dst, true) },
-		func(idx int) []Value {
-			row := make([]Value, tupleCols)
-			fillGroup(idx, row, false)
-			return row
-		},
-		finalizeMaxMem,
+		fillGroup,
+		maxMem,
+		&usedMem,
+		&peakMem,
 		stats,
 	)
 	if stats.MemoryBytesUsed < peakMem.Load() {
 		stats.MemoryBytesUsed = peakMem.Load()
 	}
 	return rows, true, ferr
+}
+
+func validateAdoptedRoaringSibAggs(
+	aggs []typedAggAccum,
+	numGroups int,
+	specs []distinctSiblingAggSpec,
+	kinds []siblingAggKind,
+) bool {
+	numSib := len(specs)
+	if numSib == 0 || numGroups == 0 {
+		return true
+	}
+	for si, sp := range specs {
+		if kinds[si] != sibKindFloat64 || (sp.op != AggSum && sp.op != AggAvg) {
+			continue
+		}
+		for g := 0; g < numGroups; g++ {
+			acc := &aggs[g*numSib+si]
+			if acc.count > 0 && !checkFloatTypedAggSafe(acc, 0, false) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func roaringBorrowedPayloadBytes(vals []Value) int64 {
+	var extra int64
+	for i := range vals {
+		if (vals[i].Kind == KindString || vals[i].Kind == KindBytes) && len(vals[i].Bytes) > 0 {
+			extra += int64(len(vals[i].Bytes))
+		}
+	}
+	return extra
+}
+
+func (cp *CompiledPlan) finalizeRoaringDistinctGroups(
+	ctx context.Context,
+	totalGroups int,
+	tupleCols int,
+	fillGroup func(idx int, dst []Value, borrowed bool),
+	maxMem int64,
+	usedMem, peakMem *atomic.Int64,
+	stats *ExecutionStats,
+) ([]Row, error) {
+	if totalGroups == 0 {
+		return nil, nil
+	}
+	fillBorrowed := func(idx int, dst []Value) { fillGroup(idx, dst, true) }
+	materializeOwned := func(idx int) []Value {
+		row := make([]Value, tupleCols)
+		fillGroup(idx, row, false)
+		return row
+	}
+	if cp.canStreamGroupRows() {
+		rem := maxMem
+		if maxMem > 0 {
+			rem = max(maxMem-usedMem.Load(), 1)
+		}
+		return cp.streamGroupedEntriesToSink(ctx, totalGroups, tupleCols, fillBorrowed, materializeOwned, rem, stats)
+	}
+
+	var matHeld int64
+	defer func() {
+		if matHeld > 0 {
+			usedMem.Add(-matHeld)
+			matHeld = 0
+		}
+	}()
+	chargeMat := func(delta int64) error {
+		if delta <= 0 {
+			return nil
+		}
+		if !pairHashChargeMem(usedMem, peakMem, maxMem, delta) {
+			return ErrMemoryLimitExceeded
+		}
+		matHeld += delta
+		return nil
+	}
+
+	tupScratch := make([]Value, tupleCols)
+	tupleFixedBytes := int64(tupleCols) * int64(unsafe.Sizeof(Value{}))
+	materializeCharged := func(idx int, borrowedReady bool) ([]Value, error) {
+		if !borrowedReady {
+			fillGroup(idx, tupScratch, true)
+		}
+		need := tupleFixedBytes + roaringBorrowedPayloadBytes(tupScratch)
+		if err := chargeMat(need); err != nil {
+			return nil, err
+		}
+		return materializeOwned(idx), nil
+	}
+
+	emitCharged := func(filtered [][]Value) ([]Row, error) {
+		if len(filtered) == 0 {
+			return nil, nil
+		}
+		var emitHeld int64
+		defer func() {
+			if emitHeld > 0 {
+				usedMem.Add(-emitHeld)
+				emitHeld = 0
+			}
+		}()
+		chargeEmit := func(delta int64) error {
+			if delta <= 0 {
+				return nil
+			}
+			if !pairHashChargeMem(usedMem, peakMem, maxMem, delta) {
+				return ErrMemoryLimitExceeded
+			}
+			emitHeld += delta
+			return nil
+		}
+
+		remScratch := maxMem
+		if maxMem > 0 {
+			remScratch = max(maxMem-usedMem.Load(), 1)
+		}
+		scratch := AcquireExecutorScratch(remScratch)
+		defer scratch.Release()
+
+		if err := chargeEmit(int64(len(filtered)) * int64(unsafe.Sizeof(Row{}))); err != nil {
+			return nil, err
+		}
+		rows := make([]Row, 0, len(filtered))
+
+		var distinctSeen map[uint64][][]Value
+		if cp.plan.Distinct {
+			distinctSeen = make(map[uint64][][]Value, min(len(filtered), 256))
+		}
+		for i, tup := range filtered {
+			if i&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			var vals []Value
+			if len(cp.postProject) > 0 {
+				if err := chargeEmit(int64(len(cp.postProject)) * int64(unsafe.Sizeof(Value{}))); err != nil {
+					return nil, err
+				}
+				vals = make([]Value, len(cp.postProject))
+				for pi, pp := range cp.postProject {
+					v, err := pp.expr.Eval(tup, RowMeta{}, &scratch.RowArena, cp.opts.NullSemantics)
+					if err != nil {
+						scratch.RowArena.Reset()
+						return nil, err
+					}
+					extra := max(ValueApproxBytes(v)-int64(unsafe.Sizeof(Value{})), 0)
+					if err := chargeEmit(extra); err != nil {
+						scratch.RowArena.Reset()
+						return nil, err
+					}
+					vals[pi] = CloneValueOwned(v)
+					scratch.RowArena.Reset()
+				}
+			} else {
+				// Unprojected output reuses tup directly (already accounted in matHeld).
+				vals = tup
+			}
+			if cp.plan.Distinct {
+				h := HashValueTuple(vals)
+				dup := false
+				for _, prev := range distinctSeen[h] {
+					if len(prev) == len(vals) {
+						same := true
+						for vi := range vals {
+							if !ValuesEqualForGroup(prev[vi], vals[vi], cp.opts.NullSemantics) {
+								same = false
+								break
+							}
+						}
+						if same {
+							dup = true
+							break
+						}
+					}
+				}
+				if dup {
+					continue
+				}
+				if err := chargeEmit(int64(unsafe.Sizeof([]Value{})) + 32); err != nil {
+					return nil, err
+				}
+				distinctSeen[h] = append(distinctSeen[h], vals)
+			}
+			rows = append(rows, Row{
+				Columns: cp.outputCols,
+				Values:  vals,
+			})
+		}
+		if cp.plan.Distinct {
+			if cp.plan.Offset > 0 {
+				if cp.plan.Offset >= len(rows) {
+					return nil, nil
+				}
+				rows = rows[cp.plan.Offset:]
+			}
+			if cp.plan.Limit > 0 && len(rows) > cp.plan.Limit {
+				rows = rows[:cp.plan.Limit]
+			}
+		}
+		return rows, nil
+	}
+
+	if !cp.plan.Distinct && cp.plan.Limit > 0 {
+		offset := max(cp.plan.Offset, 0)
+		if cp.havingExpr == nil && offset >= totalGroups {
+			return nil, nil
+		}
+		keep := totalGroups
+		if offset < totalGroups && cp.plan.Limit < totalGroups-offset {
+			keep = offset + cp.plan.Limit
+		}
+
+		// Fast path A: no ORDER BY, no HAVING, LIMIT < totalGroups.
+		if len(cp.orderBy) == 0 && cp.havingExpr == nil && keep < totalGroups {
+			outCount := keep - offset
+			if err := chargeMat(int64(outCount) * int64(unsafe.Sizeof([]Value{}))); err != nil {
+				return nil, err
+			}
+			selected := make([][]Value, 0, outCount)
+			for i := offset; i < keep; i++ {
+				row, err := materializeCharged(i, false)
+				if err != nil {
+					return nil, err
+				}
+				selected = append(selected, row)
+			}
+			return emitCharged(selected)
+		}
+
+		// Fast path B: ORDER BY + LIMIT where keep < totalGroups/4.
+		if len(cp.orderBy) > 0 && keep > 0 && keep < totalGroups/4 {
+			var heapHeld int64
+			defer func() {
+				if heapHeld > 0 {
+					usedMem.Add(-heapHeld)
+					heapHeld = 0
+				}
+			}()
+			chargeHeap := func(delta int64) error {
+				if delta == 0 {
+					return nil
+				}
+				if delta > 0 {
+					if !pairHashChargeMem(usedMem, peakMem, maxMem, delta) {
+						return ErrMemoryLimitExceeded
+					}
+				} else {
+					usedMem.Add(delta)
+				}
+				heapHeld += delta
+				return nil
+			}
+			if err := chargeHeap(int64(keep) * int64(unsafe.Sizeof(topKGroupEntry{}))); err != nil {
+				return nil, err
+			}
+
+			remScratch := maxMem
+			if maxMem > 0 {
+				remScratch = max(maxMem-usedMem.Load(), 1)
+			}
+			scratch := AcquireExecutorScratch(remScratch)
+			defer scratch.Release()
+
+			keyScratch := make([]Value, len(cp.orderBy))
+			h := make([]topKGroupEntry, 0, keep)
+			worse := func(i, j int) bool {
+				return cp.compareTopKGroup(h[i].keys, h[i].entryIdx, h[j].keys, h[j].entryIdx) > 0
+			}
+			siftUp := func(i int) {
+				for i > 0 {
+					p := (i - 1) / 2
+					if !worse(i, p) {
+						break
+					}
+					h[i], h[p] = h[p], h[i]
+					i = p
+				}
+			}
+			siftDown := func(i int) {
+				hn := len(h)
+				for {
+					l := 2*i + 1
+					if l >= hn {
+						break
+					}
+					best := l
+					if r := l + 1; r < hn && worse(r, l) {
+						best = r
+					}
+					if !worse(best, i) {
+						break
+					}
+					h[i], h[best] = h[best], h[i]
+					i = best
+				}
+			}
+
+			for i := 0; i < totalGroups; i++ {
+				if i&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				fillBorrowed(i, tupScratch)
+				if cp.havingExpr != nil {
+					ok, err := cp.havingExpr.EvalBool(tupScratch, RowMeta{}, &scratch.RowArena, cp.opts.NullSemantics)
+					if err != nil {
+						return nil, err
+					}
+					scratch.RowArena.Reset()
+					if !ok {
+						continue
+					}
+				}
+				for oi, ob := range cp.orderBy {
+					v, err := ob.expr.Eval(tupScratch, RowMeta{}, &scratch.RowArena, cp.opts.NullSemantics)
+					if err != nil {
+						return nil, err
+					}
+					keyScratch[oi] = v
+				}
+				if len(h) < keep {
+					var entryBytes int64
+					for oi := range keyScratch {
+						entryBytes += ValueApproxBytes(keyScratch[oi])
+					}
+					if err := chargeHeap(entryBytes); err != nil {
+						scratch.RowArena.Reset()
+						return nil, err
+					}
+					owned := make([]Value, len(cp.orderBy))
+					for oi := range owned {
+						owned[oi] = CloneValueOwned(keyScratch[oi])
+					}
+					scratch.RowArena.Reset()
+					h = append(h, topKGroupEntry{entryIdx: i, keys: owned})
+					siftUp(len(h) - 1)
+					continue
+				}
+				if cp.compareTopKGroup(keyScratch, i, h[0].keys, h[0].entryIdx) < 0 {
+					owned := h[0].keys
+					var oldBytes, newBytes int64
+					for oi := range owned {
+						oldBytes += ValueApproxBytes(owned[oi])
+						newBytes += ValueApproxBytes(keyScratch[oi])
+					}
+					if err := chargeHeap(newBytes - oldBytes); err != nil {
+						scratch.RowArena.Reset()
+						return nil, err
+					}
+					for oi := range owned {
+						owned[oi] = CloneValueOwned(keyScratch[oi])
+					}
+					scratch.RowArena.Reset()
+					h[0] = topKGroupEntry{entryIdx: i, keys: owned}
+					siftDown(0)
+				} else {
+					scratch.RowArena.Reset()
+				}
+			}
+
+			slices.SortFunc(h, func(a, b topKGroupEntry) int {
+				return cp.compareTopKGroup(a.keys, a.entryIdx, b.keys, b.entryIdx)
+			})
+			if offset >= len(h) {
+				return nil, nil
+			}
+			win := h[offset:]
+			if len(win) > cp.plan.Limit {
+				win = win[:cp.plan.Limit]
+			}
+			entryIdxs := make([]int, len(win))
+			for i, item := range win {
+				entryIdxs[i] = item.entryIdx
+			}
+			h = nil
+			win = nil
+			if heapHeld > 0 {
+				usedMem.Add(-heapHeld)
+				heapHeld = 0
+			}
+			if err := chargeMat(int64(len(entryIdxs)) * int64(unsafe.Sizeof([]Value{}))); err != nil {
+				return nil, err
+			}
+			selected := make([][]Value, len(entryIdxs))
+			for i, eIdx := range entryIdxs {
+				row, err := materializeCharged(eIdx, false)
+				if err != nil {
+					return nil, err
+				}
+				selected[i] = row
+			}
+			return emitCharged(selected)
+		}
+	}
+
+	// Full materialization branch (with borrowed HAVING pre-filtering).
+	remScratch := maxMem
+	if maxMem > 0 {
+		remScratch = max(maxMem-usedMem.Load(), 1)
+	}
+	scratch := AcquireExecutorScratch(remScratch)
+	defer scratch.Release()
+
+	var filtered [][]Value
+	var sliceCapCharged int64
+	if cp.havingExpr == nil {
+		sliceBytes := int64(totalGroups) * int64(unsafe.Sizeof([]Value{}))
+		if err := chargeMat(sliceBytes); err != nil {
+			return nil, err
+		}
+		sliceCapCharged = sliceBytes
+		filtered = make([][]Value, 0, totalGroups)
+	}
+	for i := 0; i < totalGroups; i++ {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		fillBorrowed(i, tupScratch)
+		if cp.havingExpr != nil {
+			ok, err := cp.havingExpr.EvalBool(tupScratch, RowMeta{}, &scratch.RowArena, cp.opts.NullSemantics)
+			if err != nil {
+				return nil, err
+			}
+			scratch.RowArena.Reset()
+			if !ok {
+				continue
+			}
+			if len(filtered)+1 > cap(filtered) {
+				nextCap := max(cap(filtered)*2, 64)
+				if nextCap > totalGroups {
+					nextCap = totalGroups
+				}
+				nextBytes := int64(nextCap) * int64(unsafe.Sizeof([]Value{}))
+				if err := chargeMat(nextBytes - sliceCapCharged); err != nil {
+					return nil, err
+				}
+				grown := make([][]Value, len(filtered), nextCap)
+				copy(grown, filtered)
+				filtered = grown
+				sliceCapCharged = int64(cap(filtered)) * int64(unsafe.Sizeof([]Value{}))
+			}
+		}
+		row, err := materializeCharged(i, true)
+		if err != nil {
+			return nil, err
+		}
+		filtered = append(filtered, row)
+	}
+
+	if len(cp.orderBy) > 0 && len(filtered) > 1 {
+		var sortHeld int64
+		defer func() {
+			if sortHeld > 0 {
+				usedMem.Add(-sortHeld)
+				sortHeld = 0
+			}
+		}()
+		chargeSort := func(delta int64) error {
+			if delta <= 0 {
+				return nil
+			}
+			if !pairHashChargeMem(usedMem, peakMem, maxMem, delta) {
+				return ErrMemoryLimitExceeded
+			}
+			sortHeld += delta
+			return nil
+		}
+		n := len(filtered)
+		sortOverhead := int64(n) * (int64(unsafe.Sizeof([]Value{}))*2 + int64(unsafe.Sizeof(int(0))) + int64(len(cp.orderBy))*int64(unsafe.Sizeof(Value{})))
+		if err := chargeSort(sortOverhead); err != nil {
+			return nil, err
+		}
+		keys := make([][]Value, n)
+		for i, tup := range filtered {
+			if i&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			k := make([]Value, len(cp.orderBy))
+			for oi, ob := range cp.orderBy {
+				v, err := ob.expr.Eval(tup, RowMeta{}, &scratch.RowArena, cp.opts.NullSemantics)
+				if err != nil {
+					scratch.RowArena.Reset()
+					return nil, err
+				}
+				extra := max(ValueApproxBytes(v)-int64(unsafe.Sizeof(Value{})), 0)
+				if err := chargeSort(extra); err != nil {
+					scratch.RowArena.Reset()
+					return nil, err
+				}
+				k[oi] = CloneValueOwned(v)
+				scratch.RowArena.Reset()
+			}
+			keys[i] = k
+		}
+		idxs := make([]int, n)
+		for i := range idxs {
+			idxs[i] = i
+		}
+		slices.SortStableFunc(idxs, func(a, b int) int {
+			ka, kb := keys[a], keys[b]
+			for oi, ob := range cp.orderBy {
+				c := CompareForSort(ka[oi], kb[oi], cp.opts.NullSemantics, ob.desc, ob.nullsLast)
+				if c != 0 {
+					return c
+				}
+			}
+			return 0
+		})
+		ordered := make([][]Value, n)
+		for i, idx := range idxs {
+			ordered[i] = filtered[idx]
+		}
+		filtered = ordered
+		keys = nil
+		idxs = nil
+		// ordered replaces filtered (same slice size); refund transient keys + idxs + key payloads before emit.
+		if sortHeld > 0 {
+			usedMem.Add(-sortHeld)
+			sortHeld = 0
+		}
+	}
+
+	if !cp.plan.Distinct {
+		if cp.plan.Offset > 0 {
+			if cp.plan.Offset >= len(filtered) {
+				return nil, nil
+			}
+			filtered = filtered[cp.plan.Offset:]
+		}
+		if cp.plan.Limit > 0 && len(filtered) > cp.plan.Limit {
+			filtered = filtered[:cp.plan.Limit]
+		}
+	}
+
+	return emitCharged(filtered)
 }

@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	treedb "treedb.dev"
@@ -825,6 +828,283 @@ func TestRoaringCountDistinct_WarmBytesTableAggStrArenaAndPhase2ParallelMergeErr
 	if roaringCountDistinctExecHits.Load() != hitsBefore {
 		t.Fatalf("expected unsupported sibling agg to bypass Roaring at compile time")
 	}
+
+	// 7. True Roaring bitmap (> 64 ordinals per group per worker) Phase-2 parallel
+	// union tight-budget test + pre-allocation reservation checks (dict strings,
+	// single/composite GROUP BY keys, large string MIN/MAX, single-worker float
+	// SUM/AVG cancellation fallback, uint64 > MaxInt64 under MaxScanDocs, and
+	// tight-budget full ORDER BY / unsorted string finalization).
+	t.Run("roaring_bitmap_union_and_prealloc_reservations", func(t *testing.T) {
+		// Direct unit check on unionSetsChargedTake with > 64-ordinal Roaring bitmaps:
+		// Phase-2 bitmap union must reject tight budgets before allocating union result.
+		var usedU, peakU atomic.Int64
+		s1Vals := make([]uint32, 200)
+		s2Vals := make([]uint32, 200)
+		for i := 0; i < 200; i++ {
+			s1Vals[i] = uint32(i * 2)
+			s2Vals[i] = uint32(i*2 + 1)
+		}
+		set1, mem1, err := buildSortedU32Charged(s1Vals, &usedU, &peakU, 1<<20)
+		if err != nil {
+			t.Fatalf("build set1: %v", err)
+		}
+		set2, mem2, err := buildSortedU32Charged(s2Vals, &usedU, &peakU, 1<<20)
+		if err != nil {
+			t.Fatalf("build set2: %v", err)
+		}
+		// Tight limit equal to current usedU must fail inside unionSetsChargedTake and clean up sets to 0 used bytes.
+		tightLimit := usedU.Load() + 1
+		if _, _, uerr := unionSetsChargedTake(set1, mem1, set2, mem2, &usedU, &peakU, tightLimit); !errors.Is(uerr, ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded during >64-ordinal Roaring bitmap union, got %v", uerr)
+		}
+		if usedU.Load() != 0 {
+			t.Fatalf("expected leaked union bytes == 0 after union OOM, got %d", usedU.Load())
+		}
+
+		// End-to-end >64-ordinal multi-part Roaring bitmap union + tight finalization tests.
+		const r2ColName = "test_roaring_r2_reservations"
+		r2Cols := []collections.ColumnStoreColumn{
+			{Name: "IntKey", Path: "IntKey", ValueType: collections.ColumnStoreValueInt64, Nullable: true, Owner: collections.TypedStorageOwnerColumnPart},
+			{Name: "StrKey", Path: "StrKey", ValueType: collections.ColumnStoreValueString, Dictionary: false, Nullable: true, Owner: collections.TypedStorageOwnerColumnPart},
+			{Name: "CodeA", Path: "CodeA", ValueType: collections.ColumnStoreValueUint16, Owner: collections.TypedStorageOwnerColumnPart},
+			{Name: "CodeB", Path: "CodeB", ValueType: collections.ColumnStoreValueUint16, Owner: collections.TypedStorageOwnerColumnPart},
+			{Name: "DistStr", Path: "DistStr", ValueType: collections.ColumnStoreValueString, Dictionary: false, Owner: collections.TypedStorageOwnerColumnPart},
+			{Name: "BigSibStr", Path: "BigSibStr", ValueType: collections.ColumnStoreValueString, Dictionary: false, Owner: collections.TypedStorageOwnerColumnPart},
+			{Name: "FltCancel", Path: "FltCancel", ValueType: collections.ColumnStoreValueDouble, Owner: collections.TypedStorageOwnerColumnPart},
+			{Name: "BigU64", Path: "BigU64", ValueType: collections.ColumnStoreValueUint64, Owner: collections.TypedStorageOwnerColumnPart},
+		}
+		r2Mgr, r2Col, r2Cleanup := openRoaringDistinctTestCollection(t, r2ColName, r2Cols)
+		defer r2Cleanup()
+
+		bigPad := strings.Repeat("Z", 12<<10) // 12 KiB string payload
+		for p := 0; p < 4; p++ {
+			const nRows = 600
+			ids := make([][]byte, nRows)
+			docs := make([][]byte, nRows)
+			for j := 0; j < nRows; j++ {
+				// 3 groups (0, 1, 2) + NULL so each group gets ~200 rows per part (> 64 distinct ordinals per worker!).
+				g := j % 3
+				ord := p*150 + (j / 3) // 200 distinct ordinals per part, overlapping across parts -> ~650 distinct per group
+				flt := 1.0
+				if p == 0 && j == 0 {
+					flt = 1e308
+				} else if p == 0 && j == 3 {
+					flt = -1e308
+				} else if p == 0 && j == nRows-1 {
+					flt = 1e308
+				} else if p == 1 && j == nRows-1 {
+					flt = -1e308
+				}
+				u64Val := uint64(42)
+				if p == 3 && j == nRows-1 {
+					u64Val = uint64(math.MaxInt64) + 999
+				}
+				ids[j] = []byte(fmt.Sprintf("r2_%02d_%04d", p, j))
+				if j == nRows-1 {
+					docs[j] = []byte(fmt.Sprintf(
+						`{"IntKey":null,"StrKey":null,"CodeA":%d,"CodeB":%d,"DistStr":"ds-%04d-%s","BigSibStr":"sib-%04d-%s","FltCancel":%g,"BigU64":%d}`,
+						ord, ord+10, ord%40, bigPad[:512], j%8, bigPad, flt, u64Val,
+					))
+				} else {
+					docs[j] = []byte(fmt.Sprintf(
+						`{"IntKey":%d,"StrKey":"sk-%02d-%s","CodeA":%d,"CodeB":%d,"DistStr":"ds-%04d-%s","BigSibStr":"sib-%04d-%s","FltCancel":%g,"BigU64":%d}`,
+						g, g, bigPad[:2048], ord, ord+10, ord%40, bigPad[:512], j%8, bigPad, flt, u64Val,
+					))
+				}
+			}
+			if _, err := r2Col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("insert r2 part %d: %v", p, err)
+			}
+		}
+
+		// (a) >64-ordinal multi-worker Roaring bitmap union parity:
+		runRoaringABCompare(t, ctx, r2Col, r2Mgr, QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "ik", Expr: Field("IntKey")}},
+				Aggs: []AggSpec{
+					{Name: "da", Op: AggCountDistinct, Expr: Field("CodeA")},
+					{Name: "db", Op: AggCountDistinct, Expr: Field("CodeB")},
+				},
+			},
+			OrderBy: []OrderBySpec{{Field: "ik"}},
+		}, 4, 32<<20, true, false)
+
+		// (b) Dictionary string reservation before copy (16 KiB tight budget < big DistStr dictionary entries):
+		cpDictOOM, err := Compile(r2Col, r2Mgr, QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "ik", Expr: Field("IntKey")}},
+				Aggs: []AggSpec{
+					{Name: "da", Op: AggCountDistinct, Expr: Field("CodeA")},
+					{Name: "ds", Op: AggCountDistinct, Expr: Field("DistStr")},
+				},
+			},
+		}, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2, MaxMemoryBytes: 16 << 10, MaxScanDocs: 100_000, OmitRowID: true})
+		if err != nil {
+			t.Fatalf("compile dict OOM: %v", err)
+		}
+		if _, err := cpDictOOM.Execute(ctx); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on dictionary string reservation, got %v", err)
+		}
+
+		// (c) Single-string and composite-key reservation before copying keys:
+		for _, keys := range [][]NamedExpr{
+			{{Name: "sk", Expr: Field("StrKey")}},
+			{{Name: "ik", Expr: Field("IntKey")}, {Name: "sk", Expr: Field("StrKey")}},
+		} {
+			cpKeyOOM, err := Compile(r2Col, r2Mgr, QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: keys,
+					Aggs: []AggSpec{{Name: "da", Op: AggCountDistinct, Expr: Field("CodeA")}},
+				},
+			}, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2, MaxMemoryBytes: 6 << 10, MaxScanDocs: 100_000, OmitRowID: true})
+			if err != nil {
+				t.Fatalf("compile key OOM: %v", err)
+			}
+			if _, err := cpKeyOOM.Execute(ctx); !errors.Is(err, ErrMemoryLimitExceeded) {
+				t.Fatalf("expected ErrMemoryLimitExceeded on key reservation (keys=%d), got %v", len(keys), err)
+			}
+		}
+
+		// (d) Large string MIN/MAX sibling aggregate with fixed-width int key & distinct column:
+		cpSibStrOOM, err := Compile(r2Col, r2Mgr, QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "ik", Expr: Field("IntKey")}},
+				Aggs: []AggSpec{
+					{Name: "da", Op: AggCountDistinct, Expr: Field("CodeA")},
+					{Name: "mx", Op: AggMax, Expr: Field("BigSibStr")},
+				},
+			},
+		}, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1, MaxMemoryBytes: 10 << 10, MaxScanDocs: 100_000, OmitRowID: true})
+		if err != nil {
+			t.Fatalf("compile sib str OOM: %v", err)
+		}
+		if _, err := cpSibStrOOM.Execute(ctx); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on string MIN/MAX arena reservation, got %v", err)
+		}
+
+		// (e) Single-worker (Workers=1) catastrophic float SUM/AVG cancellation fallback parity
+		// (int key, NULL-only int key exercising ws.nullIntSibAggs, and bytes key):
+		for _, tc := range []struct {
+			filter *Expr
+			keys   []NamedExpr
+		}{
+			{nil, []NamedExpr{{Name: "ik", Expr: Field("IntKey")}}},
+			{IsNull(Field("IntKey")), []NamedExpr{{Name: "ik", Expr: Field("IntKey")}}},
+			{nil, []NamedExpr{{Name: "sk", Expr: Field("StrKey")}}},
+		} {
+			runRoaringABCompare(t, ctx, r2Col, r2Mgr, QueryPlan{
+				Filter: tc.filter,
+				GroupBy: &GroupBySpec{
+					Keys: tc.keys,
+					Aggs: []AggSpec{
+						{Name: "da", Op: AggCountDistinct, Expr: Field("CodeA")},
+						{Name: "fs", Op: AggSum, Expr: Field("FltCancel")},
+					},
+				},
+				OrderBy: []OrderBySpec{{Field: tc.keys[0].Name}},
+			}, 1, 32<<20, false, false)
+		}
+
+		// (f) uint64 > MaxInt64 in part 3 under exact MaxScanDocs == 2400 (both as GROUP BY key and as WHERE filter)
+		// must decline Roaring at compile time without double-scan:
+		for _, planU64 := range []QueryPlan{
+			{
+				Filter: Gt(Field("CodeA"), Lit(Int64Value(-1))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "u", Expr: Field("BigU64")}},
+					Aggs: []AggSpec{{Name: "da", Op: AggCountDistinct, Expr: Field("CodeA")}},
+				},
+				OrderBy: []OrderBySpec{{Field: "u"}},
+			},
+			{
+				Filter: Gt(Field("BigU64"), Lit(Int64Value(0))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "ik", Expr: Field("IntKey")}},
+					Aggs: []AggSpec{{Name: "da", Op: AggCountDistinct, Expr: Field("CodeA")}},
+				},
+				OrderBy: []OrderBySpec{{Field: "ik"}},
+			},
+		} {
+			cpU64Cap, err := Compile(r2Col, r2Mgr, planU64, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2, MaxScanDocs: 2400, OmitRowID: true})
+			if err != nil {
+				t.Fatalf("compile u64 scan-cap: %v", err)
+			}
+			beforeU64Hits := roaringCountDistinctExecHits.Load()
+			u64Res, err := cpU64Cap.Execute(ctx)
+			if err != nil || len(safeRows(u64Res)) == 0 {
+				t.Fatalf("expected uint64 > MaxInt64 with exact MaxScanDocs=2400 to succeed via fallback, got rows=%d err=%v", len(safeRows(u64Res)), err)
+			}
+			if roaringCountDistinctExecHits.Load() != beforeU64Hits {
+				t.Fatalf("expected uint64 column under MaxScanDocs>0 to decline Roaring at compile time")
+			}
+		}
+
+		// (g) Finalization remaining-budget enforcement for both full ORDER BY (no LIMIT) and unsorted string output:
+		// Flush sync.Pool via runtime.GC() before probe & tight runs so warm pooled table capacities never skew peak deltas.
+		for _, withOrder := range []bool{false, true} {
+			var ob []OrderBySpec
+			if withOrder {
+				ob = []OrderBySpec{{Field: "sk", Desc: true}}
+			}
+			finPlan := QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "sk", Expr: Field("StrKey")}},
+					Aggs: []AggSpec{
+						{Name: "da", Op: AggCountDistinct, Expr: Field("CodeA")},
+						{Name: "mx", Op: AggMax, Expr: Field("BigSibStr")},
+					},
+				},
+				OrderBy: ob,
+			}
+			if withOrder {
+				runRoaringABCompare(t, ctx, r2Col, r2Mgr, finPlan, 2, 32<<20, true, false)
+			}
+			runtime.GC()
+			runtime.GC()
+			cpProbe, err := Compile(r2Col, r2Mgr, finPlan, QueryOptions{
+				NullSemantics: NullSemanticsSQL,
+				Workers:       1,
+				OmitRowID:     true,
+			})
+			if err != nil {
+				t.Fatalf("compile fin probe (order=%v): %v", withOrder, err)
+			}
+			probeRes, err := cpProbe.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec fin probe (order=%v): %v", withOrder, err)
+			}
+			tightFinBudget := probeRes.Stats.MemoryBytesUsed - (24 << 10)
+			if tightFinBudget < 16<<10 {
+				t.Fatalf("unexpectedly small probe MemoryBytesUsed=%d (order=%v)", probeRes.Stats.MemoryBytesUsed, withOrder)
+			}
+			runtime.GC()
+			runtime.GC()
+			cpFinTight, err := Compile(r2Col, r2Mgr, finPlan, QueryOptions{
+				NullSemantics:  NullSemanticsSQL,
+				Workers:        1,
+				MaxMemoryBytes: tightFinBudget,
+				MaxScanDocs:    100_000,
+				OmitRowID:      true,
+			})
+			if err != nil {
+				t.Fatalf("compile fin tight (order=%v): %v", withOrder, err)
+			}
+			finHitsBefore := roaringCountDistinctExecHits.Load()
+			if _, err := cpFinTight.Execute(ctx); !errors.Is(err, ErrMemoryLimitExceeded) {
+				t.Fatalf("expected ErrMemoryLimitExceeded during finalization under %d B (peak=%d, order=%v), got %v", tightFinBudget, probeRes.Stats.MemoryBytesUsed, withOrder, err)
+			}
+			if roaringCountDistinctExecHits.Load() != finHitsBefore+1 {
+				t.Fatalf("expected failure specifically inside finalizeRoaringDistinctGroups (order=%v, budget=%d)", withOrder, tightFinBudget)
+			}
+		}
+	})
+}
+
+func safeRows(r *QueryResult) []Row {
+	if r == nil {
+		return nil
+	}
+	return r.Rows
 }
 
 func BenchmarkColumnarGroupByMultiCountDistinct(b *testing.B) {

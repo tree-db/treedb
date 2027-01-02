@@ -672,4 +672,45 @@ func TestGroupRowSink_NoRetryOrFallbackAfterDelivery(t *testing.T) {
 			t.Fatalf("expected exactly 1 sink call without dictRef retry, got %d", calls.Load())
 		}
 	})
+
+	// 3. Pair-hash COUNT(DISTINCT) path must NOT retry spill or fall back to
+	// unsupported-plan fallback once GroupRowSink has been invoked.
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"mem_limit_error", ErrMemoryLimitExceeded},
+		{"plan_unsupported_error", collections.ErrColumnQueryPlanUnsupported},
+	} {
+		t.Run("pairHash_"+tc.name, func(t *testing.T) {
+			var calls atomic.Int64
+			cp, err := Compile(colCol, nil, QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "counter_id", Expr: Field("counter_id")}},
+					Aggs: []AggSpec{
+						{Name: "ips", Op: AggCountDistinct, Expr: Field("client_ip")},
+						{Name: "cnt", Op: AggCountStar},
+					},
+				},
+			}, QueryOptions{
+				Workers:        2,
+				MaxMemoryBytes: 8 << 20,
+				NullSemantics:  NullSemanticsSQL,
+				GroupRowSink: func(_ Row) error {
+					calls.Add(1)
+					return tc.err
+				},
+			})
+			if err != nil {
+				t.Fatalf("compile: %v", err)
+			}
+			_, execErr := cp.Execute(ctx)
+			if !errors.Is(execErr, tc.err) {
+				t.Fatalf("expected %v, got %v", tc.err, execErr)
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("expected exactly 1 sink call on pairHash without retry/fallback, got %d", calls.Load())
+			}
+		})
+	}
 }

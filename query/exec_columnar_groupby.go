@@ -7078,7 +7078,18 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 
 		pairHashL2ExecHits.Add(1)
 		pairHashL2LastNumParts.Store(int64(numParts))
-		rows, err := cp.finalizeTypedDistinctGroups(
+		var sinkInvokedA atomic.Bool
+		finalizeCP := cp
+		if cp.opts.GroupRowSink != nil {
+			origSink := cp.opts.GroupRowSink
+			cpCopy := *cp
+			cpCopy.opts.GroupRowSink = func(r Row) error {
+				sinkInvokedA.Store(true)
+				return origSink(r)
+			}
+			finalizeCP = &cpCopy
+		}
+		rows, err := finalizeCP.finalizeTypedDistinctGroups(
 			ctx,
 			totalGroups,
 			tupleCols,
@@ -7091,7 +7102,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			maxMem,
 			stats,
 		)
-		if errors.Is(err, ErrMemoryLimitExceeded) && canSpill {
+		if !sinkInvokedA.Load() && errors.Is(err, ErrMemoryLimitExceeded) && canSpill {
 			if globalTable != nil {
 				if globalTableBytes > 0 {
 					usedMem.Add(-globalTableBytes)
@@ -7817,7 +7828,18 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	stats.GroupsCreated = int64(totalGroups)
 	stats.MemoryBytesUsed = peakMem.Load()
 
-	rows, err := cp.finalizeTypedDistinctGroups(
+	var sinkInvokedB atomic.Bool
+	finalizeCP := cp
+	if cp.opts.GroupRowSink != nil {
+		origSink := cp.opts.GroupRowSink
+		cpCopy := *cp
+		cpCopy.opts.GroupRowSink = func(r Row) error {
+			sinkInvokedB.Store(true)
+			return origSink(r)
+		}
+		finalizeCP = &cpCopy
+	}
+	rows, err := finalizeCP.finalizeTypedDistinctGroups(
 		ctx,
 		totalGroups,
 		tupleCols,
@@ -7830,7 +7852,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		maxMem,
 		stats,
 	)
-	if errors.Is(err, ErrMemoryLimitExceeded) && canSpill {
+	if !sinkInvokedB.Load() && errors.Is(err, ErrMemoryLimitExceeded) && canSpill {
 		for i, st := range shardTbls {
 			if st != nil {
 				releaseBytesKeyTypedGroupTable(st)

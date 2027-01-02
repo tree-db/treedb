@@ -720,5 +720,46 @@ func TestStreamOuterGroupBy_DeclinesAndSemantics(t *testing.T) {
 			t.Fatalf("expected streaming path for normalized stage2 CTE output")
 		}
 		assertSQLRowsEqual(t, "stage2_norm_qualified_col", gotStage2Norm, memTableToAnyRows(refStage2Norm))
+
+		// 5. catalogCtx / sessionLookup propagation (to_regclass('hits')).
+		catSQL := `
+			WITH u AS (SELECT UserID, COUNT(*) AS cnt FROM hits GROUP BY UserID)
+			SELECT to_regclass('hits')::text AS reg, COUNT(*) AS c
+			FROM u
+		`
+		prevHook := tryEvalStreamingOuterGroupByHook
+		tryEvalStreamingOuterGroupByHook = nil
+		refCat := cb1b4QueryRows(t, db, catSQL)
+		tryEvalStreamingOuterGroupByHook = prevHook
+		beforeHits = streamOuterGroupByHits.Load()
+		gotCat := cb1b4QueryRows(t, db, catSQL)
+		if streamOuterGroupByHits.Load() <= beforeHits {
+			t.Fatalf("expected streaming path for to_regclass query")
+		}
+		if len(gotCat) != 1 || gotCat[0][0] == nil {
+			t.Fatalf("expected non-nil OID for to_regclass('hits'), got %v", gotCat)
+		}
+		assertSQLRowsEqual(t, "catalog_ctx_to_regclass", gotCat, refCat)
+
+		// 6. Preserve asPGArrayCols metadata so MIN(parse_ident('a.b')) and
+		// array group keys format as PostgreSQL {a,b} instead of JSON ["a","b"].
+		arrSQL := `
+			WITH u AS (SELECT UserID, COUNT(*) AS cnt FROM hits GROUP BY UserID)
+			SELECT MIN(parse_ident('a.b'))::text AS mn, COUNT(*) AS c
+			FROM u
+			GROUP BY parse_ident('a.b')
+		`
+		tryEvalStreamingOuterGroupByHook = nil
+		refArr := cb1b4QueryRows(t, db, arrSQL)
+		tryEvalStreamingOuterGroupByHook = prevHook
+		beforeHits = streamOuterGroupByHits.Load()
+		gotArr := cb1b4QueryRows(t, db, arrSQL)
+		if streamOuterGroupByHits.Load() <= beforeHits {
+			t.Fatalf("expected streaming path for pg array metadata test")
+		}
+		if len(gotArr) != 1 || gotArr[0][0] != "{a,b}" {
+			t.Fatalf("expected PostgreSQL array text {a,b}, got %v", gotArr)
+		}
+		assertSQLRowsEqual(t, "pg_array_metadata_preserved", gotArr, refArr)
 	})
 }

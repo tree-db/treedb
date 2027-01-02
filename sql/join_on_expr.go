@@ -97,6 +97,9 @@ func extractJoinEquiKeyPairs(
 		return pairs
 	}
 	for _, c := range splitJoinConjuncts(j.OnExpr, nil) {
+		if !exprIsInfallibleNoSideEffects(c) {
+			break
+		}
 		be, ok := c.(*BinaryExpr)
 		if !ok || be.Op != query.OpEq {
 			continue

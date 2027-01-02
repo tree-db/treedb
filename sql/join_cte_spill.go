@@ -446,6 +446,176 @@ func (r *spilledCTERel) loadPartitionRows(ctx context.Context, partIdx int, maxB
 	return rows, used, nil
 }
 
+// joinSpillPartitionWriter stages encoded rows per hash partition into a
+// queryspill.Store while strictly charging staging buffer capacity to budget
+// before allocation, rejecting frames larger than maxFrameBytes (so
+// ForEachChunk can always read every written frame), and releasing all staging
+// reservations on FlushAll or Release.
+type joinSpillPartitionWriter struct {
+	store          *queryspill.Store
+	budget         *memBudget
+	numParts       int
+	chunkTarget    int
+	maxFrameBytes  int64
+	partBufs       [][]byte
+	partRecs       []int
+	rowScratch     []byte
+	bufCharged     int64
+	scratchCharged int64
+}
+
+func newJoinSpillPartitionWriter(
+	store *queryspill.Store,
+	budget *memBudget,
+	numParts int,
+	maxMem int64,
+) *joinSpillPartitionWriter {
+	if numParts < 1 {
+		numParts = 1
+	}
+	return &joinSpillPartitionWriter{
+		store:         store,
+		budget:        budget,
+		numParts:      numParts,
+		chunkTarget:   chooseJoinSpillChunkTarget(maxMem, numParts),
+		maxFrameBytes: maxMem,
+		partBufs:      make([][]byte, numParts),
+		partRecs:      make([]int, numParts),
+	}
+}
+
+func (w *joinSpillPartitionWriter) Release() {
+	if w == nil {
+		return
+	}
+	if w.budget != nil {
+		if total := w.bufCharged + w.scratchCharged; total > 0 {
+			w.budget.releaseBytes(total)
+		}
+	}
+	w.bufCharged = 0
+	w.scratchCharged = 0
+	w.partBufs = nil
+	w.partRecs = nil
+	w.rowScratch = nil
+}
+
+func (w *joinSpillPartitionWriter) flushPart(p int) error {
+	if w.partRecs[p] == 0 {
+		return nil
+	}
+	if err := w.store.AppendChunk(p, w.partBufs[p], w.partRecs[p]); err != nil {
+		return err
+	}
+	w.partRecs[p] = 0
+	if cap(w.partBufs[p]) > w.chunkTarget*2 {
+		oldCap := int64(cap(w.partBufs[p]))
+		w.partBufs[p] = nil
+		if w.budget != nil && oldCap > 0 {
+			w.budget.releaseBytes(oldCap)
+		}
+		w.bufCharged -= oldCap
+	} else {
+		w.partBufs[p] = w.partBufs[p][:0]
+	}
+	return nil
+}
+
+func (w *joinSpillPartitionWriter) WriteRow(p int, row []query.Value) error {
+	need := joinSpillEncodedTupleLen(row)
+	if w.maxFrameBytes > 0 && need > w.maxFrameBytes {
+		return query.ErrMemoryLimitExceeded
+	}
+	needInt := int(need)
+	if needInt > cap(w.rowScratch) {
+		newCap := needInt
+		if newCap < 256 {
+			newCap = 256
+		}
+		delta := int64(newCap) - w.scratchCharged
+		if delta > 0 && w.budget != nil {
+			if err := w.budget.addBytes(delta); err != nil {
+				w.budget.releaseBytes(delta)
+				return err
+			}
+		}
+		w.scratchCharged += delta
+		w.rowScratch = make([]byte, 0, newCap)
+	}
+	w.rowScratch = joinSpillAppendTuple(w.rowScratch[:0], row)
+
+	if len(w.rowScratch) >= w.chunkTarget {
+		if err := w.flushPart(p); err != nil {
+			return err
+		}
+		if err := w.store.AppendChunk(p, w.rowScratch, 1); err != nil {
+			return err
+		}
+		if cap(w.rowScratch) > w.chunkTarget*2 {
+			if w.budget != nil && w.scratchCharged > 0 {
+				w.budget.releaseBytes(w.scratchCharged)
+			}
+			w.scratchCharged = 0
+			w.rowScratch = nil
+		}
+		return nil
+	}
+
+	if w.partRecs[p] > 0 && len(w.partBufs[p])+len(w.rowScratch) > w.chunkTarget {
+		if err := w.flushPart(p); err != nil {
+			return err
+		}
+	}
+	if len(w.partBufs[p])+len(w.rowScratch) > cap(w.partBufs[p]) {
+		oldCap := cap(w.partBufs[p])
+		newCap := oldCap * 2
+		if newCap < 256 {
+			newCap = 256
+		}
+		if newCap > w.chunkTarget {
+			newCap = w.chunkTarget
+		}
+		if minCap := len(w.partBufs[p]) + len(w.rowScratch); newCap < minCap {
+			newCap = minCap
+		}
+		delta := int64(newCap - oldCap)
+		if w.budget != nil && delta > 0 {
+			if err := w.budget.addBytes(delta); err != nil {
+				w.budget.releaseBytes(delta)
+				return err
+			}
+		}
+		w.bufCharged += delta
+		nb := make([]byte, len(w.partBufs[p]), newCap)
+		copy(nb, w.partBufs[p])
+		w.partBufs[p] = nb
+	}
+	w.partBufs[p] = append(w.partBufs[p], w.rowScratch...)
+	w.partRecs[p]++
+	if len(w.partBufs[p]) >= w.chunkTarget {
+		return w.flushPart(p)
+	}
+	return nil
+}
+
+func (w *joinSpillPartitionWriter) FlushAll(ctx context.Context) error {
+	for p := range w.partBufs {
+		if w.partRecs[p] > 0 {
+			if err := ctx.Err(); err != nil {
+				w.Release()
+				return err
+			}
+			if err := w.store.AppendChunk(p, w.partBufs[p], w.partRecs[p]); err != nil {
+				w.Release()
+				return err
+			}
+			w.partRecs[p] = 0
+		}
+	}
+	w.Release()
+	return nil
+}
+
 // spillRowCollector buffers rows in memory up to spillTrigger bytes and then
 // transparently spills to a partitioned internal/queryspill.Store.
 type spillRowCollector struct {
@@ -458,7 +628,6 @@ type spillRowCollector struct {
 	seed         uint64
 	maxMem       int64
 	spillTrigger int64
-	chunkTarget  int
 	prefix       string
 
 	spilled   bool
@@ -466,15 +635,11 @@ type spillRowCollector struct {
 	bufBytes  int64
 	totalRows int64
 
-	store          *queryspill.Store
-	curMem         atomic.Int64
-	peakMem        atomic.Int64
-	partBufs       [][]byte
-	partRecs       []int
-	rowScratch     []byte
-	bufCharged     int64
-	scratchCharged int64
-	rrCounter      uint64
+	store     *queryspill.Store
+	writer    *joinSpillPartitionWriter
+	curMem    atomic.Int64
+	peakMem   atomic.Int64
+	rrCounter uint64
 }
 
 func chooseJoinSpillChunkTarget(maxMem int64, numParts int) int {
@@ -536,7 +701,6 @@ func newSpillRowCollector(
 	if maxOpen < 1 {
 		maxOpen = 1
 	}
-	chunkTarget := chooseJoinSpillChunkTarget(maxMem, numParts)
 	return &spillRowCollector{
 		ctx:          ctx,
 		schema:       schema,
@@ -546,31 +710,20 @@ func newSpillRowCollector(
 		partKeySlot:  partKeySlot,
 		maxMem:       maxMem,
 		spillTrigger: spillTrigger,
-		chunkTarget:  chunkTarget,
 		prefix:       prefix,
 	}
 }
 
-func (c *spillRowCollector) releaseAllBufs() {
-	if c.budget != nil {
-		if total := c.bufCharged + c.scratchCharged; total > 0 {
-			c.budget.releaseBytes(total)
-		}
-	}
-	c.bufCharged = 0
-	c.scratchCharged = 0
-	c.partBufs = nil
-	c.partRecs = nil
-	c.rowScratch = nil
-}
-
 func (c *spillRowCollector) closeOnError() {
+	if c.writer != nil {
+		c.writer.Release()
+		c.writer = nil
+	}
 	if c.store != nil {
 		c.store.Close()
 		c.store = nil
 	}
 	c.rows = nil
-	c.releaseAllBufs()
 }
 
 func (c *spillRowCollector) partitionForRow(row []query.Value) int {
@@ -588,8 +741,7 @@ func (c *spillRowCollector) partitionForRow(row []query.Value) int {
 func (c *spillRowCollector) activateSpill() error {
 	c.spilled = true
 	c.store = newJoinSpillStore(c.numParts, c.maxOpen, c.maxMem, &c.curMem, &c.peakMem, c.prefix)
-	c.partBufs = make([][]byte, c.numParts)
-	c.partRecs = make([]int, c.numParts)
+	c.writer = newJoinSpillPartitionWriter(c.store, c.budget, c.numParts, c.maxMem)
 	buffered := c.rows
 	c.rows = nil
 	c.bufBytes = 0
@@ -597,27 +749,6 @@ func (c *spillRowCollector) activateSpill() error {
 		if err := c.appendToSpill(r); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-func (c *spillRowCollector) flushPartBuf(p int) error {
-	if c.partRecs[p] == 0 {
-		return nil
-	}
-	if err := c.store.AppendChunk(p, c.partBufs[p], c.partRecs[p]); err != nil {
-		return err
-	}
-	c.partRecs[p] = 0
-	if cap(c.partBufs[p]) > c.chunkTarget*2 {
-		oldCap := int64(cap(c.partBufs[p]))
-		c.partBufs[p] = nil
-		if c.budget != nil && oldCap > 0 {
-			c.budget.releaseBytes(oldCap)
-		}
-		c.bufCharged -= oldCap
-	} else {
-		c.partBufs[p] = c.partBufs[p][:0]
 	}
 	return nil
 }
@@ -654,81 +785,7 @@ func joinSpillEncodedTupleLen(row []query.Value) int64 {
 }
 
 func (c *spillRowCollector) appendToSpill(row []query.Value) error {
-	p := c.partitionForRow(row)
-	need := int(joinSpillEncodedTupleLen(row))
-	// Reserve scratch capacity before encoding so oversized wide rows cannot
-	// allocate unbudgeted copies.
-	if need > cap(c.rowScratch) {
-		newCap := need
-		if newCap < 256 {
-			newCap = 256
-		}
-		delta := int64(newCap) - c.scratchCharged
-		if delta > 0 && c.budget != nil {
-			if err := c.budget.addBytes(delta); err != nil {
-				c.budget.releaseBytes(delta)
-				return err
-			}
-		}
-		c.scratchCharged += delta
-		c.rowScratch = make([]byte, 0, newCap)
-	}
-	c.rowScratch = joinSpillAppendTuple(c.rowScratch[:0], row)
-
-	// Wide rows at or above chunkTarget bypass per-partition buffers directly so
-	// no partition retains an oversized backing array.
-	if len(c.rowScratch) >= c.chunkTarget {
-		if err := c.flushPartBuf(p); err != nil {
-			return err
-		}
-		if err := c.store.AppendChunk(p, c.rowScratch, 1); err != nil {
-			return err
-		}
-		if cap(c.rowScratch) > c.chunkTarget*2 {
-			if c.budget != nil && c.scratchCharged > 0 {
-				c.budget.releaseBytes(c.scratchCharged)
-			}
-			c.scratchCharged = 0
-			c.rowScratch = nil
-		}
-		return nil
-	}
-
-	if c.partRecs[p] > 0 && len(c.partBufs[p])+len(c.rowScratch) > c.chunkTarget {
-		if err := c.flushPartBuf(p); err != nil {
-			return err
-		}
-	}
-	if len(c.partBufs[p])+len(c.rowScratch) > cap(c.partBufs[p]) {
-		oldCap := cap(c.partBufs[p])
-		newCap := oldCap * 2
-		if newCap < 256 {
-			newCap = 256
-		}
-		if newCap > c.chunkTarget {
-			newCap = c.chunkTarget
-		}
-		if minCap := len(c.partBufs[p]) + len(c.rowScratch); newCap < minCap {
-			newCap = minCap
-		}
-		delta := int64(newCap - oldCap)
-		if c.budget != nil && delta > 0 {
-			if err := c.budget.addBytes(delta); err != nil {
-				c.budget.releaseBytes(delta)
-				return err
-			}
-		}
-		c.bufCharged += delta
-		nb := make([]byte, len(c.partBufs[p]), newCap)
-		copy(nb, c.partBufs[p])
-		c.partBufs[p] = nb
-	}
-	c.partBufs[p] = append(c.partBufs[p], c.rowScratch...)
-	c.partRecs[p]++
-	if len(c.partBufs[p]) >= c.chunkTarget {
-		return c.flushPartBuf(p)
-	}
-	return nil
+	return c.writer.WriteRow(c.partitionForRow(row), row)
 }
 
 func (c *spillRowCollector) addRow(row []query.Value) error {
@@ -765,20 +822,11 @@ func (c *spillRowCollector) finish(budget *memBudget) (*memTable, *spilledCTERel
 		c.rows = nil
 		return tbl, nil, nil
 	}
-	for p := range c.partBufs {
-		if c.partRecs[p] > 0 {
-			if err := c.ctx.Err(); err != nil {
-				c.closeOnError()
-				return nil, nil, err
-			}
-			if err := c.store.AppendChunk(p, c.partBufs[p], c.partRecs[p]); err != nil {
-				c.closeOnError()
-				return nil, nil, err
-			}
-			c.partRecs[p] = 0
-		}
+	if err := c.writer.FlushAll(c.ctx); err != nil {
+		c.closeOnError()
+		return nil, nil, err
 	}
-	c.releaseAllBufs()
+	c.writer = nil
 	if err := c.store.SealForRead(); err != nil {
 		c.closeOnError()
 		return nil, nil, err
@@ -1977,9 +2025,8 @@ func (ec *extendedExecCtx) tryEvalSpilledSetOpCTE(cte *CTEDef, partHint string) 
 		}
 		var curM, pkM atomic.Int64
 		st := newJoinSpillStore(numParts, maxOpen, remBudget, &curM, &pkM, "treedb-setop-part-*")
-		chunkTarget := chooseJoinSpillChunkTarget(remBudget, numParts)
-		pBufs := make([][]byte, numParts)
-		pRecs := make([]int, numParts)
+		w := newJoinSpillPartitionWriter(st, ec.budget, numParts, remBudget)
+		defer w.Release()
 		var total int64
 		emitProj := func(srcRow []query.Value) error {
 			proj := make([]query.Value, len(ces))
@@ -1991,17 +2038,8 @@ func (ec *extendedExecCtx) tryEvalSpilledSetOpCTE(cte *CTEDef, partHint string) 
 				proj[i] = v
 			}
 			p := joinSpillPartIndex(joinSpillHashValue(proj[0], 0), numParts)
-			pBufs[p] = joinSpillAppendTuple(pBufs[p], proj)
-			pRecs[p]++
 			total++
-			if len(pBufs[p]) >= chunkTarget {
-				if err := st.AppendChunk(p, pBufs[p], pRecs[p]); err != nil {
-					return err
-				}
-				pBufs[p] = pBufs[p][:0]
-				pRecs[p] = 0
-			}
-			return nil
+			return w.WriteRow(p, proj)
 		}
 		if mem != nil {
 			for _, row := range mem.rows {
@@ -2019,13 +2057,9 @@ func (ec *extendedExecCtx) tryEvalSpilledSetOpCTE(cte *CTEDef, partHint string) 
 				}
 			}
 		}
-		for p := range pBufs {
-			if pRecs[p] > 0 {
-				if err := st.AppendChunk(p, pBufs[p], pRecs[p]); err != nil {
-					st.Close()
-					return nil, false, err
-				}
-			}
+		if err := w.FlushAll(ec.ctx); err != nil {
+			st.Close()
+			return nil, false, err
 		}
 		if err := st.SealForRead(); err != nil {
 			st.Close()
@@ -2738,6 +2772,9 @@ func (ec *extendedExecCtx) newStreamingJoinGroupAcc(
 	}
 
 	for i := range grpKeys {
+		if exprHasMixedJSON(grpKeys[i].expr, srcSchema.isDecodedJSONIdent) {
+			return nil, false, nil
+		}
 		ce, err := compileMemExpr(grpKeys[i].expr, srcSchema, ec.params)
 		if err != nil {
 			return nil, false, err
@@ -2931,6 +2968,63 @@ func (g *streamingJoinGroupAcc) flushPartitionDistinctKeys() {
 	}
 }
 
+func copyProjectedExprMetadata(dst, src *memTable, outIdx int, expr Expr, ce *compiledMemExpr) {
+	if ce != nil && ce.slotOnly && ce.slotIdx < len(src.scalarTypes) {
+		setMemScalarType(&dst.scalarTypes, outIdx, src.scalarTypes[ce.slotIdx])
+	} else if expr != nil {
+		setMemScalarType(&dst.scalarTypes, outIdx, sqlTypeToMemScalarString(InferExprType(expr, src.exprTypeScope())))
+	}
+	if ce != nil && ce.slotOnly && ce.slotIdx < len(src.dbTypes) {
+		setMemScalarType(&dst.dbTypes, outIdx, src.dbTypes[ce.slotIdx])
+	}
+	srcIsPGArray := func(id *IdentExpr) bool {
+		if slot, subPath, ok := src.resolveIdent(id); ok && subPath == "" {
+			return src.isPGArray(slot)
+		}
+		return false
+	}
+	if (ce != nil && ce.slotOnly && src.isPGArray(ce.slotIdx)) || (expr != nil && exprProducesPGArray(expr, srcIsPGArray)) {
+		markAsPGArrayCol(&dst.asPGArrayCols, outIdx)
+	} else if (ce != nil && ce.slotOnly && src.isJSONB(ce.slotIdx)) || (expr != nil && classifySQLJSONBExpr(expr, src.lookupColumnType) == sqlJSONBYes) {
+		markAsPGArrayCol(&dst.asJSONBCols, outIdx)
+	}
+	if (ce != nil && ce.slotOnly && src.isDecodedJSON(ce.slotIdx)) || (expr != nil && exprIsJSON(expr, src.isDecodedJSONIdent)) {
+		markAsPGArrayCol(&dst.decodedJSONCols, outIdx)
+	}
+}
+
+func populateStreamingGroupedSchema(grpTbl, srcSchema *memTable, grpKeys []streamingGroupKey, aggs []memAggSpec) {
+	srcIsPGArray := func(id *IdentExpr) bool {
+		if slot, subPath, ok := srcSchema.resolveIdent(id); ok && subPath == "" {
+			return srcSchema.isPGArray(slot)
+		}
+		return false
+	}
+	for i, key := range grpKeys {
+		copyProjectedExprMetadata(grpTbl, srcSchema, i, key.expr, key.compiled)
+	}
+	srcScope := srcSchema.exprTypeScope()
+	for i, a := range aggs {
+		if a.fn == nil {
+			continue
+		}
+		outIdx := len(grpKeys) + i
+		setMemScalarType(&grpTbl.scalarTypes, outIdx, sqlTypeToMemScalarString(InferExprType(a.fn, srcScope)))
+		switch a.fn.Name {
+		case "ARRAY_AGG":
+			markAsPGArrayCol(&grpTbl.asPGArrayCols, outIdx)
+		case "MIN", "MAX", "ANY_VALUE":
+			if len(a.fn.Args) == 1 {
+				if id, ok := a.fn.Args[0].(*IdentExpr); ok && srcIsPGArray(id) {
+					markAsPGArrayCol(&grpTbl.asPGArrayCols, outIdx)
+				} else if exprProducesPGArray(a.fn.Args[0], srcIsPGArray) {
+					markAsPGArrayCol(&grpTbl.asPGArrayCols, outIdx)
+				}
+			}
+		}
+	}
+}
+
 func (g *streamingJoinGroupAcc) buildGroupedMemTable() (*memTable, error) {
 	if len(g.groups) == 0 && len(g.grpKeys) == 0 {
 		gs, err := g.newGroup(nil)
@@ -2950,59 +3044,7 @@ func (g *streamingJoinGroupAcc) buildGroupedMemTable() (*memTable, error) {
 	grpTbl.databaseName = g.srcSchema.databaseName
 	grpTbl.catalogCtx = g.srcSchema.catalogCtx
 	grpTbl.sessionLookup = g.srcSchema.sessionLookup
-
-	srcIsPGArray := func(id *IdentExpr) bool {
-		if slot, subPath, ok := g.srcSchema.resolveIdent(id); ok && subPath == "" {
-			return g.srcSchema.isPGArray(slot)
-		}
-		return false
-	}
-	for i, key := range g.grpKeys {
-		if key.compiled != nil && key.compiled.slotOnly {
-			slot := key.compiled.slotIdx
-			if slot < len(g.srcSchema.scalarTypes) {
-				setMemScalarType(&grpTbl.scalarTypes, i, g.srcSchema.scalarTypes[slot])
-			}
-			if slot < len(g.srcSchema.dbTypes) {
-				setMemScalarType(&grpTbl.dbTypes, i, g.srcSchema.dbTypes[slot])
-			}
-			if g.srcSchema.isPGArray(slot) {
-				markAsPGArrayCol(&grpTbl.asPGArrayCols, i)
-			} else if g.srcSchema.isJSONB(slot) {
-				markAsPGArrayCol(&grpTbl.asJSONBCols, i)
-			}
-			if g.srcSchema.isDecodedJSON(slot) {
-				markAsPGArrayCol(&grpTbl.decodedJSONCols, i)
-			}
-		} else {
-			setMemScalarType(&grpTbl.scalarTypes, i, sqlTypeToMemScalarString(InferExprType(key.expr, g.srcSchema.exprTypeScope())))
-			if exprProducesPGArray(key.expr, srcIsPGArray) {
-				markAsPGArrayCol(&grpTbl.asPGArrayCols, i)
-			} else if classifySQLJSONBExpr(key.expr, g.srcSchema.lookupColumnType) == sqlJSONBYes {
-				markAsPGArrayCol(&grpTbl.asJSONBCols, i)
-			}
-		}
-	}
-	srcScope := g.srcSchema.exprTypeScope()
-	for i, a := range g.aggs {
-		if a.fn == nil {
-			continue
-		}
-		outIdx := len(g.grpKeys) + i
-		setMemScalarType(&grpTbl.scalarTypes, outIdx, sqlTypeToMemScalarString(InferExprType(a.fn, srcScope)))
-		switch a.fn.Name {
-		case "ARRAY_AGG":
-			markAsPGArrayCol(&grpTbl.asPGArrayCols, outIdx)
-		case "MIN", "MAX", "ANY_VALUE":
-			if len(a.fn.Args) == 1 {
-				if id, ok := a.fn.Args[0].(*IdentExpr); ok && srcIsPGArray(id) {
-					markAsPGArrayCol(&grpTbl.asPGArrayCols, outIdx)
-				} else if exprProducesPGArray(a.fn.Args[0], srcIsPGArray) {
-					markAsPGArrayCol(&grpTbl.asPGArrayCols, outIdx)
-				}
-			}
-		}
-	}
+	populateStreamingGroupedSchema(grpTbl, g.srcSchema, g.grpKeys, g.aggs)
 
 	var havingCE *compiledMemExpr
 	if g.newHaving != nil {
@@ -3137,25 +3179,7 @@ func (ec *extendedExecCtx) tryEvalGroupByOverSpilledCTE(
 	grpSchema.databaseName = aliasedSchema.databaseName
 	grpSchema.catalogCtx = aliasedSchema.catalogCtx
 	grpSchema.sessionLookup = aliasedSchema.sessionLookup
-	for i, key := range acc.grpKeys {
-		if key.compiled != nil && key.compiled.slotOnly {
-			slot := key.compiled.slotIdx
-			if slot < len(aliasedSchema.scalarTypes) {
-				setMemScalarType(&grpSchema.scalarTypes, i, aliasedSchema.scalarTypes[slot])
-			}
-			if slot < len(aliasedSchema.dbTypes) {
-				setMemScalarType(&grpSchema.dbTypes, i, aliasedSchema.dbTypes[slot])
-			}
-		} else {
-			setMemScalarType(&grpSchema.scalarTypes, i, sqlTypeToMemScalarString(InferExprType(key.expr, aliasedSchema.exprTypeScope())))
-		}
-	}
-	srcScope := aliasedSchema.exprTypeScope()
-	for i, a := range acc.aggs {
-		if a.fn != nil {
-			setMemScalarType(&grpSchema.scalarTypes, len(acc.grpKeys)+i, sqlTypeToMemScalarString(InferExprType(a.fn, srcScope)))
-		}
-	}
+	populateStreamingGroupedSchema(grpSchema, aliasedSchema, acc.grpKeys, acc.aggs)
 
 	projCEs := make([]*compiledMemExpr, len(acc.newSel))
 	outCols := make([]string, len(acc.newSel))
@@ -3175,12 +3199,7 @@ func (ec *extendedExecCtx) tryEvalGroupByOverSpilledCTE(
 	}
 	outSchema := newMemTable(outCols)
 	for i, ce := range projCEs {
-		if ce.slotOnly && ce.slotIdx < len(grpSchema.scalarTypes) {
-			setMemScalarType(&outSchema.scalarTypes, i, grpSchema.scalarTypes[ce.slotIdx])
-		}
-		if ce.slotOnly && ce.slotIdx < len(grpSchema.dbTypes) {
-			setMemScalarType(&outSchema.dbTypes, i, grpSchema.dbTypes[ce.slotIdx])
-		}
+		copyProjectedExprMetadata(outSchema, grpSchema, i, acc.newSel[i].Expr, ce)
 	}
 	if len(colAliases) == 0 {
 		outSchema = normalizeDerivedMemTable(outSchema, stmt)
@@ -4347,10 +4366,12 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 		}
 	}
 
-	// Extract infallible single-table WHERE conjuncts on the physical table (only safe pre-join on INNER JOIN).
+	// Extract infallible single-table WHERE conjuncts on the physical table
+	// (only safe pre-join on INNER JOIN when JOIN ON itself is infallible so
+	// discarding rows pre-join cannot mask an error from residual ON).
 	var physOnlyWhere Expr
 	var physWhereCE *compiledMemExpr
-	if j.Kind == query.JoinInner && stmt.Where != nil {
+	if j.Kind == query.JoinInner && stmt.Where != nil && (j.OnExpr == nil || exprIsInfallibleNoSideEffects(j.OnExpr)) {
 		physColSet := make(map[string]bool, len(reqCols))
 		for _, cn := range reqCols {
 			physColSet[cn] = true
@@ -4906,9 +4927,8 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 	var physCurMem, physPkMem atomic.Int64
 	physStore := newJoinSpillStore(numParts, maxOpen, remBudget, &physCurMem, &physPkMem, "treedb-phys-join-*")
 	defer physStore.Close()
-	chunkTarget := chooseJoinSpillChunkTarget(remBudget, numParts)
-	pBufs := make([][]byte, numParts)
-	pRecs := make([]int, numParts)
+	physWriter := newJoinSpillPartitionWriter(physStore, ec.budget, numParts, remBudget)
+	defer physWriter.Release()
 	physRowBuf := make([]query.Value, len(reqCols))
 	var physTotal int64
 	var emittedAny bool
@@ -4960,20 +4980,15 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 				}
 			}
 			p := joinSpillPartIndex(joinSpillHashValue(physRowBuf[physKeySlots[0]], 0), numParts)
-			pBufs[p] = joinSpillAppendTuple(pBufs[p], physRowBuf)
-			pRecs[p]++
 			physTotal++
-			if len(pBufs[p]) >= chunkTarget {
-				if err := physStore.AppendChunk(p, pBufs[p], pRecs[p]); err != nil {
-					return err
-				}
-				pBufs[p] = pBufs[p][:0]
-				pRecs[p] = 0
+			if err := physWriter.WriteRow(p, physRowBuf); err != nil {
+				return err
 			}
 		}
 		return nil
 	})
 	if scanErr != nil {
+		physWriter.Release()
 		if !emittedAny && errors.Is(scanErr, collections.ErrColumnQueryPlanUnsupported) {
 			if hasAgg {
 				acc.reset()
@@ -4986,17 +5001,11 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 		}
 		return nil, true, scanErr
 	}
-	for p := range pBufs {
-		if pRecs[p] > 0 {
-			if err := physStore.AppendChunk(p, pBufs[p], pRecs[p]); err != nil {
-				if hasAgg {
-					acc.reset()
-				}
-				return nil, true, err
-			}
-			pBufs[p] = nil
-			pRecs[p] = 0
+	if err := physWriter.FlushAll(ec.ctx); err != nil {
+		if hasAgg {
+			acc.reset()
 		}
+		return nil, true, err
 	}
 	if err := physStore.SealForRead(); err != nil {
 		if hasAgg {
@@ -5389,13 +5398,18 @@ func (ec *extendedExecCtx) finalizeEmptyPhysicalProbeJoin(
 }
 
 func rewriteExprToJoinedSlots(e Expr, schema *memTable) Expr {
+	return rewriteExprToJoinedSlotsWithPrefix(e, schema, "__cb1b6_s")
+}
+
+func rewriteExprToJoinedSlotsWithPrefix(e Expr, schema *memTable, prefix string) Expr {
 	if e == nil {
 		return nil
 	}
+	rw := func(child Expr) Expr { return rewriteExprToJoinedSlotsWithPrefix(child, schema, prefix) }
 	switch n := e.(type) {
 	case *IdentExpr:
 		if slot, subParts, ok := schema.resolveIdentParts(n); ok {
-			slotName := fmt.Sprintf("__cb1b6_s%d", slot)
+			slotName := fmt.Sprintf("%s%d", prefix, slot)
 			if len(subParts) == 0 {
 				return &IdentExpr{Parts: []string{slotName}}
 			}
@@ -5405,82 +5419,82 @@ func rewriteExprToJoinedSlots(e Expr, schema *memTable) Expr {
 	case *BinaryExpr:
 		return &BinaryExpr{
 			Op:    n.Op,
-			Left:  rewriteExprToJoinedSlots(n.Left, schema),
-			Right: rewriteExprToJoinedSlots(n.Right, schema),
+			Left:  rw(n.Left),
+			Right: rw(n.Right),
 		}
 	case *UnaryExpr:
-		return &UnaryExpr{Op: n.Op, Child: rewriteExprToJoinedSlots(n.Child, schema)}
+		return &UnaryExpr{Op: n.Op, Child: rw(n.Child)}
 	case *BetweenExpr:
 		return &BetweenExpr{
-			Child:   rewriteExprToJoinedSlots(n.Child, schema),
-			Low:     rewriteExprToJoinedSlots(n.Low, schema),
-			High:    rewriteExprToJoinedSlots(n.High, schema),
+			Child:   rw(n.Child),
+			Low:     rw(n.Low),
+			High:    rw(n.High),
 			Negated: n.Negated,
 		}
 	case *InExpr:
 		list := make([]Expr, len(n.List))
 		for i, it := range n.List {
-			list[i] = rewriteExprToJoinedSlots(it, schema)
+			list[i] = rw(it)
 		}
-		return &InExpr{Child: rewriteExprToJoinedSlots(n.Child, schema), List: list, Negated: n.Negated}
+		return &InExpr{Child: rw(n.Child), List: list, Negated: n.Negated}
 	case *LikeExpr:
 		return &LikeExpr{
-			Child:           rewriteExprToJoinedSlots(n.Child, schema),
-			Pattern:         rewriteExprToJoinedSlots(n.Pattern, schema),
+			Child:           rw(n.Child),
+			Pattern:         rw(n.Pattern),
 			CaseInsensitive: n.CaseInsensitive,
 			Negated:         n.Negated,
 		}
 	case *CastExpr:
-		return &CastExpr{Expr: rewriteExprToJoinedSlots(n.Expr, schema), TargetType: n.TargetType}
+		return &CastExpr{Expr: rw(n.Expr), TargetType: n.TargetType}
 	case *arrayToStringCastExpr:
 		cp := *n
-		cp.Expr = rewriteExprToJoinedSlots(n.Expr, schema)
+		cp.Expr = rw(n.Expr)
 		return &cp
 	case *JSONPathExpr:
-		return &JSONPathExpr{Target: rewriteExprToJoinedSlots(n.Target, schema), Path: n.Path, AsText: n.AsText}
+		return &JSONPathExpr{Target: rw(n.Target), Path: n.Path, AsText: n.AsText}
 	case *ArrayExpr:
 		elems := make([]Expr, len(n.Elements))
 		for i, el := range n.Elements {
-			elems[i] = rewriteExprToJoinedSlots(el, schema)
+			elems[i] = rw(el)
 		}
 		return &ArrayExpr{Elements: elems}
 	case *SubscriptExpr:
 		return &SubscriptExpr{
-			Target: rewriteExprToJoinedSlots(n.Target, schema),
-			Index:  rewriteExprToJoinedSlots(n.Index, schema),
+			Target: rw(n.Target),
+			Index:  rw(n.Index),
 		}
 	case *CaseExpr:
 		whens := make([]CaseWhen, len(n.Whens))
 		for i, w := range n.Whens {
 			whens[i] = CaseWhen{
-				Cond:   rewriteExprToJoinedSlots(w.Cond, schema),
-				Result: rewriteExprToJoinedSlots(w.Result, schema),
+				Cond:   rw(w.Cond),
+				Result: rw(w.Result),
 			}
 		}
 		return &CaseExpr{
-			Operand: rewriteExprToJoinedSlots(n.Operand, schema),
+			Operand: rw(n.Operand),
 			Whens:   whens,
-			Else:    rewriteExprToJoinedSlots(n.Else, schema),
+			Else:    rw(n.Else),
 		}
 	case *FuncExpr:
 		cp := *n
 		if len(n.Args) > 0 {
 			cp.Args = make([]Expr, len(n.Args))
 			for i, a := range n.Args {
-				cp.Args[i] = rewriteExprToJoinedSlots(a, schema)
+				cp.Args[i] = rw(a)
 			}
 		}
 		if len(n.OrderBy) > 0 {
 			cp.OrderBy = make([]OrderByItem, len(n.OrderBy))
 			for i, ob := range n.OrderBy {
-				ob.Expr = rewriteExprToJoinedSlots(ob.Expr, schema)
+				ob.Expr = rw(ob.Expr)
 				cp.OrderBy[i] = ob
 			}
 		}
 		if len(n.WithinGroup) > 0 {
 			cp.WithinGroup = make([]OrderByItem, len(n.WithinGroup))
 			for i, ob := range n.WithinGroup {
-				ob.Expr = rewriteExprToJoinedSlots(ob.Expr, schema)
+				ob.Expr = rw(ob.Expr)
 				cp.WithinGroup[i] = ob
 			}
 		}
@@ -5490,30 +5504,30 @@ func rewriteExprToJoinedSlots(e Expr, schema *memTable) Expr {
 		if len(n.Func.Args) > 0 {
 			newFn.Args = make([]Expr, len(n.Func.Args))
 			for i, a := range n.Func.Args {
-				newFn.Args[i] = rewriteExprToJoinedSlots(a, schema)
+				newFn.Args[i] = rw(a)
 			}
 		}
 		newOver := *n.Over
 		if len(n.Over.PartitionBy) > 0 {
 			newOver.PartitionBy = make([]Expr, len(n.Over.PartitionBy))
 			for i, p := range n.Over.PartitionBy {
-				newOver.PartitionBy[i] = rewriteExprToJoinedSlots(p, schema)
+				newOver.PartitionBy[i] = rw(p)
 			}
 		}
 		if len(n.Over.OrderBy) > 0 {
 			newOver.OrderBy = make([]OrderByItem, len(n.Over.OrderBy))
 			for i, ob := range n.Over.OrderBy {
-				ob.Expr = rewriteExprToJoinedSlots(ob.Expr, schema)
+				ob.Expr = rw(ob.Expr)
 				newOver.OrderBy[i] = ob
 			}
 		}
 		if n.Over.Frame != nil {
 			fc := *n.Over.Frame
 			if fc.Start.Offset != nil {
-				fc.Start.Offset = rewriteExprToJoinedSlots(fc.Start.Offset, schema)
+				fc.Start.Offset = rw(fc.Start.Offset)
 			}
 			if fc.End.Offset != nil {
-				fc.End.Offset = rewriteExprToJoinedSlots(fc.End.Offset, schema)
+				fc.End.Offset = rw(fc.End.Offset)
 			}
 			newOver.Frame = &fc
 		}
@@ -5529,19 +5543,11 @@ func (ec *extendedExecCtx) finalizeNonAggJoinedRows(
 	joinedSchema *memTable,
 	rows [][]query.Value,
 ) (*memTable, error) {
-	// Give every column of joinedSchema a collision-free slot name (__cb1b6_s<idx>)
-	// and rewrite resolved table-qualified/bare identifiers in SELECT and ORDER BY
-	// against joinedSchema BEFORE handing off to evalSelectWithModeHint. This
-	// preserves exact multi-table qualifier disambiguation (e.g., a.val vs b.val)
-	// and output column display names without losing joinedSchema.qualIndex.
-	slotCols := make([]string, len(joinedSchema.columns))
-	for i := range slotCols {
-		slotCols[i] = fmt.Sprintf("__cb1b6_s%d", i)
-	}
-	joinedTbl := newMemTable(slotCols)
-	joinedTbl.inheritColumnMetadata(joinedSchema)
-	joinedTbl.rows = rows
-
+	// Give every column of joinedSchema a collision-free slot name distinct from
+	// all explicit and default SELECT output names, and rewrite resolved
+	// table-qualified/bare identifiers in SELECT and ORDER BY against joinedSchema
+	// BEFORE handing off to evalSelectWithModeHint.
+	usedOutNames := make(map[string]bool, len(stmt.Select))
 	postSel := make([]SelectItem, len(stmt.Select))
 	selectAliasSet := make(map[string]bool, len(stmt.Select))
 	for i, item := range stmt.Select {
@@ -5551,10 +5557,46 @@ func (ec *extendedExecCtx) finalizeNonAggJoinedRows(
 		}
 		if item.Alias != "" {
 			selectAliasSet[item.Alias] = true
+			usedOutNames[item.Alias] = true
 		} else {
-			postSel[i].Alias = joinedSchema.defaultProjectionName(item.Expr, fmt.Sprintf("col%d", i))
+			defName := joinedSchema.defaultProjectionName(item.Expr, fmt.Sprintf("col%d", i))
+			postSel[i].Alias = defName
+			usedOutNames[defName] = true
 		}
-		postSel[i].Expr = rewriteExprToJoinedSlots(item.Expr, joinedSchema)
+	}
+	slotPrefix := "__cb1b6_s"
+	for {
+		collides := false
+		for i := range joinedSchema.columns {
+			if usedOutNames[fmt.Sprintf("%s%d", slotPrefix, i)] {
+				collides = true
+				break
+			}
+		}
+		if !collides {
+			break
+		}
+		slotPrefix += "_"
+	}
+	slotCols := make([]string, len(joinedSchema.columns))
+	for i := range slotCols {
+		slotCols[i] = fmt.Sprintf("%s%d", slotPrefix, i)
+	}
+	joinedTbl := newMemTable(slotCols)
+	joinedTbl.inheritColumnMetadata(joinedSchema)
+	joinedTbl.rows = rows
+
+	rewriteSlotIdent := func(e Expr) Expr {
+		if slotPrefix == "__cb1b6_s" {
+			return rewriteExprToJoinedSlots(e, joinedSchema)
+		}
+		return rewriteExprToJoinedSlotsWithPrefix(e, joinedSchema, slotPrefix)
+	}
+	for i, item := range stmt.Select {
+		if item.Star {
+			continue
+		}
+		postSel[i].Expr = rewriteSlotIdent(item.Expr)
 	}
 	postOrd := make([]OrderByItem, len(stmt.OrderBy))
 	for i, ob := range stmt.OrderBy {
@@ -5568,7 +5610,7 @@ func (ec *extendedExecCtx) finalizeNonAggJoinedRows(
 		if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 && selectAliasSet[id.Parts[0]] {
 			continue
 		}
-		postOrd[i].Expr = rewriteExprToJoinedSlots(ob.Expr, joinedSchema)
+		postOrd[i].Expr = rewriteSlotIdent(ob.Expr)
 	}
 
 	synthName := fmt.Sprintf("__cb1b6_join_src_%d", len(ec.ctes))
@@ -5615,9 +5657,8 @@ func (ec *extendedExecCtx) ensurePartitionedSource(
 	}
 	var curM, pkM atomic.Int64
 	st := newJoinSpillStore(numParts, maxOpen, remBudget, &curM, &pkM, "treedb-join-part-*")
-	chunkTarget := chooseJoinSpillChunkTarget(remBudget, numParts)
-	pBufs := make([][]byte, numParts)
-	pRecs := make([]int, numParts)
+	w := newJoinSpillPartitionWriter(st, ec.budget, numParts, remBudget)
+	defer w.Release()
 	var total int64
 
 	writeRow := func(row []query.Value) error {
@@ -5636,17 +5677,8 @@ func (ec *extendedExecCtx) ensurePartitionedSource(
 		if !kv.IsNullOrMissing() {
 			p = joinSpillPartIndex(joinSpillHashValue(kv, 0), numParts)
 		}
-		pBufs[p] = joinSpillAppendTuple(pBufs[p], row)
-		pRecs[p]++
 		total++
-		if len(pBufs[p]) >= chunkTarget {
-			if err := st.AppendChunk(p, pBufs[p], pRecs[p]); err != nil {
-				return err
-			}
-			pBufs[p] = pBufs[p][:0]
-			pRecs[p] = 0
-		}
-		return nil
+		return w.WriteRow(p, row)
 	}
 
 	if mem != nil {
@@ -5665,13 +5697,9 @@ func (ec *extendedExecCtx) ensurePartitionedSource(
 			}
 		}
 	}
-	for p := range pBufs {
-		if pRecs[p] > 0 {
-			if err := st.AppendChunk(p, pBufs[p], pRecs[p]); err != nil {
-				st.Close()
-				return nil, false, err
-			}
-		}
+	if err := w.FlushAll(ec.ctx); err != nil {
+		st.Close()
+		return nil, false, err
 	}
 	if err := st.SealForRead(); err != nil {
 		st.Close()
@@ -5746,14 +5774,7 @@ func (ec *extendedExecCtx) resolveJoinSpillSource(
 			}
 			outSchema := newMemTable(outCols)
 			for i, ce := range projCEs {
-				if ce.slotOnly && ce.slotIdx < len(aliasedSrc.scalarTypes) {
-					setMemScalarType(&outSchema.scalarTypes, i, aliasedSrc.scalarTypes[ce.slotIdx])
-				} else {
-					setMemScalarType(&outSchema.scalarTypes, i, sqlTypeToMemScalarString(InferExprType(sub.Select[i].Expr, aliasedSrc.exprTypeScope())))
-				}
-				if ce.slotOnly && ce.slotIdx < len(aliasedSrc.dbTypes) {
-					setMemScalarType(&outSchema.dbTypes, i, aliasedSrc.dbTypes[ce.slotIdx])
-				}
+				copyProjectedExprMetadata(outSchema, aliasedSrc, i, sub.Select[i].Expr, ce)
 			}
 			outSchema = normalizeDerivedMemTable(outSchema, sub)
 			if len(colAliases) > 0 {
@@ -5782,11 +5803,10 @@ func (ec *extendedExecCtx) resolveJoinSpillSource(
 			}
 			var curM, pkM atomic.Int64
 			st := newJoinSpillStore(numParts, maxOpen, remBudget, &curM, &pkM, "treedb-subq-proj-*")
-			chunkTarget := chooseJoinSpillChunkTarget(remBudget, numParts)
+			w := newJoinSpillPartitionWriter(st, ec.budget, numParts, remBudget)
+			defer w.Release()
 			var scratch []byte
 			var total int64
-			pBufs := make([][]byte, numParts)
-			pRecs := make([]int, numParts)
 			for p := 0; p < srcRel.numParts; p++ {
 				if err := srcRel.forEachPartitionRow(ec.ctx, p, &scratch, func(row []query.Value) error {
 					if whereCE != nil {
@@ -5810,29 +5830,16 @@ func (ec *extendedExecCtx) resolveJoinSpillSource(
 					if outPartSlot >= 0 && !outRow[outPartSlot].IsNullOrMissing() {
 						dstP = joinSpillPartIndex(joinSpillHashValue(outRow[outPartSlot], 0), numParts)
 					}
-					pBufs[dstP] = joinSpillAppendTuple(pBufs[dstP], outRow)
-					pRecs[dstP]++
 					total++
-					if len(pBufs[dstP]) >= chunkTarget {
-						if err := st.AppendChunk(dstP, pBufs[dstP], pRecs[dstP]); err != nil {
-							return err
-						}
-						pBufs[dstP] = pBufs[dstP][:0]
-						pRecs[dstP] = 0
-					}
-					return nil
+					return w.WriteRow(dstP, outRow)
 				}); err != nil {
 					st.Close()
 					return nil, nil, false, err
 				}
 			}
-			for p := range pBufs {
-				if pRecs[p] > 0 {
-					if err := st.AppendChunk(p, pBufs[p], pRecs[p]); err != nil {
-						st.Close()
-						return nil, nil, false, err
-					}
-				}
+			if err := w.FlushAll(ec.ctx); err != nil {
+				st.Close()
+				return nil, nil, false, err
 			}
 			if err := st.SealForRead(); err != nil {
 				st.Close()
@@ -6507,12 +6514,7 @@ func (ec *extendedExecCtx) tryEvalJoinWindowTopKOverSpilledCTE(
 			setMemScalarType(&outSchema.scalarTypes, i, "INT64")
 			continue
 		}
-		if ce.slotOnly && ce.slotIdx < len(joinedSchema.scalarTypes) {
-			setMemScalarType(&outSchema.scalarTypes, i, joinedSchema.scalarTypes[ce.slotIdx])
-		}
-		if ce.slotOnly && ce.slotIdx < len(joinedSchema.dbTypes) {
-			setMemScalarType(&outSchema.dbTypes, i, joinedSchema.dbTypes[ce.slotIdx])
-		}
+		copyProjectedExprMetadata(outSchema, joinedSchema, i, stmt.Select[i].Expr, ce)
 	}
 	if len(colAliases) == 0 {
 		outSchema = normalizeDerivedMemTable(outSchema, stmt)
@@ -6877,7 +6879,6 @@ func (ec *extendedExecCtx) execGraceHashJoinPartition(
 		subParts := 8
 		subMaxOpen := 8
 		subMem := remBudget / 2
-		subChunkTarget := chooseJoinSpillChunkTarget(subMem, subParts)
 		var lCur, lPk, rCur, rPk atomic.Int64
 		subLeftStore := newJoinSpillStore(subParts, subMaxOpen, subMem, &lCur, &lPk, "treedb-subpart-l-*")
 		defer subLeftStore.Close()
@@ -6886,8 +6887,8 @@ func (ec *extendedExecCtx) execGraceHashJoinPartition(
 
 		seed := uint64(depth + 1)
 		repart := func(src *spilledCTERel, keySlots []int, dst *queryspill.Store, keepNulls bool) error {
-			bufs := make([][]byte, subParts)
-			recs := make([]int, subParts)
+			w := newJoinSpillPartitionWriter(dst, ec.budget, subParts, subMem)
+			defer w.Release()
 			kBuf := make([]query.Value, len(keySlots))
 			var sc []byte
 			if err := src.forEachPartitionRow(ec.ctx, partIdx, &sc, func(row []query.Value) error {
@@ -6906,25 +6907,12 @@ func (ec *extendedExecCtx) execGraceHashJoinPartition(
 				if allNonNull {
 					spIdx = joinSpillPartIndex(joinSpillHashTuple(kBuf, seed), subParts)
 				}
-				bufs[spIdx] = joinSpillAppendTuple(bufs[spIdx], row)
-				recs[spIdx]++
-				if len(bufs[spIdx]) >= subChunkTarget {
-					if err := dst.AppendChunk(spIdx, bufs[spIdx], recs[spIdx]); err != nil {
-						return err
-					}
-					bufs[spIdx] = bufs[spIdx][:0]
-					recs[spIdx] = 0
-				}
-				return nil
+				return w.WriteRow(spIdx, row)
 			}); err != nil {
 				return err
 			}
-			for spIdx := range bufs {
-				if recs[spIdx] > 0 {
-					if err := dst.AppendChunk(spIdx, bufs[spIdx], recs[spIdx]); err != nil {
-						return err
-					}
-				}
+			if err := w.FlushAll(ec.ctx); err != nil {
+				return err
 			}
 			return dst.SealForRead()
 		}
@@ -7239,32 +7227,75 @@ func (ec *extendedExecCtx) execChunkedBlockHashJoin(
 	onCondCE *compiledMemExpr,
 	emit func(row []query.Value) error,
 ) error {
-	if blockBudget < 32<<10 {
-		blockBudget = 32 << 10
+	remBudget := ec.remainingSpillBudget()
+	if blockBudget <= 0 || (remBudget > 0 && blockBudget > remBudget) {
+		blockBudget = remBudget
+	}
+	if blockBudget <= 0 {
+		return query.ErrMemoryLimitExceeded
 	}
 	var (
-		block     [][]query.Value
-		blockUsed int64
-		lScratch  []byte
+		block        [][]query.Value
+		blockCharged int64
+		lScratch     []byte
 	)
+	releaseBlock := func() {
+		if blockCharged > 0 {
+			ec.budget.releaseBytes(blockCharged)
+			blockCharged = 0
+		}
+		block = block[:0]
+	}
+	defer releaseBlock()
+
+	perRowOverhead := int64(40)
+	if isLeftJoin {
+		perRowOverhead++
+	}
 	flushBlock := func() error {
 		if len(block) == 0 {
 			return nil
 		}
 		err := ec.execStreamRightAgainstBuildLeft(block, rightPart, partIdx, leftKeySlots, rightKeySlots, isLeftJoin, onCondCE, emit)
-		block = block[:0]
-		blockUsed = 0
+		releaseBlock()
 		return err
 	}
 	if err := leftPart.forEachPartitionRow(ec.ctx, partIdx, &lScratch, func(lr []query.Value) error {
-		est := estimateRowBytes(lr)
-		if len(block) > 0 && blockUsed+est > blockBudget {
+		rowCost := estimateRowBytes(lr) + perRowOverhead
+		baseCost := int64(0)
+		if len(block) == 0 {
+			baseCost = 64
+		}
+		if len(block) > 0 && blockCharged+rowCost > blockBudget {
 			if err := flushBlock(); err != nil {
 				return err
 			}
+			baseCost = 64
 		}
+		if blockCharged+rowCost+baseCost > blockBudget {
+			return query.ErrMemoryLimitExceeded
+		}
+		charge := rowCost + baseCost
+		if err := ec.budget.addBytes(charge); err != nil {
+			ec.budget.releaseBytes(charge)
+			if len(block) > 0 && errors.Is(err, query.ErrMemoryLimitExceeded) {
+				if fErr := flushBlock(); fErr != nil {
+					return fErr
+				}
+				charge = rowCost + 64
+				if charge > blockBudget {
+					return query.ErrMemoryLimitExceeded
+				}
+				if err2 := ec.budget.addBytes(charge); err2 != nil {
+					ec.budget.releaseBytes(charge)
+					return err2
+				}
+			} else {
+				return err
+			}
+		}
+		blockCharged += charge
 		block = append(block, lr)
-		blockUsed += est
 		return nil
 	}); err != nil {
 		return err

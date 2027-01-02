@@ -1305,4 +1305,58 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 		got := cb1b6QueryRows(t, tightDB, q)
 		cb1b6AssertRowsEqual(t, "derived_partial_col_aliases", got, want)
 	})
+
+	// treedb-autoreview P1: joinSpillPartitionWriter must strictly bound staging
+	// buffers against memBudget, reject oversized frames > maxFrameBytes, and
+	// release all staging reservations on FlushAll/Release.
+	t.Run("join_spill_partition_writer_budget_and_frame_cap", func(t *testing.T) {
+		var curM, pkM atomic.Int64
+		st := newJoinSpillStore(4, 4, 4096, &curM, &pkM, "treedb-writer-test-*")
+		defer st.Close()
+		budget := &memBudget{limit: 8192}
+		w := newJoinSpillPartitionWriter(st, budget, 4, 4096)
+		defer w.Release()
+		for i := 0; i < 20; i++ {
+			if err := w.WriteRow(i%4, []query.Value{query.Int64Value(int64(i)), query.StringValue("payload")}); err != nil {
+				t.Fatalf("WriteRow(%d): %v", i, err)
+			}
+		}
+		oversized := []query.Value{query.StringValue(strings.Repeat("x", 5000))}
+		if err := w.WriteRow(0, oversized); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded for frame > maxFrameBytes, got %v", err)
+		}
+		if err := w.FlushAll(context.Background()); err != nil {
+			t.Fatalf("FlushAll: %v", err)
+		}
+		if budget.used != 0 {
+			t.Fatalf("expected budget.used == 0 after FlushAll, got %d", budget.used)
+		}
+	})
+
+	// treedb-autoreview P2: synthetic slot names in finalizeNonAggJoinedRows must
+	// not collide with explicit SELECT aliases such as __cb1b6_s0.
+	t.Run("order_by_slot_alias_collision_avoided", func(t *testing.T) {
+		q := `WITH c AS (SELECT 1 AS k UNION ALL SELECT 2 AS k)
+			SELECT h.Age AS __cb1b6_s0, h.WatchID
+			FROM hits h
+			INNER JOIN c ON h.RegionID = c.k
+			ORDER BY h.WatchID
+			LIMIT 5`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, tightDB, q)
+		cb1b6AssertRowsEqual(t, "slot_alias_collision", got, want)
+	})
+
+	// Codex P2: mixed decoded JSON + SQL text GROUP BY keys must preserve parity.
+	t.Run("mixed_json_groupby_key_parity", func(t *testing.T) {
+		q := `WITH c AS (SELECT k, j FROM cb1b6_json_setop)
+			SELECT COUNT(*) AS cnt
+			FROM hits h
+			INNER JOIN c ON h.RegionID = c.k
+			GROUP BY CASE WHEN h.Age > 30 THEN c.j ELSE 'hello' END
+			ORDER BY cnt`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, tightDB, q)
+		cb1b6AssertRowsEqual(t, "mixed_json_groupby", got, want)
+	})
 }

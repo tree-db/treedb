@@ -1928,3 +1928,225 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 		cb1b6AssertRowsEqual(t, "spilled_setop_computed_uuid_uppercase_literal", got, want)
 	})
 }
+
+func TestCB1B10_BudgetedJoinPushdownOver8192_AndSpillProbePrefilter(t *testing.T) {
+	mgr, refDB, cleanup := cb1b6OpenTestDB(t)
+	defer cleanup()
+
+	// Seed a flushed columnar table with 10,000 distinct UserIDs and 8,500
+	// distinct string keys so Branch A (>8,192 keys) and Branch B (spilled
+	// build probe prefilter) are both exercised cleanly.
+	cb1b6ExecMust(t, refDB, `CREATE TABLE cb1b10_hits (
+		WatchID BIGINT NOT NULL,
+		UserID BIGINT NOT NULL,
+		KeyStr TEXT NOT NULL,
+		RegionID INT NOT NULL,
+		HasGCLID SMALLINT NOT NULL,
+		Payload BIGINT NOT NULL
+	) ENGINE = column`)
+
+	const totalRows = 12000
+	const batchSize = 500
+	var b strings.Builder
+	for start := 0; start < totalRows; start += batchSize {
+		end := start + batchSize
+		if end > totalRows {
+			end = totalRows
+		}
+		b.Reset()
+		b.WriteString(`INSERT INTO cb1b10_hits (_id, WatchID, UserID, KeyStr, RegionID, HasGCLID, Payload) VALUES `)
+		for i := start; i < end; i++ {
+			if i > start {
+				b.WriteByte(',')
+			}
+			uid := int64((i % 10000) + 1)
+			keyStr := fmt.Sprintf("k%05d", (i%9000)+1)
+			reg := (i % 10) + 1
+			hasG := 0
+			if uid <= 8500 {
+				hasG = 1
+			}
+			fmt.Fprintf(&b, "('%d',%d,%d,'%s',%d,%d,%d)", i+1, i+1, uid, keyStr, reg, hasG, (i%97)+1)
+		}
+		cb1b6ExecMust(t, refDB, b.String())
+	}
+	col, err := mgr.OpenCollection("cb1b10_hits")
+	if err != nil {
+		t.Fatalf("open cb1b10_hits: %v", err)
+	}
+	if _, err := col.FlushColumnarBuffer(); err != nil {
+		t.Fatalf("FlushColumnarBuffer(cb1b10_hits): %v", err)
+	}
+
+	rawLoads := cb1b6TrackRawLoads(t)
+	var spillDirsMu sync.Mutex
+	var spillDirs []string
+	var branchADistinct atomic.Int64
+	var branchBPrefilterDistinct atomic.Int64
+	var branchBShortCircuit atomic.Int64
+	var graceLeftRows atomic.Int64
+
+	hooks := &joinCTESpillTestHooks{
+		onSpillDir: func(dir string) {
+			spillDirsMu.Lock()
+			spillDirs = append(spillDirs, dir)
+			spillDirsMu.Unlock()
+		},
+		onSmallSidePushdown: func(table string, _ []string, distinctKeys int, _ bool) {
+			if table == "cb1b10_hits" {
+				branchADistinct.Store(int64(distinctKeys))
+			}
+		},
+		onSpillProbePrefilter: func(table string, _ []string, distinctKeys int, shortCircuited bool) {
+			if table == "cb1b10_hits" {
+				branchBPrefilterDistinct.Store(int64(distinctKeys))
+				if shortCircuited {
+					branchBShortCircuit.Add(1)
+				}
+			}
+		},
+		onGraceHashJoin: func(leftRows, _ int64, _ int, _ bool) {
+			graceLeftRows.Store(leftRows)
+		},
+	}
+	prevHooks := testJoinCTESpillHooks.Swap(hooks)
+	defer testJoinCTESpillHooks.Store(prevHooks)
+
+	t.Run("branch_a_over_8192_distinct_int_keys_q079_shape", func(t *testing.T) {
+		genDB := OpenDB(mgr, WithMaxMemoryBytes(64<<20))
+		defer func() { _ = genDB.Close() }()
+		q := `SELECT h.RegionID, COUNT(*) AS cnt, SUM(h.Payload) AS sum_p
+			FROM cb1b10_hits h
+			INNER JOIN (
+				SELECT UserID, MIN(Payload) AS min_p
+				FROM cb1b10_hits
+				WHERE HasGCLID = 1
+				GROUP BY UserID
+			) p ON h.UserID = p.UserID
+			WHERE h.Payload >= p.min_p
+			GROUP BY h.RegionID
+			ORDER BY h.RegionID`
+		want := cb1b6QueryRows(t, refDB, q)
+		rawLoads.Store(0)
+		branchADistinct.Store(0)
+		got := cb1b6QueryRows(t, genDB, q)
+		if n := rawLoads.Load(); n != 0 {
+			t.Fatalf("expected 0 raw loads on cb1b10_hits, got %d", n)
+		}
+		if d := branchADistinct.Load(); d <= smallSideJoinPushdownMaxKeys {
+			t.Fatalf("expected Branch A budgeted pushdown with > %d distinct int keys, got %d", smallSideJoinPushdownMaxKeys, d)
+		}
+		cb1b6AssertRowsEqual(t, "branch_a_over_8192_int", got, want)
+	})
+
+	t.Run("branch_a_over_8192_distinct_string_keys", func(t *testing.T) {
+		genDB := OpenDB(mgr, WithMaxMemoryBytes(64<<20))
+		defer func() { _ = genDB.Close() }()
+		q := `SELECT h.RegionID, COUNT(*) AS cnt
+			FROM cb1b10_hits h
+			INNER JOIN (
+				SELECT KeyStr, COUNT(*) AS c
+				FROM cb1b10_hits
+				GROUP BY KeyStr
+			) p ON h.KeyStr = p.KeyStr
+			GROUP BY h.RegionID
+			ORDER BY h.RegionID`
+		want := cb1b6QueryRows(t, refDB, q)
+		rawLoads.Store(0)
+		branchADistinct.Store(0)
+		got := cb1b6QueryRows(t, genDB, q)
+		if n := rawLoads.Load(); n != 0 {
+			t.Fatalf("expected 0 raw loads on cb1b10_hits, got %d", n)
+		}
+		if d := branchADistinct.Load(); d <= smallSideJoinPushdownMaxKeys {
+			t.Fatalf("expected Branch A budgeted pushdown with > %d distinct string keys, got %d", smallSideJoinPushdownMaxKeys, d)
+		}
+		cb1b6AssertRowsEqual(t, "branch_a_over_8192_str", got, want)
+	})
+
+	t.Run("branch_b_spilled_build_probe_prefilter_skips_nonmatching_rows", func(t *testing.T) {
+		// Tight 512 KiB budget forces build CTE `p` (~3,100 (WatchID, Payload, KeyStr)
+		// groups across 25 distinct Payload keys) to spill via queryspill.Store while
+		// still fitting its 25 distinct Payload keys in Branch B's budgeted probe
+		// prefilter (~3.2 KiB << 64 KiB), skipping ~74% of the 12,000 probe rows!
+		tightDB := OpenDB(mgr, WithMaxMemoryBytes(512<<10))
+		defer func() { _ = tightDB.Close() }()
+		q := `WITH p AS (
+				SELECT WatchID, Payload, KeyStr, COUNT(*) AS c
+				FROM cb1b10_hits
+				WHERE Payload <= 25
+				GROUP BY WatchID, Payload, KeyStr
+			)
+			SELECT h.RegionID, COUNT(*) AS cnt
+			FROM cb1b10_hits h
+			INNER JOIN p ON h.Payload = p.Payload
+			GROUP BY h.RegionID
+			ORDER BY h.RegionID`
+		want := cb1b6QueryRows(t, refDB, q)
+		branchBPrefilterDistinct.Store(0)
+		graceLeftRows.Store(0)
+		got := cb1b6QueryRows(t, tightDB, q)
+		cb1b6AssertRowsEqual(t, "branch_b_spilled_probe_prefilter", got, want)
+		if pf := branchBPrefilterDistinct.Load(); pf != 25 {
+			t.Fatalf("expected Branch B probe prefilter to collect 25 distinct keys from spilled build, got %d", pf)
+		}
+		if lr := graceLeftRows.Load(); lr >= 4000 {
+			t.Fatalf("expected Branch B probe prefilter to prune probe rows well below 4000, got %d", lr)
+		}
+	})
+
+	t.Run("branch_b_spilled_all_null_keys_short_circuit", func(t *testing.T) {
+		tightDB := OpenDB(mgr, WithMaxMemoryBytes(512<<10))
+		defer func() { _ = tightDB.Close() }()
+		q := `WITH null_p AS (
+				SELECT KeyStr, MIN(CASE WHEN UserID < 0 THEN UserID END) AS UserID, COUNT(*) AS c
+				FROM cb1b10_hits
+				WHERE UserID <= 3000
+				GROUP BY KeyStr
+			)
+			SELECT COUNT(*) AS cnt
+			FROM cb1b10_hits h
+			INNER JOIN null_p np ON h.UserID = np.UserID`
+		want := cb1b6QueryRows(t, refDB, q)
+		branchBShortCircuit.Store(0)
+		rawLoads.Store(0)
+		got := cb1b6QueryRows(t, tightDB, q)
+		cb1b6AssertRowsEqual(t, "branch_b_all_null_short_circuit", got, want)
+		if len(got) != 1 || got[0][0] != int64(0) {
+			t.Fatalf("expected [[0]] for ungrouped COUNT(*) on all-NULL spilled build, got %v", got)
+		}
+		if n := rawLoads.Load(); n != 0 {
+			t.Fatalf("expected 0 raw loads on cb1b10_hits, got %d", n)
+		}
+		if sc := branchBShortCircuit.Load(); sc != 1 {
+			t.Fatalf("expected Branch B all-NULL spilled build short-circuit to trigger once, got %d", sc)
+		}
+	})
+
+	t.Run("tight_budget_declines_branch_a_to_grace_join_no_oom", func(t *testing.T) {
+		tightDB := OpenDB(mgr, WithMaxMemoryBytes(512<<10))
+		defer func() { _ = tightDB.Close() }()
+		q := `SELECT h.RegionID, COUNT(*) AS cnt
+			FROM cb1b10_hits h
+			INNER JOIN (
+				SELECT UserID, COUNT(*) AS c
+				FROM cb1b10_hits
+				WHERE UserID <= 3000
+				GROUP BY UserID
+			) p ON h.UserID = p.UserID
+			GROUP BY h.RegionID
+			ORDER BY h.RegionID`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, tightDB, q)
+		cb1b6AssertRowsEqual(t, "tight_budget_grace_join_fallback", got, want)
+	})
+
+	spillDirsMu.Lock()
+	dirsCopy := append([]string(nil), spillDirs...)
+	spillDirsMu.Unlock()
+	for _, dir := range dirsCopy {
+		if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+			t.Fatalf("leaked join spill temp dir: %s", dir)
+		}
+	}
+}

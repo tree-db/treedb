@@ -307,12 +307,15 @@ func TestCOWBulkBloomBudgetAccountingAndReconciliation(t *testing.T) {
 				}
 				maxBloom := cowBulkBloomCharge(cowBulkTierFanout * batchN)
 				actualBloom := cowBulkBloomCharge(batchN)
-				if actualBloom >= maxBloom {
+				maxSuffix8 := cowBulkSuffix8PlannedSliceCharge(cowBulkTierFanout * batchN)
+				actualSuffix8 := cowBulkSuffix8SliceCharge(batchN)
+				if actualBloom >= maxBloom || (bytesToStringZeroCopy && actualSuffix8 >= maxSuffix8) {
 					ret := pCancel.Cancel()
 					ret.Drain()
-					t.Fatalf("test precondition failed: actualBloom=%d >= maxBloom=%d", actualBloom, maxBloom)
+					t.Fatalf("test precondition failed: actualBloom=%d >= maxBloom=%d or actualSuffix8=%d >= maxSuffix8=%d",
+						actualBloom, maxBloom, actualSuffix8, maxSuffix8)
 				}
-				wantNodes := est.Nodes - (maxBloom - actualBloom)
+				wantNodes := est.Nodes - (maxBloom - actualBloom) - (maxSuffix8 - actualSuffix8)
 				if pCancel.Charge().Nodes != wantNodes {
 					ret := pCancel.Cancel()
 					ret.Drain()
@@ -331,10 +334,12 @@ func TestCOWBulkBloomBudgetAccountingAndReconciliation(t *testing.T) {
 			if batchIdx == cowBulkTierFanout-1 {
 				maxBloom := cowBulkBloomCharge(cowBulkTierFanout * batchN)
 				actualBloom := cowBulkBloomCharge(batchN)
-				wantNodes := est.Nodes - (maxBloom - actualBloom)
+				maxSuffix8 := cowBulkSuffix8PlannedSliceCharge(cowBulkTierFanout * batchN)
+				actualSuffix8 := cowBulkSuffix8SliceCharge(batchN)
+				wantNodes := est.Nodes - (maxBloom - actualBloom) - (maxSuffix8 - actualSuffix8)
 				if p.Charge().Nodes != wantNodes {
-					t.Fatalf("compacted Nodes=%d want %d (est.Nodes=%d maxBloom=%d actualBloom=%d)",
-						p.Charge().Nodes, wantNodes, est.Nodes, maxBloom, actualBloom)
+					t.Fatalf("compacted Nodes=%d want %d (est.Nodes=%d maxBloom=%d actualBloom=%d maxSuffix8=%d actualSuffix8=%d)",
+						p.Charge().Nodes, wantNodes, est.Nodes, maxBloom, actualBloom, maxSuffix8, actualSuffix8)
 				}
 				// Verify ReservedBytes and TotalBytes reflect the reconciled charge exactly.
 				during := b.Stats()

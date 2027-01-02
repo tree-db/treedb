@@ -338,6 +338,32 @@ func TestJoinSmallSideColumnarPushdown_Q041_Q073_Q100_ZeroFullTableLoad(t *testi
 	}
 	cb1b6AssertRowsEqual(t, "q041", got041, want041)
 
+	// 1b. q041 join stage directly (without the RANK() Top-K wrapper, which
+	// #2572's fused deferred window Top-K hook handles directly with 0 raw loads):
+	// verifies small-side columnar IN pushdown on hits x INNER JOIN b.
+	q041Join := `WITH b AS (
+			SELECT UserAgent AS ua, COUNT(*) AS n
+			FROM hits
+			WHERE WindowClientHeight > 0
+			GROUP BY UserAgent
+			ORDER BY n DESC, ua
+			LIMIT 5
+		)
+		SELECT x.UserAgent AS ua, x.WindowClientHeight AS wch, COUNT(*) AS n
+		FROM hits x
+		INNER JOIN b ON x.UserAgent = b.ua
+		WHERE x.WindowClientHeight > 0
+		GROUP BY x.UserAgent, x.WindowClientHeight
+		ORDER BY n DESC, ua, wch
+		LIMIT 20`
+	want041Join := refQuery(q041Join)
+	rawLoads.Store(0)
+	got041Join := cb1b6QueryRows(t, db, q041Join)
+	if n := rawLoads.Load(); n != 0 {
+		t.Fatalf("q041_join: expected 0 raw loadCollectionToMemTable calls on hits, got %d", n)
+	}
+	cb1b6AssertRowsEqual(t, "q041_join", got041Join, want041Join)
+
 	// 2. q073: hits h JOIN derived subquery rc on composite (RegionID, CounterClass) + COUNT(DISTINCT)
 	q073 := `SELECT h.NetMajor, COUNT(*) AS hit_count, COUNT(DISTINCT h.RegionID) AS regions, SUM(h.IsRefresh) AS refreshes
 		FROM hits h

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
@@ -929,6 +930,7 @@ type pooledInsertDocsSlab struct {
 	provided           []bool
 	nestedProvided     []bool
 	directFields       []docDirectField
+	prefixBuf          []byte
 	cells              []collections.RowValue
 	assigned           []bool
 	scratch            []byte
@@ -1011,6 +1013,11 @@ func releasePooledInsertDocsSlab(s *pooledInsertDocsSlab) {
 	} else {
 		s.scratch = s.scratch[:0]
 	}
+	if cap(s.prefixBuf) > 4<<10 {
+		s.prefixBuf = nil
+	} else {
+		s.prefixBuf = s.prefixBuf[:0]
+	}
 	insertDocsSlabPool.Put(s)
 }
 
@@ -1044,9 +1051,12 @@ func prepareInsertDocsWithMetaPooled(
 }
 
 type docDirectField struct {
-	colIdx     int
-	key        string
-	jsonPrefix string
+	colIdx      int
+	stmtColIdx  int
+	prefixStart int
+	prefixEnd   int
+	key         string
+	jsonPrefix  string
 }
 
 type docExtraDomainCol struct {
@@ -1101,7 +1111,143 @@ func decodeDocJSONCellValue(col collections.RowColumnDef, rv collections.RowValu
 	return parsed, nil
 }
 
+const docPKHexDigits = "0123456789abcdef"
+
+func appendOrderedUint64HexID(dst []byte, u uint64) ([]byte, []byte) {
+	start := len(dst)
+	if cap(dst)-start < 16 {
+		dst = slices.Grow(dst, 16)
+	}
+	dst = dst[:start+16]
+	b := dst[start : start+16 : start+16]
+	b[15] = docPKHexDigits[u&0xf]
+	b[14] = docPKHexDigits[(u>>4)&0xf]
+	b[13] = docPKHexDigits[(u>>8)&0xf]
+	b[12] = docPKHexDigits[(u>>12)&0xf]
+	b[11] = docPKHexDigits[(u>>16)&0xf]
+	b[10] = docPKHexDigits[(u>>20)&0xf]
+	b[9] = docPKHexDigits[(u>>24)&0xf]
+	b[8] = docPKHexDigits[(u>>28)&0xf]
+	b[7] = docPKHexDigits[(u>>32)&0xf]
+	b[6] = docPKHexDigits[(u>>36)&0xf]
+	b[5] = docPKHexDigits[(u>>40)&0xf]
+	b[4] = docPKHexDigits[(u>>44)&0xf]
+	b[3] = docPKHexDigits[(u>>48)&0xf]
+	b[2] = docPKHexDigits[(u>>52)&0xf]
+	b[1] = docPKHexDigits[(u>>56)&0xf]
+	b[0] = docPKHexDigits[(u>>60)&0xf]
+	return dst, b
+}
+
+func appendRowSchemaJSONStringBytes(dst, s []byte) []byte {
+	dst = append(dst, '"')
+	n := len(s)
+	i := 0
+	for i+4 <= n {
+		b0, b1, b2, b3 := s[i], s[i+1], s[i+2], s[i+3]
+		if (b0|b1|b2|b3) < utf8.RuneSelf &&
+			rowSchemaJSONHTMLSafeSet[b0] &&
+			rowSchemaJSONHTMLSafeSet[b1] &&
+			rowSchemaJSONHTMLSafeSet[b2] &&
+			rowSchemaJSONHTMLSafeSet[b3] {
+			i += 4
+			continue
+		}
+		break
+	}
+	for i < n {
+		b := s[i]
+		if b < utf8.RuneSelf && rowSchemaJSONHTMLSafeSet[b] {
+			i++
+			continue
+		}
+		break
+	}
+	if i == n {
+		dst = append(dst, s...)
+		return append(dst, '"')
+	}
+
+	start := 0
+	for i < n {
+		if b := s[i]; b < utf8.RuneSelf {
+			if rowSchemaJSONHTMLSafeSet[b] {
+				i++
+				continue
+			}
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			switch b {
+			case '\\', '"':
+				dst = append(dst, '\\', b)
+			case '\b':
+				dst = append(dst, '\\', 'b')
+			case '\f':
+				dst = append(dst, '\\', 'f')
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', rowSchemaJSONHexDigits[b>>4], rowSchemaJSONHexDigits[b&0xF])
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRune(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, `\ufffd`...)
+			i += size
+			start = i
+			continue
+		}
+		if c == '\u2028' || c == '\u2029' {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, `\u202`...)
+			dst = append(dst, rowSchemaJSONHexDigits[c&0xF])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < n {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
+}
+
+func isDocColSimpleLower(s string) (allLower, hasDot bool) {
+	allLower = true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '.' {
+			hasDot = true
+		} else if c >= 'A' && c <= 'Z' {
+			allLower = false
+		}
+	}
+	return allLower, hasDot
+}
+
+func docHasDotPrefix(s, prefix string) bool {
+	return len(s) > len(prefix) && s[len(prefix)] == '.' && s[:len(prefix)] == prefix
+}
+
 func appendDocCellJSON(dst []byte, col collections.RowColumnDef, rv collections.RowValue) ([]byte, error) {
+	return appendDocCellJSONPtr(dst, &col, &rv)
+}
+
+func appendDocCellJSONPtr(dst []byte, col *collections.RowColumnDef, rv *collections.RowValue) ([]byte, error) {
 	if rv.IsNull {
 		return append(dst, "null"...), nil
 	}
@@ -1124,7 +1270,7 @@ func appendDocCellJSON(dst []byte, col collections.RowColumnDef, rv collections.
 		dst = base64.StdEncoding.AppendEncode(dst, rv.Bytes)
 		return append(dst, '"'), nil
 	case collections.RowColJSON:
-		parsed, err := decodeDocJSONCellValue(col, rv)
+		parsed, err := decodeDocJSONCellValue(*col, *rv)
 		if err != nil {
 			return nil, err
 		}
@@ -1282,6 +1428,18 @@ func resolveDocInsertRowIDInto(
 	idColIdx, rowLen int,
 	explicitID []byte,
 ) ([]byte, error) {
+	return resolveDocInsertRowIDIntoPtr(idSlab, hasPK, pkIsID, &pkDef, &pkColDef, &pkCell, idColIdx, rowLen, explicitID)
+}
+
+func resolveDocInsertRowIDIntoPtr(
+	idSlab *[]byte,
+	hasPK, pkIsID bool,
+	pkDef *collections.DocumentColumnConstraint,
+	pkColDef *collections.RowColumnDef,
+	pkCell *collections.RowValue,
+	idColIdx, rowLen int,
+	explicitID []byte,
+) ([]byte, error) {
 	if hasPK {
 		if pkCell.IsNull {
 			return nil, errDocNotNullViolation(pkDef.Name)
@@ -1291,9 +1449,16 @@ func resolveDocInsertRowIDInto(
 			err  error
 		)
 		if idSlab != nil {
-			*idSlab, pkID, err = collections.AppendRowPrimaryKeyID(*idSlab, pkColDef, pkCell)
+			switch pkColDef.Type {
+			case collections.RowColInt64:
+				*idSlab, pkID = appendOrderedUint64HexID(*idSlab, uint64(pkCell.Int64)^(uint64(1)<<63))
+			case collections.RowColUint64:
+				*idSlab, pkID = appendOrderedUint64HexID(*idSlab, pkCell.Uint64)
+			default:
+				*idSlab, pkID, err = collections.AppendRowPrimaryKeyID(*idSlab, *pkColDef, *pkCell)
+			}
 		} else {
-			pkID, err = collections.EncodeRowPrimaryKeyID(pkColDef, pkCell)
+			pkID, err = collections.EncodeRowPrimaryKeyID(*pkColDef, *pkCell)
 		}
 		if err != nil {
 			return nil, err
@@ -1375,7 +1540,15 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 	}
 	hasUnknownColType := false
 	hasJSONCol := false
-	for i, c := range dc.Columns {
+	hasAutoInc := false
+	hasDefaultExpr := false
+	hasUUIDCol := false
+	hasTimestampCol := false
+	hasBytesCol := false
+	hasFloat32Vec := false
+	hasIDColInDC := false
+	for i := range dc.Columns {
+		c := &dc.Columns[i]
 		colDefs[i] = c.ToRowColumnDef()
 		if len(enumCols) > 0 {
 			colEnum[i] = enumCols[c.Name]
@@ -1383,12 +1556,32 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 		ut := colEnum[i]
 		hasDomDef := ut != nil && ut.Kind == UserTypeDomain && effectiveDomainDefaultExpr(ut) != ""
 		colMissingRequired[i] = c.NotNull && !c.AutoIncrement && c.DefaultExpr == "" && !hasDomDef
-		if c.Name != "_id" {
-			if !isKnownDocDirectColType(c.Type) {
-				hasUnknownColType = true
-			}
-			if c.Type == collections.RowColJSON {
+		if c.AutoIncrement {
+			hasAutoInc = true
+		}
+		if c.DefaultExpr != "" {
+			hasDefaultExpr = true
+		}
+		if c.Name == "_id" {
+			hasIDColInDC = true
+		} else {
+			switch c.Type {
+			case collections.RowColInt64, collections.RowColUint64, collections.RowColFloat64, collections.RowColBool:
+			case collections.RowColString:
+				if isUUIDDeclaredType(c.DeclaredType) {
+					hasUUIDCol = true
+				}
+				if c.DeclaredType == "TIMESTAMP" {
+					hasTimestampCol = true
+				}
+			case collections.RowColBytes:
+				hasBytesCol = true
+			case collections.RowColJSON:
 				hasJSONCol = true
+			case collections.RowColFloat32Vector:
+				hasFloat32Vec = true
+			default:
+				hasUnknownColType = true
 			}
 		}
 	}
@@ -1400,6 +1593,7 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 	}
 	pkDef, pkIdx, hasPK := docConstraintsPKCol(dc)
 	pkIsID := hasPK && pkDef.Name == "_id"
+	pkIsFixedInt := hasPK && (dc.Columns[pkIdx].Type == collections.RowColInt64 || dc.Columns[pkIdx].Type == collections.RowColUint64)
 
 	nStmtCols := len(stmt.Columns)
 	var (
@@ -1440,19 +1634,52 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 		provided = make([]bool, numCols)
 		nestedProvided = make([]bool, numCols)
 	}
-	seenPaths := make(map[string]struct{}, nStmtCols)
+	var seenPaths map[string]struct{}
+	if nStmtCols > 16 {
+		seenPaths = make(map[string]struct{}, nStmtCols)
+	}
 	hasNestedProvided := false
 	hasUnmappedInsertCol := false
+	hasDotCol := false
 	for ci, rawColName := range stmt.Columns {
 		topQuoted := ci < len(stmt.ColumnsQuoted) && stmt.ColumnsQuoted[ci]
-		colName := resolveDocMetaColumn(meta, rawColName, topQuoted)
-		if _, dup := seenPaths[colName]; dup {
-			return nil, nil, schemaErr("42701", "treedb/sql: column %q specified more than once in INSERT", colName)
+		var (
+			colName string
+			di      = -1
+		)
+		if rawColName != "" {
+			allLower, hasDot := isDocColSimpleLower(rawColName)
+			if !hasDot && (topQuoted || allLower) {
+				if ci < numCols && dc.Columns[ci].Name == rawColName {
+					colName = rawColName
+					di = ci
+				} else if idx := docConstraintsColumnIndexByName(dc, rawColName); idx >= 0 {
+					colName = rawColName
+					di = idx
+				}
+			}
 		}
-		seenPaths[colName] = struct{}{}
+		if di < 0 {
+			colName = resolveDocMetaColumn(meta, rawColName, topQuoted)
+			di = docConstraintsColumnIndexByName(dc, colName)
+		}
+		if seenPaths != nil {
+			if _, dup := seenPaths[colName]; dup {
+				return nil, nil, schemaErr("42701", "treedb/sql: column %q specified more than once in INSERT", colName)
+			}
+			seenPaths[colName] = struct{}{}
+		} else {
+			for j := 0; j < ci; j++ {
+				if resolvedCols[j] == colName {
+					return nil, nil, schemaErr("42701", "treedb/sql: column %q specified more than once in INSERT", colName)
+				}
+			}
+		}
+		if strings.IndexByte(colName, '.') >= 0 {
+			hasDotCol = true
+		}
 		resolvedCols[ci] = colName
 		nestedToDC[ci] = -1
-		di := docConstraintsColumnIndexByName(dc, colName)
 		insertToDC[ci] = di
 		if di >= 0 {
 			if nestedProvided[di] {
@@ -1484,26 +1711,35 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 			}
 		}
 	}
-	for i := 0; i < len(resolvedCols); i++ {
-		a := resolvedCols[i]
-		for j := i + 1; j < len(resolvedCols); j++ {
-			b := resolvedCols[j]
-			if strings.HasPrefix(b, a+".") || strings.HasPrefix(a, b+".") {
-				return nil, nil, fmt.Errorf("%w: conflicting nested INSERT targets %q and %q", ErrSyntax, a, b)
+	if hasDotCol {
+		for i := 0; i < len(resolvedCols); i++ {
+			a := resolvedCols[i]
+			for j := i + 1; j < len(resolvedCols); j++ {
+				b := resolvedCols[j]
+				if docHasDotPrefix(b, a) || docHasDotPrefix(a, b) {
+					return nil, nil, fmt.Errorf("%w: conflicting nested INSERT targets %q and %q", ErrSyntax, a, b)
+				}
 			}
 		}
 	}
 	missingErr := func(name string) error {
 		return &SQLStateError{Code: "23502", Message: fmt.Sprintf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", name, stmt.Table)}
 	}
-	for di, c := range dc.Columns {
-		if !provided[di] && !nestedProvided[di] && colMissingRequired[di] {
-			return nil, nil, missingErr(c.Name)
+	allColsProvided := true
+	for di := range dc.Columns {
+		if !provided[di] {
+			allColsProvided = false
+			if !nestedProvided[di] && colMissingRequired[di] {
+				return nil, nil, missingErr(dc.Columns[di].Name)
+			}
 		}
 	}
 
 	canDirectEncode := !hasNestedProvided && !hasUnmappedInsertCol && len(extraDomainCols) == 0 && !hasUnknownColType
-	var directFields []docDirectField
+	var (
+		directFields []docDirectField
+		prefixBuf    []byte
+	)
 	if canDirectEncode {
 		if slab != nil {
 			if cap(slab.directFields) < numCols {
@@ -1512,34 +1748,70 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 				slab.directFields = slab.directFields[:0]
 			}
 			directFields = slab.directFields
+			prefixBuf = slab.prefixBuf[:0]
 		} else {
 			directFields = make([]docDirectField, 0, numCols)
+			if format != collections.DocumentFormatBSON && numCols > 0 {
+				prefixBuf = make([]byte, 0, numCols*16)
+			}
 		}
-		for di, rc := range colDefs {
-			if rc.Name == "_id" {
+		var dcToInsertBuf [16]int
+		var dcToInsert []int
+		if numCols <= len(dcToInsertBuf) {
+			dcToInsert = dcToInsertBuf[:numCols]
+		} else {
+			dcToInsert = make([]int, numCols)
+		}
+		for i := range dcToInsert {
+			dcToInsert[i] = -1
+		}
+		for ci, di := range insertToDC {
+			if di >= 0 {
+				dcToInsert[di] = ci
+			}
+		}
+		isSorted := true
+		var prevKey string
+		for di := range colDefs {
+			name := colDefs[di].Name
+			if name == "_id" {
 				continue
 			}
-			f := docDirectField{colIdx: di, key: rc.Name}
-			if format != collections.DocumentFormatBSON {
-				var pBuf [64]byte
-				p := appendRowSchemaJSONString(pBuf[:0], rc.Name)
-				p = append(p, ':')
-				f.jsonPrefix = string(p)
+			if len(directFields) > 0 && name < prevKey {
+				isSorted = false
 			}
-			directFields = append(directFields, f)
+			prevKey = name
+			directFields = append(directFields, docDirectField{colIdx: di, stmtColIdx: dcToInsert[di], key: name})
 		}
-		if slab != nil {
-			slab.directFields = directFields
+		if !isSorted {
+			slices.SortFunc(directFields, func(a, b docDirectField) int {
+				return strings.Compare(a.key, b.key)
+			})
 		}
-		slices.SortFunc(directFields, func(a, b docDirectField) int {
-			return strings.Compare(a.key, b.key)
-		})
 		for i := 1; i < len(directFields); i++ {
 			if directFields[i-1].key == directFields[i].key {
 				canDirectEncode = false
 				directFields = nil
 				break
 			}
+		}
+		if canDirectEncode && format != collections.DocumentFormatBSON {
+			for i := range directFields {
+				sepStart := len(prefixBuf)
+				if i == 0 {
+					prefixBuf = append(prefixBuf, '{')
+				} else {
+					prefixBuf = append(prefixBuf, ',')
+				}
+				prefixBuf = appendRowSchemaJSONString(prefixBuf, directFields[i].key)
+				prefixBuf = append(prefixBuf, ':')
+				directFields[i].prefixStart = sepStart
+				directFields[i].prefixEnd = len(prefixBuf)
+			}
+		}
+		if slab != nil {
+			slab.directFields = directFields
+			slab.prefixBuf = prefixBuf
 		}
 	}
 
@@ -1610,7 +1882,7 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 		docs = slab.docs
 		cells = slab.cells
 		assigned = slab.assigned
-		if hasPK && nRows > 1 {
+		if hasPK && (nRows > 1 || pkIsFixedInt) {
 			needIDBytes := nRows * 16
 			if cap(slab.idSlab) < needIDBytes {
 				slab.idSlab = make([]byte, 0, needIDBytes)
@@ -1629,7 +1901,7 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 		assigned = make([]bool, numCols)
 	}
 	var idSlabPtr *[]byte
-	if slab != nil && hasPK && nRows > 1 {
+	if slab != nil && hasPK && (nRows > 1 || pkIsFixedInt) {
 		idSlabPtr = &idSlab
 	}
 	var nestedAssigned []bool
@@ -1701,15 +1973,276 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 	} else {
 		colIntWidth = make([]uint8, numCols)
 	}
-	for di, rc := range colDefs {
-		if rc.Type == collections.RowColInt64 {
-			colIntWidth[di] = docIntWidthCheckKind(rc)
+	for di := range colDefs {
+		if colDefs[di].Type == collections.RowColInt64 {
+			colIntWidth[di] = docIntWidthCheckKind(colDefs[di])
 		}
 	}
+
+	canFlatJSONFast := canDirectEncode &&
+		format != collections.DocumentFormatBSON &&
+		idColIdx < 0 &&
+		len(enumCols) == 0 &&
+		!hasJSONCol &&
+		!hasFloat32Vec &&
+		!hasBytesCol &&
+		!hasAutoInc &&
+		!hasDefaultExpr &&
+		!hasUUIDCol &&
+		!hasTimestampCol &&
+		!hasIDColInDC &&
+		allColsProvided &&
+		nStmtCols == numCols &&
+		len(directFields) == numCols
+
+	var (
+		fastIntBuf   [16]int64
+		fastBytesBuf [16][]byte
+		fastNullBuf  [16]bool
+		fastInt      []int64
+		fastBytes    [][]byte
+		fastNull     []bool
+	)
+	if canFlatJSONFast && nRows > 0 {
+		if numCols <= len(fastIntBuf) {
+			fastInt = fastIntBuf[:numCols]
+			fastBytes = fastBytesBuf[:numCols]
+			fastNull = fastNullBuf[:numCols]
+		} else {
+			fastInt = make([]int64, numCols)
+			fastBytes = make([][]byte, numCols)
+			fastNull = make([]bool, numCols)
+		}
+	}
+	useDocSlabForSingle := slab != nil
 
 	for ri, row := range stmt.Rows {
 		if len(row) > len(stmt.Columns) {
 			return nil, nil, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(stmt.Columns))
+		}
+		if canFlatJSONFast && len(row) == nStmtCols {
+			fastOK := true
+			for ci := 0; ci < nStmtCols; ci++ {
+				expr := row[ci]
+				var v query.Value
+				switch e := expr.(type) {
+				case *LiteralExpr:
+					if e == nil {
+						fastOK = false
+						break
+					}
+					v = e.Val
+				case *ParamExpr:
+					if e == nil || e.Index < 0 || e.Index >= len(params) || params[e.Index].IsVec {
+						fastOK = false
+						break
+					}
+					v = params[e.Index].Val
+				case *UnaryExpr:
+					if e == nil || e.Op != query.OpNeg {
+						fastOK = false
+						break
+					}
+					lit, ok := e.Child.(*LiteralExpr)
+					if !ok || lit == nil || lit.Val.Kind != query.KindInt64 || lit.Val.I64 == math.MinInt64 {
+						fastOK = false
+						break
+					}
+					v = query.Int64Value(-lit.Val.I64)
+				default:
+					fastOK = false
+				}
+				if !fastOK {
+					break
+				}
+				di := insertToDC[ci]
+				colDef := &colDefs[di]
+				if v.IsNullOrMissing() {
+					if !colDef.Nullable {
+						return nil, nil, errDocNotNullViolation(colDef.Name)
+					}
+					fastNull[di] = true
+					continue
+				}
+				fastNull[di] = false
+				switch colDef.Type {
+				case collections.RowColInt64:
+					var i64 int64
+					if v.Kind == query.KindInt64 {
+						i64 = v.I64
+					} else if v.Kind == query.KindUint64 {
+						if v.U64 > math.MaxInt64 {
+							fastOK = false
+							break
+						}
+						i64 = int64(v.U64)
+					} else {
+						fastOK = false
+						break
+					}
+					if w := colIntWidth[di]; w != 0 {
+						if w == 2 && (i64 < math.MinInt16 || i64 > math.MaxInt16) {
+							return nil, nil, schemaErr("22003", "smallint out of range for column %q", colDef.Name)
+						}
+						if w == 4 && (i64 < math.MinInt32 || i64 > math.MaxInt32) {
+							return nil, nil, schemaErr("22003", "integer out of range for column %q", colDef.Name)
+						}
+					}
+					fastInt[di] = i64
+				case collections.RowColUint64:
+					if v.Kind == query.KindUint64 {
+						fastInt[di] = int64(v.U64)
+					} else if v.Kind == query.KindInt64 && v.I64 >= 0 {
+						fastInt[di] = v.I64
+					} else {
+						fastOK = false
+					}
+				case collections.RowColString:
+					if v.Kind != query.KindString {
+						fastOK = false
+						break
+					}
+					fastBytes[di] = v.Bytes
+				case collections.RowColBool:
+					if v.Kind != query.KindBool {
+						fastOK = false
+						break
+					}
+					if v.Bool {
+						fastInt[di] = 1
+					} else {
+						fastInt[di] = 0
+					}
+				case collections.RowColFloat64:
+					var f float64
+					switch v.Kind {
+					case query.KindFloat64:
+						f = v.F64
+					case query.KindInt64:
+						f = float64(v.I64)
+					case query.KindUint64:
+						f = float64(v.U64)
+					default:
+						fastOK = false
+					}
+					if fastOK {
+						fastInt[di] = int64(math.Float64bits(f))
+					}
+				default:
+					fastOK = false
+				}
+				if !fastOK {
+					break
+				}
+			}
+			if fastOK {
+				scratch = scratch[:0]
+				for i := range directFields {
+					f := &directFields[i]
+					di := f.colIdx
+					scratch = append(scratch, prefixBuf[f.prefixStart:f.prefixEnd]...)
+					if fastNull[di] {
+						scratch = append(scratch, "null"...)
+						continue
+					}
+					switch colDefs[di].Type {
+					case collections.RowColInt64:
+						scratch = strconv.AppendInt(scratch, fastInt[di], 10)
+					case collections.RowColUint64:
+						scratch = strconv.AppendUint(scratch, uint64(fastInt[di]), 10)
+					case collections.RowColString:
+						scratch = appendRowSchemaJSONStringBytes(scratch, fastBytes[di])
+					case collections.RowColBool:
+						if fastInt[di] != 0 {
+							scratch = append(scratch, "true"...)
+						} else {
+							scratch = append(scratch, "false"...)
+						}
+					case collections.RowColFloat64:
+						scratch, err = appendRowSchemaJSONFloat64(scratch, math.Float64frombits(uint64(fastInt[di])), colDefs[di].Name)
+						if err != nil {
+							return nil, nil, err
+						}
+					}
+				}
+				scratch = append(scratch, '}')
+				if hasPK {
+					if fastNull[pkIdx] {
+						return nil, nil, errDocNotNullViolation(pkDef.Name)
+					}
+					switch colDefs[pkIdx].Type {
+					case collections.RowColInt64:
+						u := uint64(fastInt[pkIdx]) ^ (uint64(1) << 63)
+						if idSlabPtr != nil {
+							var rowID []byte
+							*idSlabPtr, rowID = appendOrderedUint64HexID(*idSlabPtr, u)
+							ids[ri] = rowID
+						} else {
+							_, ids[ri] = appendOrderedUint64HexID(nil, u)
+						}
+					case collections.RowColUint64:
+						u := uint64(fastInt[pkIdx])
+						if idSlabPtr != nil {
+							var rowID []byte
+							*idSlabPtr, rowID = appendOrderedUint64HexID(*idSlabPtr, u)
+							ids[ri] = rowID
+						} else {
+							_, ids[ri] = appendOrderedUint64HexID(nil, u)
+						}
+					case collections.RowColString:
+						b := fastBytes[pkIdx]
+						if len(b) == 0 {
+							return nil, nil, fmt.Errorf("collections: PRIMARY KEY column %q cannot be empty", pkDef.Name)
+						}
+						if idSlabPtr != nil {
+							start := len(*idSlabPtr)
+							*idSlabPtr = append(*idSlabPtr, b...)
+							ids[ri] = (*idSlabPtr)[start:len(*idSlabPtr):len(*idSlabPtr)]
+						} else {
+							pkID := make([]byte, len(b))
+							copy(pkID, b)
+							ids[ri] = pkID
+						}
+					default:
+						pkCell := collections.RowValue{IsNull: false, Int64: fastInt[pkIdx], Uint64: uint64(fastInt[pkIdx]), Float64: math.Float64frombits(uint64(fastInt[pkIdx])), Bool: fastInt[pkIdx] != 0}
+						rowID, rErr := resolveDocInsertRowIDIntoPtr(idSlabPtr, true, pkIsID, &pkDef, &colDefs[pkIdx], &pkCell, idColIdx, len(row), nil)
+						if rErr != nil {
+							return nil, nil, rErr
+						}
+						ids[ri] = rowID
+					}
+				} else {
+					ids[ri] = nextAutoRowID()
+				}
+				if (nRows > 1 || useDocSlabForSingle) && len(scratch) <= 4096 {
+					const maxDocSlabChunk = 1 << 20
+					perRow := len(scratch) + 8
+					if perRow < 32 {
+						perRow = 32
+					}
+					if docSlab == nil || cap(docSlab)-len(docSlab) < len(scratch) {
+						rem := nRows - ri
+						var chunkCap int
+						if rem > maxDocSlabChunk/perRow {
+							chunkCap = maxDocSlabChunk
+						} else {
+							chunkCap = rem * perRow
+						}
+						if chunkCap < len(scratch) {
+							chunkCap = len(scratch)
+						}
+						docSlab = make([]byte, 0, chunkCap)
+					}
+					start := len(docSlab)
+					docSlab = append(docSlab, scratch...)
+					docs[ri] = docSlab[start:len(docSlab):len(docSlab)]
+					continue
+				}
+				out := make([]byte, len(scratch))
+				copy(out, scratch)
+				docs[ri] = out
+				continue
+			}
 		}
 		for ci := len(row); ci < len(stmt.Columns); ci++ {
 			if di := insertToDC[ci]; di >= 0 && colMissingRequired[di] {
@@ -1993,7 +2526,7 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 						return nil, nil, err
 					}
 				}
-				rowID, err := resolveDocInsertRowIDInto(idSlabPtr, hasPK, pkIsID, pkDef, pkColDef, pkCell, idColIdx, len(row), explicitID)
+				rowID, err := resolveDocInsertRowIDIntoPtr(idSlabPtr, hasPK, pkIsID, &pkDef, &pkColDef, &pkCell, idColIdx, len(row), explicitID)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -2016,7 +2549,7 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 					if emitted {
 						scratch = append(scratch, ',')
 					}
-					scratch = append(scratch, f.jsonPrefix...)
+					scratch = append(scratch, prefixBuf[f.prefixStart+1:f.prefixEnd]...)
 					if colDefs[di].Type == collections.RowColJSON && !cells[di].IsNull {
 						encoded, mErr := json.Marshal(preDecodedJSON[di])
 						if mErr != nil {
@@ -2024,7 +2557,7 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 						}
 						scratch = append(scratch, encoded...)
 					} else {
-						scratch, err = appendDocCellJSON(scratch, colDefs[di], cells[di])
+						scratch, err = appendDocCellJSONPtr(scratch, &colDefs[di], &cells[di])
 						if err != nil {
 							return nil, nil, err
 						}
@@ -2032,13 +2565,13 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 					emitted = true
 				}
 				scratch = append(scratch, '}')
-				rowID, err := resolveDocInsertRowIDInto(idSlabPtr, hasPK, pkIsID, pkDef, pkColDef, pkCell, idColIdx, len(row), explicitID)
+				rowID, err := resolveDocInsertRowIDIntoPtr(idSlabPtr, hasPK, pkIsID, &pkDef, &pkColDef, &pkCell, idColIdx, len(row), explicitID)
 				if err != nil {
 					return nil, nil, err
 				}
 				ids[ri] = rowID
 			}
-			if len(stmt.Rows) > 1 && len(scratch) <= 4096 {
+			if (len(stmt.Rows) > 1 || useDocSlabForSingle) && len(scratch) <= 4096 {
 				const maxDocSlabChunk = 1 << 20
 				perRow := len(scratch) + 8
 				if perRow < 32 {
@@ -2068,7 +2601,7 @@ func prepareInsertDocsWithConstraintsAndMetaWithSlab(
 			continue
 		}
 
-		rowID, err := resolveDocInsertRowIDInto(idSlabPtr, hasPK, pkIsID, pkDef, pkColDef, pkCell, idColIdx, len(row), explicitID)
+		rowID, err := resolveDocInsertRowIDIntoPtr(idSlabPtr, hasPK, pkIsID, &pkDef, &pkColDef, &pkCell, idColIdx, len(row), explicitID)
 		if err != nil {
 			return nil, nil, err
 		}

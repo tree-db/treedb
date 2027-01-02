@@ -2265,7 +2265,7 @@ func TestCB1B13_Q027_Q014_Q007_Q073_Q100(t *testing.T) {
 			cteSpillMu.Unlock()
 		},
 		onTinyJoinNativeGroupBy: func(table string, _ int) {
-			if table == "hits" {
+			if table == "hits" || table == "cb1b13_num_edge" {
 				tinyNativeGBHits.Add(1)
 			}
 		},
@@ -2632,6 +2632,219 @@ func TestCB1B13_Q027_Q014_Q007_Q073_Q100(t *testing.T) {
 		wantSwap := evalStd(qColAliasSwap)
 		gotSwap := cb1b6QueryRows(t, refDB, qColAliasSwap)
 		cb1b6AssertRowsEqual(t, "cte_derived_column_aliases_swap_not_exists", gotSwap, wantSwap)
+	})
+
+	t.Run("r1_review_regressions_overflow_nan_fallible_dedup", func(t *testing.T) {
+		ctx := context.Background()
+		tightDB := OpenDB(mgr, WithMaxMemoryBytes(384<<10))
+		defer func() { _ = tightDB.Close() }()
+
+		// Create a dedicated columnar table with BIGINT and DOUBLE columns for
+		// exact >64-bit integer SUM/AVG overflow cancellation and float NaN/+Inf/-Inf parity.
+		cb1b6ExecMust(t, refDB, `CREATE TABLE cb1b13_num_edge (
+			k BIGINT NOT NULL,
+			bigv BIGINT NOT NULL,
+			fv DOUBLE PRECISION NOT NULL
+		) ENGINE = column`)
+		const maxI = int64(math.MaxInt64)
+		insertStmts := []string{
+			// Key 1: 3*MaxInt64 (overflows int64/uint64 in native SUM -> must decline and preserve exact sumBig)
+			fmt.Sprintf("INSERT INTO cb1b13_num_edge (_id, k, bigv, fv) VALUES ('e0', 1, %d, 1.0)", maxI),
+			fmt.Sprintf("INSERT INTO cb1b13_num_edge (_id, k, bigv, fv) VALUES ('e1', 1, %d, 2.0)", maxI),
+			fmt.Sprintf("INSERT INTO cb1b13_num_edge (_id, k, bigv, fv) VALUES ('e2', 1, %d, 3.0)", maxI),
+			// Key 2: 3*-MaxInt64 + 1 (exact total SUM across keys 1+2 = 1)
+			fmt.Sprintf("INSERT INTO cb1b13_num_edge (_id, k, bigv, fv) VALUES ('e3', 2, %d, 1.0)", -maxI),
+			fmt.Sprintf("INSERT INTO cb1b13_num_edge (_id, k, bigv, fv) VALUES ('e4', 2, %d, 2.0)", -maxI),
+			fmt.Sprintf("INSERT INTO cb1b13_num_edge (_id, k, bigv, fv) VALUES ('e5', 2, %d, 3.0)", -maxI),
+			"INSERT INTO cb1b13_num_edge (_id, k, bigv, fv) VALUES ('e6', 2, 1, 4.0)",
+		}
+		for i, ins := range insertStmts {
+			if _, eErr := refDB.Exec(ins); eErr != nil {
+				t.Fatalf("INSERT edge row %d: %v", i, eErr)
+			}
+		}
+
+		evalStdEdge := func(q string) [][]any {
+			parsed, pErr := Parse(q)
+			if pErr != nil {
+				t.Fatalf("Parse: %v", pErr)
+			}
+			resolved, rErr := resolveSelectWithSearchPath(ctx, mgr, nil, parsed.(*SelectStmt))
+			if rErr != nil {
+				t.Fatalf("resolveSelect: %v", rErr)
+			}
+			opts := query.QueryOptions{NullSemantics: query.NullSemanticsSQL}
+			var ec *extendedExecCtx
+			ec = &extendedExecCtx{
+				ctx:    ctx,
+				mgr:    mgr,
+				opts:   opts,
+				budget: newMemBudget(opts),
+				ctes:   make(map[string]*memTable),
+				loadTable: func(_ context.Context, col *collections.Collection, name, alias string, _ *memBudget) (*memTable, error) {
+					if col == nil {
+						return nil, collections.ErrCollectionNotFound
+					}
+					return ec.loadCollectionToMemTable(col, name, alias)
+				},
+			}
+			tbl, eErr := ec.evalSelect(resolved, nil)
+			if eErr != nil {
+				t.Fatalf("std evalSelect: %v", eErr)
+			}
+			out := make([][]any, len(tbl.rows))
+			for i, r := range tbl.rows {
+				row := make([]any, len(r))
+				for j, v := range r {
+					switch v.Kind {
+					case query.KindNull, query.KindMissing:
+						row[j] = nil
+					case query.KindInt64:
+						row[j] = v.I64
+					case query.KindUint64:
+						row[j] = v.U64
+					case query.KindFloat64:
+						row[j] = v.F64
+					case query.KindBool:
+						row[j] = v.Bool
+					default:
+						row[j] = v.AsString()
+					}
+				}
+				out[i] = row
+			}
+			return out
+		}
+
+		// 1. Exact >64-bit integer SUM/AVG overflow cancellation across matched build keys.
+		qIntOverflow := `WITH keys(k) AS (VALUES (1), (2))
+			SELECT SUM(e.bigv) AS total_big, COUNT(e.bigv) AS cnt_big, AVG(e.bigv) AS avg_big
+			FROM cb1b13_num_edge e
+			INNER JOIN keys ON e.k = keys.k`
+		wantOv := evalStdEdge(qIntOverflow)
+		tinyNativeGBHits.Store(0)
+		gotOv := cb1b6QueryRows(t, refDB, qIntOverflow)
+		if n := tinyNativeGBHits.Load(); n != 0 {
+			t.Fatalf("overflowing integer SUM must decline native GROUP BY rewrite, got %d activations", n)
+		}
+		cb1b6AssertRowsEqual(t, "tiny_join_int_overflow_exact", gotOv, wantOv)
+
+		// 2. Float AVG with NaN (10.0, NaN, 10.0 -> AVG = 10.0, not 20/3) and
+		// opposite infinities (+Inf, -Inf -> SUM = NaN, AVG = NaN, not NULL).
+		qFloatNaN := `WITH keys(k) AS (VALUES (1))
+			SELECT SUM(CASE WHEN e.fv = 2.0 THEN CAST('NaN' AS DOUBLE PRECISION) ELSE 10.0 END) AS s,
+			       AVG(CASE WHEN e.fv = 2.0 THEN CAST('NaN' AS DOUBLE PRECISION) ELSE 10.0 END) AS a
+			FROM cb1b13_num_edge e
+			INNER JOIN keys ON e.k = keys.k`
+		wantFNaN := evalStdEdge(qFloatNaN)
+		tinyNativeGBHits.Store(0)
+		gotFNaN := cb1b6QueryRows(t, refDB, qFloatNaN)
+		if n := tinyNativeGBHits.Load(); n != 0 {
+			t.Fatalf("float SUM/AVG must decline native GROUP BY rewrite, got %d activations", n)
+		}
+		cb1b6AssertRowsEqual(t, "tiny_join_float_nan_avg", gotFNaN, wantFNaN)
+
+		qFloatInf := `WITH keys(k) AS (VALUES (2))
+			SELECT SUM(CASE WHEN e.fv = 1.0 THEN CAST('Infinity' AS DOUBLE PRECISION) WHEN e.fv = 2.0 THEN CAST('-Infinity' AS DOUBLE PRECISION) ELSE 0.0 END) AS s,
+			       AVG(CASE WHEN e.fv = 1.0 THEN CAST('Infinity' AS DOUBLE PRECISION) WHEN e.fv = 2.0 THEN CAST('-Infinity' AS DOUBLE PRECISION) ELSE 0.0 END) AS a
+			FROM cb1b13_num_edge e
+			INNER JOIN keys ON e.k = keys.k`
+		wantFInf := evalStdEdge(qFloatInf)
+		gotFInf := cb1b6QueryRows(t, refDB, qFloatInf)
+		if len(gotFInf) != 1 || len(wantFInf) != 1 {
+			t.Fatalf("float +Inf/-Inf row count mismatch: got=%v want=%v", gotFInf, wantFInf)
+		}
+		for ci := 0; ci < 2; ci++ {
+			gf, gok := gotFInf[0][ci].(float64)
+			wf, wok := wantFInf[0][ci].(float64)
+			if !gok || !wok || !math.IsNaN(gf) || !math.IsNaN(wf) {
+				t.Fatalf("float +Inf/-Inf col %d: expected NaN on both, got=%v want=%v", ci, gotFInf[0][ci], wantFInf[0][ci])
+			}
+		}
+
+		// 3. Domain-filtered fallible inner key in streamed CTE NOT EXISTS
+		// (`r.id = 999` excluded by candidate domain `r.id IN (1, 2)` before
+		// `CAST(r.code_s AS BIGINT)` runs -> succeeds with [[2]]).
+		qDomainFilterFallible := `WITH l(id, code) AS (VALUES (1, 10), (2, 20)),
+			r(id, code_s) AS (VALUES (1, '10'), (999, 'not_a_number'))
+			SELECT l.id
+			FROM l
+			WHERE NOT EXISTS (
+				SELECT 1 FROM r WHERE r.id = l.id AND CAST(r.code_s AS BIGINT) = l.code
+			)
+			ORDER BY l.id`
+		wantDF := [][]any{{int64(2)}}
+		gotDFRef := cb1b6QueryRows(t, refDB, qDomainFilterFallible)
+		cb1b6AssertRowsEqual(t, "not_exists_domain_filtered_fallible_ref", gotDFRef, wantDF)
+		gotDFTight := cb1b6QueryRows(t, tightDB, qDomainFilterFallible)
+		cb1b6AssertRowsEqual(t, "not_exists_domain_filtered_fallible_tight", gotDFTight, wantDF)
+
+		// 4. Direct tryExecCTENotExistsSpilled infallibility checks:
+		//    (a) Fallible right correlation key MUST decline (handled=false).
+		//    (b) Fallible secondary left correlation key short-circuits on primary
+		//        key match so unmatched `(2, 'not_a_number')` does not error.
+		runDirectSpilledNotExists := func(q string, lCols []string, lRows [][]query.Value, rCols []string, rRows [][]query.Value) (*memTable, bool, error) {
+			parsed, pErr := Parse(q)
+			if pErr != nil {
+				t.Fatalf("Parse direct spilled NOT EXISTS: %v", pErr)
+			}
+			opts := query.QueryOptions{NullSemantics: query.NullSemanticsSQL, MaxMemoryBytes: 512 << 10}
+			lTbl := newMemTable(lCols)
+			lTbl.rows = lRows
+			rTbl := newMemTable(rCols)
+			rTbl.rows = rRows
+			ec := &extendedExecCtx{
+				ctx:    ctx,
+				mgr:    mgr,
+				opts:   opts,
+				budget: newMemBudget(opts),
+				ctes:   map[string]*memTable{"l": lTbl, "r": rTbl},
+			}
+			return ec.tryExecCTENotExistsSpilled(parsed.(*SelectStmt), nil, true)
+		}
+		_, handledFR, errFR := runDirectSpilledNotExists(
+			`SELECT l.id FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.id = l.id AND CAST(r.code_s AS BIGINT) = l.code) ORDER BY l.id`,
+			[]string{"id", "code"},
+			[][]query.Value{{query.Int64Value(1), query.Int64Value(10)}, {query.Int64Value(2), query.Int64Value(20)}},
+			[]string{"id", "code_s"},
+			[][]query.Value{{query.Int64Value(1), query.StringValue("10")}, {query.Int64Value(999), query.StringValue("not_a_number")}},
+		)
+		if errFR != nil || handledFR {
+			t.Fatalf("fallible right correlation key must decline tryExecCTENotExistsSpilled: handled=%v err=%v", handledFR, errFR)
+		}
+
+		tblFL, handledFL, errFL := runDirectSpilledNotExists(
+			`SELECT l.id FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.id = l.id AND r.code = CAST(l.code_s AS BIGINT)) ORDER BY l.id`,
+			[]string{"id", "code_s"},
+			[][]query.Value{{query.Int64Value(1), query.StringValue("10")}, {query.Int64Value(2), query.StringValue("not_a_number")}},
+			[]string{"id", "code"},
+			[][]query.Value{{query.Int64Value(1), query.Int64Value(10)}},
+		)
+		if errFL != nil || !handledFL {
+			t.Fatalf("fallible secondary left correlation key should short-circuit on primary key: handled=%v err=%v", handledFL, errFL)
+		}
+		if len(tblFL.rows) != 1 || tblFL.rows[0][0].I64 != 2 {
+			t.Fatalf("fallible secondary left correlation key: expected [[2]], got %v", tblFL.rows)
+		}
+
+		// 5. Streamed CTE NOT EXISTS with many repeated inner keys (small distinct set)
+		// must deduplicate in memory before triggering an inner-key spill.
+		qDedup := `WITH d AS (
+				SELECT (WatchID % 4) AS k FROM hits
+			)
+			SELECT COUNT(*) AS cnt
+			FROM d a
+			WHERE NOT EXISTS (
+				SELECT 1 FROM d b WHERE b.k = a.k AND b.k < 2
+			)`
+		wantDedup := evalStdEdge(qDedup)
+		beforeSpills := cb1b10InnerCorrKeysSpillOps.Load()
+		gotDedup := cb1b6QueryRows(t, tightDB, qDedup)
+		afterSpills := cb1b10InnerCorrKeysSpillOps.Load()
+		if afterSpills != beforeSpills {
+			t.Fatalf("repeated-key CTE NOT EXISTS (4 distinct keys) should deduplicate in memory without inner-key spill, got %d spills", afterSpills-beforeSpills)
+		}
+		cb1b6AssertRowsEqual(t, "streamed_cte_inner_key_dedup_no_spill", gotDedup, wantDedup)
 	})
 
 	spillDirsMu.Lock()

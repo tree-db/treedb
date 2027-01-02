@@ -2126,8 +2126,15 @@ func (ec *extendedExecCtx) cb1b5EvalInnerCorrKeysSpillable(
 		aliasedInner.catalogCtx = ec.ctx
 		aliasedInner.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 		var innerFilterCE *compiledMemExpr
+		var filterConjs []Expr
 		if len(innerOnly) > 0 {
-			ce, cErr := compileMemExpr(combineAndConjuncts(innerOnly), aliasedInner, ec.params)
+			filterConjs = append(filterConjs, innerOnly...)
+		}
+		if len(domainPreds) > 0 {
+			filterConjs = append(filterConjs, domainPreds...)
+		}
+		if len(filterConjs) > 0 {
+			ce, cErr := compileMemExpr(combineAndConjuncts(filterConjs), aliasedInner, ec.params)
 			if cErr != nil {
 				tbl, err := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
 				return tbl, nil, err
@@ -2163,6 +2170,8 @@ func (ec *extendedExecCtx) cb1b5EvalInnerCorrKeysSpillable(
 		var (
 			bufRows    [][]query.Value
 			bufBytes   int64
+			seenBytes  int64
+			seen       = make(map[uint64][]int)
 			spillStore *cb1b5TupleSpill
 		)
 		releaseBuf := func() {
@@ -2170,7 +2179,12 @@ func (ec *extendedExecCtx) cb1b5EvalInnerCorrKeysSpillable(
 				ec.budget.releaseBytes(bufBytes)
 				bufBytes = 0
 			}
+			if seenBytes > 0 {
+				ec.budget.releaseBytes(seenBytes)
+				seenBytes = 0
+			}
 			bufRows = nil
+			seen = nil
 		}
 		activateSpill := func() error {
 			st := cb1b5NewTupleSpillWithBudget(numParts, maxOpen, chunkTarget, rem/2, "treedb-cb1b10-inner-keys-*")
@@ -2228,12 +2242,25 @@ func (ec *extendedExecCtx) cb1b5EvalInnerCorrKeysSpillable(
 			if hasNull {
 				continue
 			}
+			h := query.HashValueTuple(keyBuf)
 			if spillStore != nil {
-				part := int(query.HashValueTuple(keyBuf) % uint64(numParts))
+				part := int(h % uint64(numParts))
 				if err := spillStore.Append(part, keyBuf); err != nil {
 					spillStore.Close()
 					return nil, nil, err
 				}
+				continue
+			}
+			// Deduplicate retained distinct correlation tuples in memory before
+			// triggering a spill, matching the GROUP BY fallback cardinality.
+			dup := false
+			for _, idx := range seen[h] {
+				if valueTuplesEqual(bufRows[idx], keyBuf) {
+					dup = true
+					break
+				}
+			}
+			if dup {
 				continue
 			}
 			tup := make([]query.Value, k)
@@ -2241,26 +2268,31 @@ func (ec *extendedExecCtx) cb1b5EvalInnerCorrKeysSpillable(
 				tup[j] = cb1b5CloneValueOwned(keyBuf[j])
 			}
 			rowCost := estimateRowBytes(tup)
-			if bufBytes+rowCost > spillTrigger {
+			seenCost := int64(24)
+			if len(seen[h]) == 0 {
+				seenCost += 32
+			}
+			totalCost := rowCost + seenCost
+			if bufBytes+seenBytes+totalCost > spillTrigger {
 				if err := activateSpill(); err != nil {
 					releaseBuf()
 					return nil, nil, err
 				}
-				part := int(query.HashValueTuple(tup) % uint64(numParts))
+				part := int(h % uint64(numParts))
 				if err := spillStore.Append(part, tup); err != nil {
 					spillStore.Close()
 					return nil, nil, err
 				}
 				continue
 			}
-			if bErr := ec.budget.addBytes(rowCost); bErr != nil {
-				ec.budget.releaseBytes(rowCost)
+			if bErr := ec.budget.addBytes(totalCost); bErr != nil {
+				ec.budget.releaseBytes(totalCost)
 				if errors.Is(bErr, query.ErrMemoryLimitExceeded) {
 					if err := activateSpill(); err != nil {
 						releaseBuf()
 						return nil, nil, err
 					}
-					part := int(query.HashValueTuple(tup) % uint64(numParts))
+					part := int(h % uint64(numParts))
 					if err := spillStore.Append(part, tup); err != nil {
 						spillStore.Close()
 						return nil, nil, err
@@ -2271,7 +2303,10 @@ func (ec *extendedExecCtx) cb1b5EvalInnerCorrKeysSpillable(
 				return nil, nil, bErr
 			}
 			bufBytes += rowCost
+			seenBytes += seenCost
+			idx := len(bufRows)
 			bufRows = append(bufRows, tup)
+			seen[h] = append(seen[h], idx)
 		}
 		if spillStore != nil {
 			if err := spillStore.SealForRead(); err != nil {
@@ -2281,6 +2316,11 @@ func (ec *extendedExecCtx) cb1b5EvalInnerCorrKeysSpillable(
 			cb1b10InnerCorrKeysSpillOps.Add(1)
 			return nil, spillStore, nil
 		}
+		if seenBytes > 0 {
+			ec.budget.releaseBytes(seenBytes)
+			seenBytes = 0
+		}
+		seen = nil
 		out := newMemTable(cols)
 		out.rows = bufRows
 		return out, nil, nil

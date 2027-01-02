@@ -4253,7 +4253,7 @@ func (ec *extendedExecCtx) tryExecCTENotExistsSpilled(stmt *SelectStmt, rnHint *
 		}
 	}
 	// Find a primary column=column pair (lSlot, rSlot) for hash co-partitioning.
-	lSlot, rSlot := -1, -1
+	primaryIdx, lSlot, rSlot := -1, -1, -1
 	for ci := range innerCorrExprs {
 		li, lok := outerCorrExprs[ci].(*IdentExpr)
 		ri, rok := innerCorrExprs[ci].(*IdentExpr)
@@ -4263,14 +4263,32 @@ func (ec *extendedExecCtx) tryExecCTENotExistsSpilled(stmt *SelectStmt, rnHint *
 		ls, lSub, lFound := leftSchema.resolveIdent(li)
 		rs, rSub, rFound := rightSchema.resolveIdent(ri)
 		if lFound && lSub == "" && rFound && rSub == "" {
-			lSlot, rSlot = ls, rs
+			primaryIdx, lSlot, rSlot = ci, ls, rs
 			break
 		}
 	}
 	if lSlot < 0 || rSlot < 0 {
 		return nil, false, nil
 	}
+	// Every right-side correlation key is evaluated for all right rows before
+	// probing left rows, so every innerCorrExprs entry MUST be infallible.
+	// On the outer side, require every outerCorrExprs entry to be infallible
+	// except a single secondary expression (kCorr == 2, primaryIdx == 0, e.g.
+	// q027 `b.UserID = a.UserID AND b.dy = a.dy - 1`), which is deferred until
+	// after the primary key matches a right-side row.
 	kCorr := len(innerCorrExprs)
+	allOuterCorrInfallible := true
+	for ci := 0; ci < kCorr; ci++ {
+		if !exprIsInfallibleNoSideEffects(innerCorrExprs[ci]) {
+			return nil, false, nil
+		}
+		if !exprIsInfallibleNoSideEffects(outerCorrExprs[ci]) {
+			allOuterCorrInfallible = false
+			if kCorr != 2 || primaryIdx != 0 || ci != 1 {
+				return nil, false, nil
+			}
+		}
+	}
 	lCorrCEs := make([]*compiledMemExpr, kCorr)
 	rCorrCEs := make([]*compiledMemExpr, kCorr)
 	var err error
@@ -4400,7 +4418,12 @@ func (ec *extendedExecCtx) tryExecCTENotExistsSpilled(stmt *SelectStmt, rnHint *
 			return nil, true, err
 		}
 		rKeys := make(map[uint64][][]query.Value)
+		var rPrimaryKeys map[uint64][]query.Value
+		if !allOuterCorrInfallible {
+			rPrimaryKeys = make(map[uint64][]query.Value)
+		}
 		var rKeysCharged int64
+		var pSingle [1]query.Value
 		if err := rPart.forEachPartitionRow(ec.ctx, p, &rScratch, func(row []query.Value) error {
 			if rightWhereCE != nil {
 				okR, rErr := rightWhereCE.evalBool(row)
@@ -4433,12 +4456,32 @@ func (ec *extendedExecCtx) tryExecCTENotExistsSpilled(stmt *SelectStmt, rnHint *
 				tupOwned[ci] = joinSpillCloneValue(rKeyBuf[ci])
 				inc += estimateValueBytes(tupOwned[ci])
 			}
+			var addPrimary bool
+			var ph uint64
+			if rPrimaryKeys != nil {
+				pSingle[0] = tupOwned[primaryIdx]
+				ph = query.HashValueTuple(pSingle[:])
+				seenPrim := false
+				for _, prevP := range rPrimaryKeys[ph] {
+					if cmp, ok := query.CompareValues(prevP, tupOwned[primaryIdx], query.NullSemanticsSQL); ok && cmp == 0 {
+						seenPrim = true
+						break
+					}
+				}
+				if !seenPrim {
+					addPrimary = true
+					inc += 24
+				}
+			}
 			if err := ec.budget.addBytes(inc); err != nil {
 				ec.budget.releaseBytes(inc)
 				return err
 			}
 			rKeysCharged += inc
 			rKeys[h] = append(rKeys[h], tupOwned)
+			if addPrimary {
+				rPrimaryKeys[ph] = append(rPrimaryKeys[ph], tupOwned[primaryIdx])
+			}
 			return nil
 		}); err != nil {
 			if rKeysCharged > 0 {
@@ -4457,25 +4500,53 @@ func (ec *extendedExecCtx) tryExecCTENotExistsSpilled(stmt *SelectStmt, rnHint *
 					return nil
 				}
 			}
-			hasNull := false
-			for ci, ce := range lCorrCEs {
-				v, cErr := ce.eval(row)
-				if cErr != nil {
-					return cErr
-				}
-				if v.IsNullOrMissing() {
-					hasNull = true
-					break
-				}
-				lKeyBuf[ci] = v
-			}
 			found := false
-			if !hasNull {
-				h := query.HashValueTuple(lKeyBuf)
-				for _, rv := range rKeys[h] {
-					if valueTuplesEqual(lKeyBuf, rv) {
-						found = true
-						break
+			if len(rKeys) > 0 {
+				hasNull := false
+				primaryMatched := true
+				if rPrimaryKeys != nil {
+					pv, cErr := lCorrCEs[primaryIdx].eval(row)
+					if cErr != nil {
+						return cErr
+					}
+					if pv.IsNullOrMissing() {
+						hasNull = true
+					} else {
+						lKeyBuf[primaryIdx] = pv
+						pSingle[0] = pv
+						ph := query.HashValueTuple(pSingle[:])
+						primaryMatched = false
+						for _, rv := range rPrimaryKeys[ph] {
+							if cmp, ok := query.CompareValues(pv, rv, query.NullSemanticsSQL); ok && cmp == 0 {
+								primaryMatched = true
+								break
+							}
+						}
+					}
+				}
+				if !hasNull && primaryMatched {
+					for ci, ce := range lCorrCEs {
+						if rPrimaryKeys != nil && ci == primaryIdx {
+							continue
+						}
+						v, cErr := ce.eval(row)
+						if cErr != nil {
+							return cErr
+						}
+						if v.IsNullOrMissing() {
+							hasNull = true
+							break
+						}
+						lKeyBuf[ci] = v
+					}
+					if !hasNull {
+						h := query.HashValueTuple(lKeyBuf)
+						for _, rv := range rKeys[h] {
+							if valueTuplesEqual(lKeyBuf, rv) {
+								found = true
+								break
+							}
+						}
 					}
 				}
 			}
@@ -5083,17 +5154,48 @@ func exprOnlyRefsBuildForTinyJoin(
 	return ok
 }
 
-func isPlainNumericForTinyJoinSumAvg(e Expr, meta collections.CollectionMeta, physSchema *memTable, colByExact map[string]collections.ColumnStoreColumn) bool {
+var errTinyJoinFallback = errors.New("tiny join native group by fallback")
+
+// isPlainIntOrIntCastToFloatForTinyJoinSumAvg returns (ok, expectIntExact) for
+// SUM/AVG arguments in tryExecTinyUniqueJoinNativeGroupBy:
+//   - Plain integer expressions -> (true, true): never NaN/Inf; integer partials
+//     that overflow 64-bit native SUM into KindFloat64 abort via
+//     errTinyJoinFallback to exact row-wise sumBig.
+//   - CAST(plainInt AS DOUBLE PRECISION / FLOAT8 / REAL / FLOAT4 / FLOAT) ->
+//     (true, false): finite integers cast to float64 can never be NaN/+Inf/-Inf,
+//     so SUM and COUNT(arg) share the exact same input set and match float64
+//     windowAggAcc semantics (e.g., q100 AVG(CAST(h.ResolutionDepth AS DOUBLE PRECISION))).
+//   - Arbitrary float columns/expressions -> (false, false): declined to row-wise
+//     streamingJoinGroupAcc so NaN/+Inf/-Inf preserve exact standard semantics.
+func isPlainIntOrIntCastToFloatForTinyJoinSumAvg(e Expr, meta collections.CollectionMeta, physSchema *memTable, colByExact map[string]collections.ColumnStoreColumn) (ok bool, expectIntExact bool) {
+	if isPlainIntForTinyJoinSumAvg(e, meta, physSchema, colByExact) {
+		return true, true
+	}
+	if cast, isCast := e.(*CastExpr); isCast {
+		switch strings.ToUpper(strings.TrimSpace(cast.TargetType)) {
+		case "DOUBLE PRECISION", "DOUBLE", "FLOAT8", "FLOAT4", "REAL", "FLOAT":
+			if isPlainIntForTinyJoinSumAvg(cast.Expr, meta, physSchema, colByExact) {
+				return true, false
+			}
+		}
+	}
+	return false, false
+}
+
+func isPlainIntForTinyJoinSumAvg(e Expr, meta collections.CollectionMeta, physSchema *memTable, colByExact map[string]collections.ColumnStoreColumn) bool {
 	if e == nil || physSchema == nil {
 		return false
 	}
 	dt := InferExprType(e, physSchema.exprTypeScope())
 	switch dt.Kind {
-	case SQLTypeInt2, SQLTypeInt4, SQLTypeInt8, SQLTypeUint64, SQLTypeFloat4, SQLTypeFloat8, SQLTypeUntypedLiteral:
+	case SQLTypeInt2, SQLTypeInt4, SQLTypeInt8, SQLTypeUint64:
 		return true
+	case SQLTypeUntypedLiteral:
+		lit, ok := e.(*LiteralExpr)
+		return ok && (lit.Val.Kind == query.KindInt64 || lit.Val.Kind == query.KindUint64)
 	case SQLTypeUnknown:
 		// For bare/qualified physical columns whose scalarTypes entry is empty,
-		// verify the physical ColumnStore/RowSchema column is a plain numeric type.
+		// verify the physical ColumnStore/RowSchema column is a plain integer type.
 		id, ok := e.(*IdentExpr)
 		if !ok {
 			return false
@@ -5108,17 +5210,7 @@ func isPlainNumericForTinyJoinSumAvg(e Expr, meta collections.CollectionMeta, ph
 				if colDef.ArrayElementType != "" || isUUIDDeclaredType(colDef.DeclaredType) {
 					return false
 				}
-				switch colDef.Type {
-				case collections.RowColInt64:
-					return isPlainIntDeclaredType(colDef.DeclaredType)
-				case collections.RowColFloat64:
-					return colDef.DeclaredType == "" || strings.EqualFold(colDef.DeclaredType, "real") ||
-						strings.EqualFold(colDef.DeclaredType, "float4") || strings.EqualFold(colDef.DeclaredType, "float8") ||
-						strings.EqualFold(colDef.DeclaredType, "double precision") || strings.EqualFold(colDef.DeclaredType, "double") ||
-						strings.EqualFold(colDef.DeclaredType, "float")
-				default:
-					return false
-				}
+				return colDef.Type == collections.RowColInt64 && isPlainIntDeclaredType(colDef.DeclaredType)
 			}
 		}
 		if csCol, ok := colByExact[colName]; ok {
@@ -5126,8 +5218,7 @@ func isPlainNumericForTinyJoinSumAvg(e Expr, meta collections.CollectionMeta, ph
 			case collections.ColumnStoreValueInt8, collections.ColumnStoreValueInt16,
 				collections.ColumnStoreValueInt32, collections.ColumnStoreValueInt64,
 				collections.ColumnStoreValueUint8, collections.ColumnStoreValueUint16,
-				collections.ColumnStoreValueUint32, collections.ColumnStoreValueUint64,
-				collections.ColumnStoreValueFloat32, collections.ColumnStoreValueDouble:
+				collections.ColumnStoreValueUint32, collections.ColumnStoreValueUint64:
 				return true
 			}
 		}
@@ -5330,9 +5421,10 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 		tinyAggCountDistinctPreKey
 	)
 	type aggPlanItem struct {
-		kind     tinyAggKind
-		preSlot1 int // index into preStmt output row
-		preSlot2 int // for AVG: COUNT slot index
+		kind           tinyAggKind
+		preSlot1       int  // index into preStmt output row
+		preSlot2       int  // for AVG: COUNT slot index
+		expectIntExact bool // true for plain integer SUM/AVG (decline on float64 overflow)
 	}
 	aggPlans := make([]aggPlanItem, len(acc.aggs))
 	preSelect := make([]SelectItem, 0, len(preGroupExprs)+len(acc.aggs)*2)
@@ -5388,7 +5480,8 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 			})
 			aggPlans[ai] = aggPlanItem{kind: tinyAggCount, preSlot1: slot}
 		case "SUM":
-			if !isPlainNumericForTinyJoinSumAvg(arg, meta, physSchema, colByExact) {
+			okArg, expectInt := isPlainIntOrIntCastToFloatForTinyJoinSumAvg(arg, meta, physSchema, colByExact)
+			if !okArg {
 				return nil, false, nil
 			}
 			slot := len(preSelect)
@@ -5396,9 +5489,10 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 				Expr:  &FuncExpr{Name: "SUM", Args: []Expr{arg}},
 				Alias: fmt.Sprintf("__tj_a%d", slot),
 			})
-			aggPlans[ai] = aggPlanItem{kind: tinyAggSum, preSlot1: slot}
+			aggPlans[ai] = aggPlanItem{kind: tinyAggSum, preSlot1: slot, expectIntExact: expectInt}
 		case "AVG":
-			if !isPlainNumericForTinyJoinSumAvg(arg, meta, physSchema, colByExact) {
+			okArg, expectInt := isPlainIntOrIntCastToFloatForTinyJoinSumAvg(arg, meta, physSchema, colByExact)
+			if !okArg {
 				return nil, false, nil
 			}
 			sumSlot := len(preSelect)
@@ -5411,7 +5505,7 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 				Expr:  &FuncExpr{Name: "COUNT", Args: []Expr{arg}},
 				Alias: fmt.Sprintf("__tj_a%d", cntSlot),
 			})
-			aggPlans[ai] = aggPlanItem{kind: tinyAggAvg, preSlot1: sumSlot, preSlot2: cntSlot}
+			aggPlans[ai] = aggPlanItem{kind: tinyAggAvg, preSlot1: sumSlot, preSlot2: cntSlot, expectIntExact: expectInt}
 		case "MIN":
 			slot := len(preSelect)
 			preSelect = append(preSelect, SelectItem{
@@ -5596,17 +5690,31 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 			case tinyAggSum:
 				v := vals[ap.preSlot1]
 				if !v.IsNullOrMissing() {
+					if ap.expectIntExact {
+						// Native GROUP BY widens overflowing >64-bit integer subtotals
+						// to float64, which loses precision vs row-wise sumBig. Decline
+						// cleanly back to exact row-wise aggregation if that occurs.
+						if v.Kind != query.KindInt64 && v.Kind != query.KindUint64 {
+							return errTinyJoinFallback
+						}
+					} else if v.Kind == query.KindFloat64 && (math.IsNaN(v.F64) || math.IsInf(v.F64, 0)) {
+						return errTinyJoinFallback
+					}
 					gs.accs[ai].add(v)
 				}
 			case tinyAggAvg:
 				sumV := vals[ap.preSlot1]
 				cntV := vals[ap.preSlot2]
-				if cntV.Kind == query.KindInt64 && cntV.I64 > 0 && !sumV.IsNullOrMissing() {
-					prevCnt := gs.accs[ai].count
-					gs.accs[ai].add(sumV)
-					if gs.accs[ai].count > prevCnt {
-						gs.accs[ai].count += cntV.I64 - 1
+				if cntV.Kind == query.KindInt64 && cntV.I64 > 0 {
+					if ap.expectIntExact {
+						if sumV.Kind != query.KindInt64 && sumV.Kind != query.KindUint64 {
+							return errTinyJoinFallback
+						}
+					} else if sumV.IsNullOrMissing() || (sumV.Kind == query.KindFloat64 && (math.IsNaN(sumV.F64) || math.IsInf(sumV.F64, 0))) {
+						return errTinyJoinFallback
 					}
+					gs.accs[ai].add(sumV)
+					gs.accs[ai].count += cntV.I64 - 1
 				}
 			case tinyAggMin, tinyAggMax:
 				v := vals[ap.preSlot1]
@@ -5723,6 +5831,10 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 	res, err := cs.Plan.Execute(ec.ctx)
 	if err != nil {
 		releaseNativeReserve()
+		if errors.Is(err, errTinyJoinFallback) {
+			acc.reset()
+			return nil, false, nil
+		}
 		if !sinkCalled && (errors.Is(err, ErrUnsupportedSQL) || errors.Is(err, query.ErrUnsupportedPlan)) {
 			return nil, false, nil
 		}
@@ -5732,6 +5844,10 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 		for _, r := range res.Rows {
 			if cErr := consumePreRow(r.Values); cErr != nil {
 				releaseNativeReserve()
+				if errors.Is(cErr, errTinyJoinFallback) {
+					acc.reset()
+					return nil, false, nil
+				}
 				return nil, true, cErr
 			}
 		}

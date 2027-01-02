@@ -5,7 +5,10 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -1186,5 +1189,481 @@ func TestWindowAggPushdown_VolatileLagDisablesPartitionSpill(t *testing.T) {
 	}
 	if spilled.Load() != 0 {
 		t.Fatalf("expected zero spill bytes for volatile LAG window, got %d", spilled.Load())
+	}
+}
+
+func cb1b9CountSpillDirs(t *testing.T, prefix string) int {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(os.TempDir(), prefix+"*"))
+	if err != nil {
+		t.Fatalf("glob %s: %v", prefix, err)
+	}
+	return len(matches)
+}
+
+func cb1b9EvalWithDeferredHooks(t *testing.T, mgr *collections.CollectionManager, q string, opts query.QueryOptions) ([][]any, int, int) {
+	t.Helper()
+	parsed, err := Parse(q)
+	if err != nil {
+		t.Fatalf("Parse(%q): %v", q, err)
+	}
+	sel, ok := parsed.(*SelectStmt)
+	if !ok {
+		t.Fatalf("expected *SelectStmt, got %T", parsed)
+	}
+	resolved, err := resolveSelectWithSearchPath(context.Background(), mgr, nil, sel)
+	if err != nil {
+		t.Fatalf("resolveSelect: %v", err)
+	}
+	ec := &extendedExecCtx{
+		ctx:    context.Background(),
+		mgr:    mgr,
+		opts:   opts,
+		budget: newMemBudget(opts),
+		ctes:   make(map[string]*memTable),
+	}
+	deferredCTEs := make(map[string]*CTEDef)
+	deferCount := 0
+	evalDeferredCount := 0
+	for cteIdx, cte := range resolved.With {
+		deferIt, dErr := shouldDeferGroupByCTEForWindowTopK(ec, resolved, cteIdx, deferredCTEs)
+		if dErr != nil {
+			t.Fatalf("shouldDeferGroupByCTEForWindowTopK(%s): %v", cte.Name, dErr)
+		}
+		if deferIt {
+			deferredCTEs[cte.Name] = cte
+			deferCount++
+			continue
+		}
+		var cteHint *rowNumberTopKHint
+		if h, ok := matchSingleRowNumberCTE(resolved, cteIdx, ec.params); ok {
+			cteHint = h
+		}
+		mat, handled, eErr := evalDeferredWindowTopKCTE(ec, resolved, cteIdx, cteHint, deferredCTEs)
+		if eErr != nil {
+			t.Fatalf("evalDeferredWindowTopKCTE(%s): %v", cte.Name, eErr)
+		}
+		if handled {
+			evalDeferredCount++
+		} else {
+			mat, eErr = ec.evalSelectWithModeHint(cte.Query, nil, false, cteHint)
+			if eErr != nil {
+				t.Fatalf("evalSelectWithModeHint(%s): %v", cte.Name, eErr)
+			}
+		}
+		if len(cte.Columns) > 0 {
+			if len(cte.Columns) != len(mat.columns) {
+				t.Fatalf("CTE %q column count mismatch: %d vs %d", cte.Name, len(cte.Columns), len(mat.columns))
+			}
+			renamed := newMemTable(cte.Columns)
+			renamed.inheritColumnMetadata(mat)
+			renamed.rows = mat.rows
+			mat = renamed
+		} else {
+			mat = normalizeDerivedMemTable(mat, cte.Query)
+		}
+		ec.ctes[cte.Name] = mat
+	}
+	mainStmt := *resolved
+	mainStmt.With = nil
+	resTbl, err := ec.evalSelect(&mainStmt, nil)
+	if err != nil {
+		t.Fatalf("evalSelect(main): %v", err)
+	}
+	out := make([][]any, len(resTbl.rows))
+	for i, r := range resTbl.rows {
+		row := make([]any, len(r))
+		for j, v := range r {
+			switch v.Kind {
+			case query.KindNull, query.KindMissing:
+				row[j] = nil
+			case query.KindInt64:
+				row[j] = v.I64
+			case query.KindUint64:
+				row[j] = v.U64
+			case query.KindFloat64:
+				row[j] = v.F64
+			case query.KindBool:
+				row[j] = v.Bool
+			default:
+				row[j] = v.AsString()
+			}
+		}
+		out[i] = row
+	}
+	return out, deferCount, evalDeferredCount
+}
+
+func TestQ047_DerivedGroupByWindowTopK_FusedGroupRowSink(t *testing.T) {
+	mgr, db, cleanup := cb1b4OpenTestDB(t)
+	defer cleanup()
+
+	cb1b4ExecMust(t, db, `CREATE TABLE hits (
+		OS INT NOT NULL,
+		URL TEXT NOT NULL,
+		WatchID INT NOT NULL
+	) ENGINE = column`)
+
+	var vals []string
+	// 8 OS values; top 5 by row count are OS 1..5.
+	for osID := 1; osID <= 8; osID++ {
+		mult := 1
+		if osID <= 5 {
+			mult = 10 - osID // 9, 8, 7, 6, 5
+		}
+		for u := 1; u <= 6; u++ {
+			reps := mult * (7 - u)
+			if osID == 1 && (u == 2 || u == 3) {
+				reps = 30 // intentional tie on count, broken by URL ASC
+			}
+			for r := 0; r < reps; r++ {
+				vals = append(vals, fmt.Sprintf("(%d, 'https://example.com/os%d/u%02d', %d)", osID, osID, u, r))
+			}
+		}
+	}
+	for i := 0; i < len(vals); i += 200 {
+		end := i + 200
+		if end > len(vals) {
+			end = len(vals)
+		}
+		cb1b4ExecMust(t, db, `INSERT INTO hits (OS, URL, WatchID) VALUES `+strings.Join(vals[i:end], ", "))
+	}
+
+	q047 := `SELECT OS, URL, c, rn
+	FROM (
+		SELECT OS, URL, c,
+			ROW_NUMBER() OVER (PARTITION BY OS ORDER BY c DESC, URL ASC) AS rn
+		FROM (
+			SELECT OS, URL, COUNT(*) AS c
+			FROM hits
+			WHERE OS IN (SELECT OS FROM hits GROUP BY OS ORDER BY COUNT(*) DESC LIMIT 5)
+			GROUP BY OS, URL
+		) t
+	) r
+	WHERE rn <= 3
+	ORDER BY OS ASC, rn ASC`
+
+	// Reference using normal full execution (explicitly compare against non-fused CTE materialization).
+	refSQL := `WITH
+		top_os AS (SELECT OS, COUNT(*) AS cnt FROM hits GROUP BY OS ORDER BY cnt DESC LIMIT 5),
+		t AS (SELECT OS, URL, COUNT(*) AS c FROM hits WHERE OS IN (SELECT OS FROM top_os) GROUP BY OS, URL),
+		r AS (SELECT OS, URL, c, ROW_NUMBER() OVER (PARTITION BY OS ORDER BY c DESC, URL ASC) AS rn FROM t)
+	SELECT OS, URL, c, rn FROM r WHERE rn <= 3 ORDER BY OS ASC, rn ASC`
+	want := cb1b4QueryRows(t, db, refSQL)
+	if len(want) != 15 {
+		t.Fatalf("expected 15 reference rows (5 OS * 3), got %d", len(want))
+	}
+
+	beforeSpillDirs := cb1b9CountSpillDirs(t, "treedb-win-agg-topk-")
+	beforeHits := windowAggTopKFusedHits.Load()
+	rawLoads := cb1b4TrackRawLoads(t)
+
+	got := cb1b4QueryRowsWithOpts(t, mgr, q047, query.QueryOptions{MaxMemoryBytes: 512 << 10})
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("q047 mismatch:\ngot:  %v\nwant: %v", got, want)
+	}
+	if delta := windowAggTopKFusedHits.Load() - beforeHits; delta <= 0 {
+		t.Fatalf("q047: expected windowAggTopKFusedHits increment, got %d", delta)
+	}
+	if n := rawLoads.Load(); n != 0 {
+		t.Fatalf("q047: expected 0 raw loadCollectionToMemTable calls, got %d", n)
+	}
+	if after := cb1b9CountSpillDirs(t, "treedb-win-agg-topk-"); after > beforeSpillDirs {
+		t.Fatalf("q047: leaked spill dirs: before=%d after=%d", beforeSpillDirs, after)
+	}
+
+	// Flat single-table GROUP BY + ROW_NUMBER() under derived WHERE rn <= 3.
+	q047Flat := `SELECT OS, URL, c, rn
+	FROM (
+		SELECT OS, URL, COUNT(*) AS c,
+			ROW_NUMBER() OVER (PARTITION BY OS ORDER BY COUNT(*) DESC, URL ASC) AS rn
+		FROM hits
+		WHERE OS IN (SELECT OS FROM hits GROUP BY OS ORDER BY COUNT(*) DESC LIMIT 5)
+		GROUP BY OS, URL
+	) r
+	WHERE rn <= 3
+	ORDER BY OS ASC, rn ASC`
+	beforeHits = windowAggTopKFusedHits.Load()
+	rawLoads.Store(0)
+	gotFlat := cb1b4QueryRowsWithOpts(t, mgr, q047Flat, query.QueryOptions{MaxMemoryBytes: 512 << 10})
+	if !reflect.DeepEqual(gotFlat, want) {
+		t.Fatalf("q047 flat mismatch:\ngot:  %v\nwant: %v", gotFlat, want)
+	}
+	if delta := windowAggTopKFusedHits.Load() - beforeHits; delta <= 0 {
+		t.Fatalf("q047 flat: expected windowAggTopKFusedHits increment, got %d", delta)
+	}
+	if n := rawLoads.Load(); n != 0 {
+		t.Fatalf("q047 flat: expected 0 raw loadCollectionToMemTable calls, got %d", n)
+	}
+}
+
+func TestQ034_DeferredCTE_RowNumberTopK_FusedGroupRowSink(t *testing.T) {
+	mgr, db, cleanup := cb1b4OpenTestDB(t)
+	defer cleanup()
+
+	cb1b4ExecMust(t, db, `CREATE TABLE hits_q34 (
+		URLRegionID INT NOT NULL,
+		URL TEXT NOT NULL
+	) ENGINE = column`)
+	var vals []string
+	for reg := 10; reg <= 16; reg++ {
+		weight := 1
+		if reg <= 14 {
+			weight = 20 - reg
+		}
+		for u := 1; u <= 5; u++ {
+			reps := weight * u
+			for r := 0; r < reps; r++ {
+				vals = append(vals, fmt.Sprintf("(%d, 'https://r%d.example/%02d')", reg, reg, u))
+			}
+		}
+	}
+	for i := 0; i < len(vals); i += 200 {
+		end := i + 200
+		if end > len(vals) {
+			end = len(vals)
+		}
+		cb1b4ExecMust(t, db, `INSERT INTO hits_q34 (URLRegionID, URL) VALUES `+strings.Join(vals[i:end], ", "))
+	}
+
+	q034 := `WITH
+		regions AS (
+			SELECT URLRegionID, COUNT(*) AS rcnt
+			FROM hits_q34
+			GROUP BY URLRegionID
+			ORDER BY rcnt DESC, URLRegionID ASC
+			LIMIT 5
+		),
+		a AS (
+			SELECT URLRegionID, URL, COUNT(*) AS c
+			FROM hits_q34
+			WHERE URLRegionID IN (SELECT URLRegionID FROM regions)
+			GROUP BY URLRegionID, URL
+		),
+		r AS (
+			SELECT URLRegionID, URL, c,
+				ROW_NUMBER() OVER (PARTITION BY URLRegionID ORDER BY c DESC, URL ASC) AS rn
+			FROM a
+		)
+	SELECT URLRegionID, URL, c, rn
+	FROM r
+	WHERE rn <= 3
+	ORDER BY URLRegionID ASC, rn ASC`
+
+	want := cb1b4QueryRows(t, db, q034)
+	if len(want) != 15 {
+		t.Fatalf("q034 expected 15 rows, got %d", len(want))
+	}
+
+	beforeDirs := cb1b9CountSpillDirs(t, "treedb-win-agg-topk-")
+	beforeHits := windowAggTopKFusedHits.Load()
+	beforeDeferred := windowAggTopKDeferredCTEs.Load()
+	rawLoads := cb1b4TrackRawLoads(t)
+
+	got, defCnt, evalDefCnt := cb1b9EvalWithDeferredHooks(t, mgr, q034, query.QueryOptions{MaxMemoryBytes: 512 << 10})
+	if defCnt != 1 || evalDefCnt != 1 {
+		t.Fatalf("q034: expected defer=1 evalDeferred=1, got defer=%d evalDeferred=%d", defCnt, evalDefCnt)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("q034 mismatch:\ngot:  %v\nwant: %v", got, want)
+	}
+	if windowAggTopKDeferredCTEs.Load()-beforeDeferred != 1 {
+		t.Fatalf("q034: expected windowAggTopKDeferredCTEs +1")
+	}
+	if windowAggTopKFusedHits.Load()-beforeHits <= 0 {
+		t.Fatalf("q034: expected windowAggTopKFusedHits increment")
+	}
+	if n := rawLoads.Load(); n != 0 {
+		t.Fatalf("q034: expected 0 raw loadCollectionToMemTable calls, got %d", n)
+	}
+	if after := cb1b9CountSpillDirs(t, "treedb-win-agg-topk-"); after > beforeDirs {
+		t.Fatalf("q034: leaked spill dirs: before=%d after=%d", beforeDirs, after)
+	}
+}
+
+func TestQ041_DeferredCTE_InnerJoinSmallCTE_RankTies_FusedGroupRowSink(t *testing.T) {
+	mgr, db, cleanup := cb1b4OpenTestDB(t)
+	defer cleanup()
+
+	cb1b4ExecMust(t, db, `CREATE TABLE hits_q41 (
+		UserAgent INT NOT NULL,
+		WatchID INT NOT NULL
+	) ENGINE = column`)
+	var vals []string
+	// UserAgent 1..6; top 5 are 1..5. Include intentional count ties to verify RANK and DENSE_RANK!
+	for ua := 1; ua <= 6; ua++ {
+		if ua == 6 {
+			vals = append(vals, fmt.Sprintf("(%d, 1)", ua))
+			continue
+		}
+		// WatchID counts per UA: 10->5, 20->5 (tie rank 1!), 30->4 (rank 3 / dense_rank 2!), 40->4 (tie rank 3 / dense_rank 2!), 50->1 (rank 5 / dense_rank 3!)
+		counts := map[int]int{10: 5, 20: 5, 30: 4, 40: 4, 50: 1}
+		for w, c := range counts {
+			for r := 0; r < c+ua; r++ {
+				vals = append(vals, fmt.Sprintf("(%d, %d)", ua, w))
+			}
+		}
+	}
+	for i := 0; i < len(vals); i += 200 {
+		end := i + 200
+		if end > len(vals) {
+			end = len(vals)
+		}
+		cb1b4ExecMust(t, db, `INSERT INTO hits_q41 (UserAgent, WatchID) VALUES `+strings.Join(vals[i:end], ", "))
+	}
+
+	makeQ041 := func(winFn string, includeTotal bool) string {
+		selTotal := ""
+		grpTotal := ""
+		outTotal := ""
+		if includeTotal {
+			selTotal = ", b.total"
+			grpTotal = ", b.total"
+			outTotal = ", total"
+		}
+		return fmt.Sprintf(`WITH
+			b AS (
+				SELECT UserAgent, COUNT(*) AS total
+				FROM hits_q41
+				GROUP BY UserAgent
+				ORDER BY total DESC, UserAgent ASC
+				LIMIT 5
+			),
+			h AS (
+				SELECT h.UserAgent%s, h.WatchID, COUNT(*) AS n
+				FROM hits_q41 h
+				INNER JOIN b ON h.UserAgent = b.UserAgent
+				GROUP BY h.UserAgent%s, h.WatchID
+			),
+			r AS (
+				SELECT UserAgent%s, WatchID, n,
+					%s() OVER (PARTITION BY UserAgent ORDER BY n DESC) AS rk
+				FROM h
+			)
+		SELECT UserAgent%s, WatchID, n, rk
+		FROM r
+		WHERE rk <= 3
+		ORDER BY UserAgent ASC, rk ASC, WatchID ASC`, selTotal, grpTotal, outTotal, winFn, outTotal)
+	}
+
+	for _, tc := range []struct {
+		name         string
+		winFn        string
+		includeTotal bool
+		wantRows     int
+	}{
+		{"rank_key_only", "RANK", false, 20},             // 5 UAs * (rank 1,1,3,3)
+		{"dense_rank_key_only", "DENSE_RANK", false, 25}, // 5 UAs * (dense 1,1,2,2,3)
+		{"rank_with_extra_col", "RANK", true, 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := makeQ041(tc.winFn, tc.includeTotal)
+			want := cb1b4QueryRows(t, db, q)
+			if len(want) != tc.wantRows {
+				t.Fatalf("expected %d reference rows, got %d (%v)", tc.wantRows, len(want), want)
+			}
+			beforeDirs := cb1b9CountSpillDirs(t, "treedb-win-agg-topk-")
+			beforeHits := windowAggTopKFusedHits.Load()
+			rawLoads := cb1b4TrackRawLoads(t)
+
+			got, defCnt, evalDefCnt := cb1b9EvalWithDeferredHooks(t, mgr, q, query.QueryOptions{MaxMemoryBytes: 512 << 10})
+			if defCnt != 1 || evalDefCnt != 1 {
+				t.Fatalf("expected defer=1 evalDeferred=1, got defer=%d evalDeferred=%d", defCnt, evalDefCnt)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s mismatch:\ngot:  %v\nwant: %v", tc.name, got, want)
+			}
+			if windowAggTopKFusedHits.Load()-beforeHits <= 0 {
+				t.Fatalf("%s: expected windowAggTopKFusedHits increment", tc.name)
+			}
+			if n := rawLoads.Load(); n != 0 {
+				t.Fatalf("%s: expected 0 raw loads, got %d", tc.name, n)
+			}
+			if after := cb1b9CountSpillDirs(t, "treedb-win-agg-topk-"); after > beforeDirs {
+				t.Fatalf("%s: leaked spill dirs: before=%d after=%d", tc.name, beforeDirs, after)
+			}
+		})
+	}
+
+	// Negative fail-closed guard: duplicate join keys in small CTE b must decline IN pushdown.
+	cb1b4ExecMust(t, db, `CREATE TABLE dup_b (UserAgent INT NOT NULL) ENGINE = column`)
+	cb1b4ExecMust(t, db, `INSERT INTO dup_b VALUES (1), (1), (2)`)
+	qDup := `WITH
+		b AS (SELECT UserAgent FROM dup_b),
+		h AS (SELECT h.UserAgent, h.WatchID, COUNT(*) AS n FROM hits_q41 h INNER JOIN b ON h.UserAgent = b.UserAgent GROUP BY h.UserAgent, h.WatchID),
+		r AS (SELECT UserAgent, WatchID, n, RANK() OVER (PARTITION BY UserAgent ORDER BY n DESC, WatchID ASC) AS rk FROM h)
+	SELECT UserAgent, WatchID, n, rk FROM r WHERE rk <= 2 ORDER BY UserAgent ASC, rk ASC, WatchID ASC`
+	wantDup := cb1b4QueryRows(t, db, qDup)
+	beforeHits := windowAggTopKFusedHits.Load()
+	gotDup, _, _ := cb1b9EvalWithDeferredHooks(t, mgr, qDup, query.QueryOptions{MaxMemoryBytes: 2 << 20})
+	if !reflect.DeepEqual(gotDup, wantDup) {
+		t.Fatalf("dup join key fallback mismatch:\ngot:  %v\nwant: %v", gotDup, wantDup)
+	}
+	if windowAggTopKFusedHits.Load()-beforeHits != 0 {
+		t.Fatalf("expected dup join key NOT to fuse IN pushdown")
+	}
+}
+
+func TestQ047_SpillHighCardinalityPartitions_ZeroLeakedDirs(t *testing.T) {
+	mgr, db, cleanup := cb1b4OpenTestDB(t)
+	defer cleanup()
+
+	cb1b4ExecMust(t, db, `CREATE TABLE hits_spill (
+		PartKey INT NOT NULL,
+		ItemKey INT NOT NULL,
+		Payload TEXT NOT NULL
+	) ENGINE = column`)
+	const numParts = 600
+	var vals []string
+	for p := 0; p < numParts; p++ {
+		pad := fmt.Sprintf("p%04d_%s", p, strings.Repeat("x", 96))
+		vals = append(vals,
+			fmt.Sprintf("(%d, 1, '%s_a')", p, pad),
+			fmt.Sprintf("(%d, 2, '%s_b')", p, pad),
+			fmt.Sprintf("(%d, 2, '%s_b')", p, pad),
+		)
+	}
+	for i := 0; i < len(vals); i += 200 {
+		end := i + 200
+		if end > len(vals) {
+			end = len(vals)
+		}
+		cb1b4ExecMust(t, db, `INSERT INTO hits_spill (PartKey, ItemKey, Payload) VALUES `+strings.Join(vals[i:end], ", "))
+	}
+
+	q := `SELECT PartKey, ItemKey, Payload, c, rn
+	FROM (
+		SELECT PartKey, ItemKey, Payload, c,
+			ROW_NUMBER() OVER (PARTITION BY PartKey ORDER BY c DESC, ItemKey ASC) AS rn
+		FROM (
+			SELECT PartKey, ItemKey, Payload, COUNT(*) AS c
+			FROM hits_spill
+			GROUP BY PartKey, ItemKey, Payload
+		) t
+	) r
+	WHERE rn = 1
+	ORDER BY PartKey ASC`
+
+	want := cb1b4QueryRows(t, db, q)
+	if len(want) != numParts {
+		t.Fatalf("expected %d rows, got %d", numParts, len(want))
+	}
+
+	beforeDirs := cb1b9CountSpillDirs(t, "treedb-win-agg-topk-")
+	beforeSpills := windowAggTopKSpillEvents.Load()
+	beforeHits := windowAggTopKFusedHits.Load()
+
+	got := cb1b4QueryRowsWithOpts(t, mgr, q, query.QueryOptions{MaxMemoryBytes: 768 << 10})
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("spill parity mismatch: len got=%d want=%d", len(got), len(want))
+	}
+	if windowAggTopKFusedHits.Load()-beforeHits <= 0 {
+		t.Fatalf("expected fused hit on high-card partition spill")
+	}
+	if windowAggTopKSpillEvents.Load()-beforeSpills <= 0 {
+		t.Fatalf("expected internal/queryspill.Store spill activity under 512 KiB budget")
+	}
+	if after := cb1b9CountSpillDirs(t, "treedb-win-agg-topk-"); after > beforeDirs {
+		t.Fatalf("leaked spill dirs: before=%d after=%d", beforeDirs, after)
 	}
 }

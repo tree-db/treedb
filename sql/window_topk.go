@@ -1121,6 +1121,21 @@ func cb1b4CloneValue(v query.Value) query.Value {
 	}
 }
 
+func cb1b4CloneInto(dst, src []query.Value) []query.Value {
+	if len(src) == 0 {
+		return dst[:0]
+	}
+	if cap(dst) < len(src) {
+		dst = make([]query.Value, len(src))
+	} else {
+		dst = dst[:len(src)]
+	}
+	for i, v := range src {
+		dst[i] = cb1b4CloneValue(v)
+	}
+	return dst
+}
+
 func cb1b4CloneTuple(vals []query.Value) []query.Value {
 	if len(vals) == 0 {
 		return nil
@@ -1290,11 +1305,10 @@ func (r *cb1b4TopKReducer) entryExtraBytes(orderKeys, payload []query.Value) int
 	return extra
 }
 
-func (r *cb1b4TopKReducer) findOrAddPart(partKey []query.Value, charge func(delta int64) error) (*cb1b4TopKPartition, error) {
+func (r *cb1b4TopKReducer) findOrAddPartWithHash(partKey []query.Value, h uint64, charge func(delta int64) error) (*cb1b4TopKPartition, error) {
 	if !r.hasPart {
 		return &r.parts[0], nil
 	}
-	h := query.HashValueTuple(partKey)
 	for _, idx := range r.buckets[h] {
 		if valueTuplesEqual(r.parts[idx].key, partKey) {
 			return &r.parts[idx], nil
@@ -1318,6 +1332,53 @@ func (r *cb1b4TopKReducer) findOrAddPart(partKey []query.Value, charge func(delt
 	r.parts = append(r.parts, cb1b4TopKPartition{key: keyCopy})
 	r.buckets[h] = append(r.buckets[h], idx)
 	return &r.parts[idx], nil
+}
+
+func (r *cb1b4TopKReducer) lookupPart(partKey []query.Value) (*cb1b4TopKPartition, uint64) {
+	if !r.hasPart {
+		return &r.parts[0], 0
+	}
+	h := query.HashValueTuple(partKey)
+	for _, idx := range r.buckets[h] {
+		if valueTuplesEqual(r.parts[idx].key, partKey) {
+			return &r.parts[idx], h
+		}
+	}
+	return nil, h
+}
+
+// shouldAccept checks whether a candidate row can enter the reducer without
+// allocating or evaluating payload expressions. Callers must only skip payload
+// evaluation when payload expressions are proven non-fallible.
+func (r *cb1b4TopKReducer) shouldAccept(partKey, ordKey []query.Value, seq uint64) (*cb1b4TopKPartition, uint64, bool) {
+	if r.maxRN <= 0 {
+		return nil, 0, false
+	}
+	ph, h := r.lookupPart(partKey)
+	if ph != nil {
+		if r.kind == windowTopKRowNumber {
+			if !r.hasOrder && len(ph.rnItems) >= r.maxRN {
+				return ph, h, false
+			}
+			if len(ph.rnItems) >= r.maxRN {
+				worst := &ph.rnItems[0]
+				if compareRowNumberKeysSeq(ordKey, worst.orderKeys, seq, worst.seq, r.orderBy) >= 0 {
+					return ph, h, false
+				}
+			}
+		} else if r.hasOrder && len(ph.groups) > 0 {
+			if r.kind == windowTopKRank {
+				if ph.totalRows >= r.maxRN && compareOrderKeysOnly(ordKey, ph.groups[0].orderKeys, r.orderBy) > 0 {
+					return ph, h, false
+				}
+			} else { // windowTopKDenseRank
+				if len(ph.groups) >= r.maxRN && compareOrderKeysOnly(ordKey, ph.groups[0].orderKeys, r.orderBy) > 0 {
+					return ph, h, false
+				}
+			}
+		}
+	}
+	return ph, h, true
 }
 
 func (r *cb1b4TopKReducer) popWorstRankGroup(ph *cb1b4TopKPartition, release func(delta int64)) {
@@ -1408,50 +1469,29 @@ func (r *cb1b4TopKReducer) add(
 	charge func(delta int64) error,
 	release func(delta int64),
 ) error {
+	ph, h, ok := r.shouldAccept(partKey, ordKey, seq)
+	if !ok {
+		return nil
+	}
+	return r.addWithPart(ph, h, partKey, ordKey, seq, payload, charge, release)
+}
+
+func (r *cb1b4TopKReducer) addWithPart(
+	ph *cb1b4TopKPartition,
+	h uint64,
+	partKey []query.Value,
+	ordKey []query.Value,
+	seq uint64,
+	payload []query.Value,
+	charge func(delta int64) error,
+	release func(delta int64),
+) error {
 	if r.maxRN <= 0 {
 		return nil
 	}
-	// Fast pre-check when partition already exists and candidate cannot beat root.
-	var ph *cb1b4TopKPartition
-	if !r.hasPart {
-		ph = &r.parts[0]
-	} else {
-		h := query.HashValueTuple(partKey)
-		for _, idx := range r.buckets[h] {
-			if valueTuplesEqual(r.parts[idx].key, partKey) {
-				ph = &r.parts[idx]
-				break
-			}
-		}
-	}
-
-	if ph != nil {
-		if r.kind == windowTopKRowNumber {
-			if !r.hasOrder && len(ph.rnItems) >= r.maxRN {
-				return nil
-			}
-			if len(ph.rnItems) >= r.maxRN {
-				worst := &ph.rnItems[0]
-				if compareRowNumberKeysSeq(ordKey, worst.orderKeys, seq, worst.seq, r.orderBy) >= 0 {
-					return nil
-				}
-			}
-		} else if r.hasOrder && len(ph.groups) > 0 {
-			if r.kind == windowTopKRank {
-				if ph.totalRows >= r.maxRN && compareOrderKeysOnly(ordKey, ph.groups[0].orderKeys, r.orderBy) > 0 {
-					return nil
-				}
-			} else { // windowTopKDenseRank
-				if len(ph.groups) >= r.maxRN && compareOrderKeysOnly(ordKey, ph.groups[0].orderKeys, r.orderBy) > 0 {
-					return nil
-				}
-			}
-		}
-	}
-
 	if ph == nil {
 		var err error
-		ph, err = r.findOrAddPart(partKey, charge)
+		ph, err = r.findOrAddPartWithHash(partKey, h, charge)
 		if err != nil {
 			return err
 		}
@@ -1498,24 +1538,8 @@ func (r *cb1b4TopKReducer) add(
 		if compareRowNumberKeysSeq(ordKey, worst.orderKeys, seq, worst.seq, r.orderBy) >= 0 {
 			return nil
 		}
-		var ownedOrd, ownedPay []query.Value
 		oldExtra := r.entryExtraBytes(worst.orderKeys, worst.payload)
-		if r.hasOrder {
-			if r.clonePay {
-				ownedOrd = cb1b4CloneTuple(ordKey)
-			} else {
-				ownedOrd = worst.orderKeys
-				copy(ownedOrd, ordKey)
-			}
-		}
-		if len(payload) > 0 {
-			if r.clonePay {
-				ownedPay = cb1b4CloneTuple(payload)
-			} else {
-				ownedPay = payload
-			}
-		}
-		newExtra := r.entryExtraBytes(ownedOrd, ownedPay)
+		newExtra := r.entryExtraBytes(ordKey, payload)
 		if delta := newExtra - oldExtra; delta > 0 {
 			if charge != nil {
 				if err := charge(delta); err != nil {
@@ -1529,9 +1553,21 @@ func (r *cb1b4TopKReducer) add(
 				release(-delta)
 			}
 		}
+		if r.hasOrder {
+			if r.clonePay {
+				worst.orderKeys = cb1b4CloneInto(worst.orderKeys, ordKey)
+			} else {
+				copy(worst.orderKeys, ordKey)
+			}
+		}
+		if len(payload) > 0 {
+			if r.clonePay {
+				worst.payload = cb1b4CloneInto(worst.payload, payload)
+			} else {
+				worst.payload = payload
+			}
+		}
 		worst.seq = seq
-		worst.orderKeys = ownedOrd
-		worst.payload = ownedPay
 		r.rnSiftDown(ph.rnItems, 0)
 		return nil
 	}
@@ -1675,7 +1711,9 @@ func (r *cb1b4TopKReducer) flushToSpillStore(
 		return nil
 	}
 	chunkFlushBytes := int(64 << 10)
-	if maxMem > 0 && int(maxMem/16) < chunkFlushBytes {
+	if maxMem >= 64<<20 {
+		chunkFlushBytes = 512 << 10
+	} else if maxMem > 0 && int(maxMem/16) < chunkFlushBytes {
 		chunkFlushBytes = int(maxMem / 16)
 		if chunkFlushBytes < 512 {
 			chunkFlushBytes = 512
@@ -1697,12 +1735,20 @@ func (r *cb1b4TopKReducer) flushToSpillStore(
 			releaseBuf(i)
 		}
 	}()
-	flushPart := func(pIdx int) error {
+	flushPart := func(pIdx int, release bool) error {
 		if counts[pIdx] == 0 {
+			if release {
+				releaseBuf(pIdx)
+			}
 			return nil
 		}
 		err := store.AppendChunk(pIdx, bufs[pIdx], counts[pIdx])
-		releaseBuf(pIdx)
+		if release || err != nil {
+			releaseBuf(pIdx)
+		} else {
+			bufs[pIdx] = bufs[pIdx][:0]
+			counts[pIdx] = 0
+		}
 		return err
 	}
 	evictLargestBuf := func() (bool, error) {
@@ -1717,7 +1763,7 @@ func (r *cb1b4TopKReducer) flushToSpillStore(
 		if victim < 0 {
 			return false, nil
 		}
-		return true, flushPart(victim)
+		return true, flushPart(victim, true)
 	}
 	// Reserve staging buffer bytes against maxMem excluding liveBytes held by the reducer.
 	stageMax := int64(0)
@@ -1749,7 +1795,7 @@ func (r *cb1b4TopKReducer) flushToSpillStore(
 			}
 			need := int64(len(bufs[pIdx]) + len(recBuf))
 			if need > bufCaps[pIdx] && counts[pIdx] > 0 && len(bufs[pIdx]) >= chunkFlushBytes {
-				if err := flushPart(pIdx); err != nil {
+				if err := flushPart(pIdx, false); err != nil {
 					return err
 				}
 				need = int64(len(recBuf))
@@ -1781,7 +1827,7 @@ func (r *cb1b4TopKReducer) flushToSpillStore(
 					}
 				}
 				if counts[pIdx] > 0 {
-					if err := flushPart(pIdx); err != nil {
+					if err := flushPart(pIdx, true); err != nil {
 						return err
 					}
 					need = int64(len(recBuf))
@@ -1798,7 +1844,7 @@ func (r *cb1b4TopKReducer) flushToSpillStore(
 			bufs[pIdx] = append(bufs[pIdx], recBuf...)
 			counts[pIdx]++
 			if len(bufs[pIdx]) >= chunkFlushBytes {
-				return flushPart(pIdx)
+				return flushPart(pIdx, false)
 			}
 			return nil
 		}
@@ -1819,7 +1865,7 @@ func (r *cb1b4TopKReducer) flushToSpillStore(
 		}
 	}
 	for pIdx := 0; pIdx < numParts; pIdx++ {
-		if err := flushPart(pIdx); err != nil {
+		if err := flushPart(pIdx, true); err != nil {
 			return err
 		}
 	}
@@ -2236,6 +2282,197 @@ func evalWindowTopK(
 // tryEvalColumnarWindowTopK spills partitions via internal/queryspill.Store.
 var testCB1B4TopKSpillHook atomic.Pointer[func(spilledBytes, spilledChunks int64)]
 
+// Observability counters for CB1B-9 columnar Window Top-K paths.
+var (
+	windowTopKColumnarHits    atomic.Int64
+	windowTopKZonePredsCount  atomic.Int64
+	windowTopKPreFilterActive atomic.Int64
+)
+
+func cb1b9ExtractTopKZonePredicates(
+	whereExpr Expr,
+	colTypeByLower map[string]collections.ColumnStoreColumn,
+	fromAlias, fromName string,
+	schemaTbl *memTable,
+	params []ParamValue,
+) []collections.ColumnZonePredicate {
+	if whereExpr == nil {
+		return nil
+	}
+	var conjuncts []Expr
+	var flatten func(e Expr)
+	flatten = func(e Expr) {
+		if e == nil {
+			return
+		}
+		if b, ok := e.(*BinaryExpr); ok && b.Op == query.OpAnd {
+			flatten(b.Left)
+			flatten(b.Right)
+			return
+		}
+		conjuncts = append(conjuncts, e)
+	}
+	flatten(whereExpr)
+	hasFallible := false
+	for _, c := range conjuncts {
+		if !exprIsNonFallibleForTopK(c) {
+			hasFallible = true
+			break
+		}
+	}
+	resolveCol := func(e Expr) (collections.ColumnStoreColumn, int, bool) {
+		id, ok := e.(*IdentExpr)
+		if !ok {
+			return collections.ColumnStoreColumn{}, -1, false
+		}
+		var name string
+		if len(id.Parts) == 1 {
+			name = id.Parts[0]
+		} else if len(id.Parts) == 2 && (strings.EqualFold(id.Parts[0], fromAlias) || strings.EqualFold(id.Parts[0], fromName)) {
+			name = id.Parts[1]
+		} else {
+			return collections.ColumnStoreColumn{}, -1, false
+		}
+		f, found := colTypeByLower[strings.ToLower(name)]
+		if !found {
+			return collections.ColumnStoreColumn{}, -1, false
+		}
+		slot, subPath, ok := schemaTbl.resolveIdent(&IdentExpr{Parts: []string{f.Name}})
+		if !ok || subPath != "" {
+			return collections.ColumnStoreColumn{}, -1, false
+		}
+		return f, slot, true
+	}
+	evalLit := func(e Expr) (query.Value, bool) {
+		switch n := e.(type) {
+		case *LiteralExpr:
+			return n.Val, true
+		case *ParamExpr:
+			v, err := evalStaticParamExpr(n, params)
+			if err != nil {
+				return query.Value{}, false
+			}
+			return v, true
+		}
+		return query.Value{}, false
+	}
+	isSignedIntCol := func(vt collections.ColumnStoreValueType) bool {
+		switch vt {
+		case collections.ColumnStoreValueInt8,
+			collections.ColumnStoreValueInt16,
+			collections.ColumnStoreValueInt32,
+			collections.ColumnStoreValueInt64:
+			return true
+		default:
+			return false
+		}
+	}
+	makePred := func(f collections.ColumnStoreColumn, slot int, op collections.ColumnZoneOp, v query.Value) (collections.ColumnZonePredicate, bool) {
+		if v.IsNullOrMissing() {
+			return collections.ColumnZonePredicate{}, false
+		}
+		p := collections.ColumnZonePredicate{
+			Column:                f.Name,
+			Op:                    op,
+			RequireNoNullsToPrune: hasFallible,
+		}
+		if isSignedIntCol(f.ValueType) && v.Kind == query.KindInt64 {
+			if slot < len(schemaTbl.scalarTypes) && schemaTbl.scalarTypes[slot] != "" && !isPlainIntDeclaredType(schemaTbl.scalarTypes[slot]) {
+				return collections.ColumnZonePredicate{}, false
+			}
+			p.IntVal = v.I64
+			return p, true
+		}
+		if f.ValueType == collections.ColumnStoreValueString && v.Kind == query.KindString {
+			if slot < len(schemaTbl.scalarTypes) && schemaTbl.scalarTypes[slot] != "" && !isPlainStringDeclaredType(schemaTbl.scalarTypes[slot]) {
+				return collections.ColumnZonePredicate{}, false
+			}
+			p.IsString = true
+			p.StrVal = v.AsString()
+			return p, true
+		}
+		return collections.ColumnZonePredicate{}, false
+	}
+	flipOp := func(op collections.ColumnZoneOp) (collections.ColumnZoneOp, bool) {
+		switch op {
+		case collections.ColumnZoneOpEq:
+			return collections.ColumnZoneOpEq, true
+		case collections.ColumnZoneOpNeq:
+			return collections.ColumnZoneOpNeq, true
+		case collections.ColumnZoneOpLt:
+			return collections.ColumnZoneOpGt, true
+		case collections.ColumnZoneOpLte:
+			return collections.ColumnZoneOpGte, true
+		case collections.ColumnZoneOpGt:
+			return collections.ColumnZoneOpLt, true
+		case collections.ColumnZoneOpGte:
+			return collections.ColumnZoneOpLte, true
+		default:
+			return 0, false
+		}
+	}
+	mapBinOp := func(op query.BinaryOp) (collections.ColumnZoneOp, bool) {
+		switch op {
+		case query.OpEq:
+			return collections.ColumnZoneOpEq, true
+		case query.OpNeq:
+			return collections.ColumnZoneOpNeq, true
+		case query.OpLt:
+			return collections.ColumnZoneOpLt, true
+		case query.OpLte:
+			return collections.ColumnZoneOpLte, true
+		case query.OpGt:
+			return collections.ColumnZoneOpGt, true
+		case query.OpGte:
+			return collections.ColumnZoneOpGte, true
+		default:
+			return 0, false
+		}
+	}
+	var preds []collections.ColumnZonePredicate
+	for _, c := range conjuncts {
+		switch n := c.(type) {
+		case *BinaryExpr:
+			zop, ok := mapBinOp(n.Op)
+			if !ok {
+				continue
+			}
+			if f, slot, fok := resolveCol(n.Left); fok {
+				if v, vok := evalLit(n.Right); vok {
+					if p, pok := makePred(f, slot, zop, v); pok {
+						preds = append(preds, p)
+					}
+				}
+			} else if f, slot, fok := resolveCol(n.Right); fok {
+				if fop, okFlip := flipOp(zop); okFlip {
+					if v, vok := evalLit(n.Left); vok {
+						if p, pok := makePred(f, slot, fop, v); pok {
+							preds = append(preds, p)
+						}
+					}
+				}
+			}
+		case *BetweenExpr:
+			if n.Negated {
+				continue
+			}
+			if f, slot, fok := resolveCol(n.Child); fok {
+				if lo, ok1 := evalLit(n.Low); ok1 {
+					if p, pok := makePred(f, slot, collections.ColumnZoneOpGte, lo); pok {
+						preds = append(preds, p)
+					}
+				}
+				if hi, ok2 := evalLit(n.High); ok2 {
+					if p, pok := makePred(f, slot, collections.ColumnZoneOpLte, hi); pok {
+						preds = append(preds, p)
+					}
+				}
+			}
+		}
+	}
+	return preds
+}
+
 func cb1b4IsUnsignedColType(vt collections.ColumnStoreValueType) bool {
 	switch vt {
 	case collections.ColumnStoreValueUint8,
@@ -2352,7 +2589,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 	if preResolvedWhere != nil {
 		whereExpr = preResolvedWhere
 	}
-	if exprHasSubquery(whereExpr) {
+	if cb1b9ExprHasSubquery(whereExpr) {
 		return nil, false, nil
 	}
 
@@ -2360,7 +2597,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 	rnIdx := -1
 	var winExpr *WindowExpr
 	for i, item := range stmt.Select {
-		if item.Star || exprHasSubquery(item.Expr) || containsNonWindowAggregate(item.Expr) {
+		if item.Star || cb1b9ExprHasSubquery(item.Expr) || containsNonWindowAggregate(item.Expr) {
 			return nil, false, nil
 		}
 		if we, isWin := item.Expr.(*WindowExpr); isWin {
@@ -2383,7 +2620,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 		return nil, false, nil
 	}
 	for _, ob := range stmt.OrderBy {
-		if exprHasWindow(ob.Expr) || exprHasSubquery(ob.Expr) || containsNonWindowAggregate(ob.Expr) {
+		if exprHasWindow(ob.Expr) || cb1b9ExprHasSubquery(ob.Expr) || containsNonWindowAggregate(ob.Expr) {
 			return nil, false, nil
 		}
 	}
@@ -2505,6 +2742,8 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 		}
 	}
 	collectCols(whereExpr)
+	whereCols := append([]string(nil), reqCols...)
+	whereUnsigned := append([]bool(nil), reqUnsigned...)
 	for i, item := range stmt.Select {
 		if i == rnIdx {
 			continue
@@ -2580,7 +2819,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 		spillTrigger int64
 		miniCap      int64
 		numParts     = 32
-		maxOpenFDs   = 16
+		maxOpenFDs   = 32
 	)
 	if ec.budget != nil && ec.budget.limit > 0 {
 		remaining := ec.budget.limit - ec.budget.used
@@ -2657,13 +2896,61 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 		return nil
 	}
 
+	zonePreds := cb1b9ExtractTopKZonePredicates(whereExpr, colTypeByLower, fromAlias, stmt.From.Name, schemaTbl, ec.params)
+	if len(zonePreds) > 0 {
+		windowTopKZonePredsCount.Add(int64(len(zonePreds)))
+	}
+
 	var emittedAny bool
 	scanOpts := collections.ColumnarBatchScanOptions{
 		Workers:                       1, // deterministic global rowSeq tie-breaking & zero lock contention
 		ZeroCopyGranules:              true,
+		ZonePredicates:                zonePreds,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 	}
+	if whereExpr != nil && len(whereCols) > 0 && len(whereCols) < len(reqCols) && exprIsNonFallibleForTopK(whereExpr) {
+		whereSchemaTbl := newMemTable(whereCols)
+		applyCollectionMemTableTypes(whereSchemaTbl, meta)
+		if stmt.From.Alias != "" {
+			whereSchemaTbl = whereSchemaTbl.cloneWithAlias(stmt.From.Alias, stmt.From.Name)
+		} else {
+			whereSchemaTbl = whereSchemaTbl.cloneWithAlias(stmt.From.Name, stmt.From.Name)
+		}
+		whereSchemaTbl.databaseName = schemaTbl.databaseName
+		whereSchemaTbl.catalogCtx = schemaTbl.catalogCtx
+		whereSchemaTbl.sessionLookup = schemaTbl.sessionLookup
+		if wherePreCE, preErr := compileMemExpr(whereExpr, whereSchemaTbl, ec.params); preErr == nil {
+			whereRowBuf := make([]query.Value, len(whereCols))
+			var whereStrBuf []byte
+			scanOpts.PreFilterColumns = whereCols
+			scanOpts.PreFilterGranule = func(_ int, batch *collections.ProjectedColumnBatch) (bool, error) {
+				for r := 0; r < batch.Rows; r++ {
+					if r&1023 == 0 {
+						if err := ec.ctx.Err(); err != nil {
+							return false, err
+						}
+					}
+					if batch.Visible != nil && !batch.Visible[r] {
+						continue
+					}
+					for ci := range whereCols {
+						whereRowBuf[ci] = cb1b4ReadProjectedValue(&batch.Columns[ci], r, whereUnsigned[ci], &whereStrBuf)
+					}
+					ok, err := wherePreCE.evalBool(whereRowBuf)
+					if err != nil {
+						return false, err
+					}
+					if ok {
+						return true, nil
+					}
+				}
+				return false, nil
+			}
+			windowTopKPreFilterActive.Add(1)
+		}
+	}
+	windowTopKColumnarHits.Add(1)
 	_, scanErr := col.ScanProjectedColumnsParallel(ec.ctx, reqCols, scanOpts, func(_ int, batch *collections.ProjectedColumnBatch) error {
 		emittedAny = true
 		for r := 0; r < batch.Rows; r++ {
@@ -2701,6 +2988,15 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 				}
 				ordBuf[i] = v
 			}
+			seq := rowSeq
+			rowSeq++
+			// Fast pre-check skips payload evaluation for rejected candidates.
+			// Safe because matchSimpleTopKWindow/tryEvalColumnarWindowTopK require
+			// exprIsNonFallibleForTopK on every payload projection.
+			ph, h, accept := red.shouldAccept(partBuf, ordBuf, seq)
+			if !accept {
+				continue
+			}
 			for i, ce := range payloadExprs {
 				v, err := ce.eval(rowBuf)
 				if err != nil {
@@ -2708,9 +3004,7 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 				}
 				payBuf[i] = v
 			}
-			seq := rowSeq
-			rowSeq++
-			addErr := red.add(partBuf, ordBuf, seq, payBuf, inMemCharge, nil)
+			addErr := red.addWithPart(ph, h, partBuf, ordBuf, seq, payBuf, inMemCharge, nil)
 			if errors.Is(addErr, errSpillHit) {
 				if !spilled {
 					if err := activateSpill(); err != nil {

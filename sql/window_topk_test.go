@@ -5,7 +5,11 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	treedb "treedb.dev"
@@ -696,5 +700,180 @@ func TestRowNumberTopK_BoundedMemoryParityAndTieBreak(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotMap, wantMap) {
 		t.Fatalf("Top-K heap rows/rn mismatch:\ngot:  %v\nwant: %v", gotMap, wantMap)
+	}
+}
+
+func TestQ007_ColumnarTop1_ZonePreds_PreFilter_AndSpillParity(t *testing.T) {
+	mgr, db, cleanup := cb1b4OpenTestDB(t)
+	defer cleanup()
+
+	cb1b4ExecMust(t, db, `CREATE TABLE hits_q007 (
+		UserID INT NOT NULL,
+		EventTime INT NOT NULL,
+		WatchID INT NOT NULL,
+		TraficSourceID INT NOT NULL,
+		EventDate TEXT NOT NULL
+	) ENGINE = column`)
+
+	const numUsers = 600
+	var vals []string
+	wantSrc := make(map[int64]int64, numUsers)
+	wantCnt := make(map[int64]int64, numUsers)
+	for u := 0; u < numUsers; u++ {
+		// Out-of-range row (before 2013-07-01) with smaller EventTime — must be filtered out!
+		vals = append(vals, fmt.Sprintf("(%d, 1, 1, 99999, '2013-06-30')", u))
+		// Two in-range rows with tied EventTime broken by WatchID ASC!
+		vals = append(vals, fmt.Sprintf("(%d, 100, 50, %d, '2013-07-03')", u, u*10+2))
+		vals = append(vals, fmt.Sprintf("(%d, 100, 10, %d, '2013-07-05')", u, u*10+1))
+		// Out-of-range row (after 2013-07-07) — must be filtered out!
+		vals = append(vals, fmt.Sprintf("(%d, 0, 0, 88888, '2013-07-08')", u))
+		wantSrc[int64(u)] = int64(u*10 + 1)
+		wantCnt[int64(u)] = 2
+	}
+	for i := 0; i < len(vals); i += 200 {
+		end := i + 200
+		if end > len(vals) {
+			end = len(vals)
+		}
+		cb1b4ExecMust(t, db, `INSERT INTO hits_q007 (UserID, EventTime, WatchID, TraficSourceID, EventDate) VALUES `+strings.Join(vals[i:end], ", "))
+	}
+
+	q007 := `WITH
+		firsts AS (
+			SELECT UserID, TraficSourceID,
+				ROW_NUMBER() OVER (PARTITION BY UserID ORDER BY EventTime ASC, WatchID ASC) AS rn
+			FROM hits_q007
+			WHERE EventDate >= '2013-07-01' AND EventDate <= '2013-07-07'
+		),
+		utot AS (
+			SELECT UserID, COUNT(*) AS cnt
+			FROM hits_q007
+			WHERE EventDate >= '2013-07-01' AND EventDate <= '2013-07-07'
+			GROUP BY UserID
+		)
+	SELECT f.UserID, f.TraficSourceID, u.cnt
+	FROM firsts f
+	JOIN utot u ON f.UserID = u.UserID
+	WHERE f.rn = 1
+	ORDER BY f.UserID ASC`
+
+	var spilledBytes, spilledChunks atomic.Int64
+	spillFn := func(b, c int64) {
+		spilledBytes.Add(b)
+		spilledChunks.Add(c)
+	}
+	prevSpillHook := testCB1B4TopKSpillHook.Swap(&spillFn)
+	t.Cleanup(func() { testCB1B4TopKSpillHook.Store(prevSpillHook) })
+
+	beforeDirs, _ := filepath.Glob(filepath.Join(os.TempDir(), "treedb-win-topk-*"))
+	beforeColHits := windowTopKColumnarHits.Load()
+	beforeZones := windowTopKZonePredsCount.Load()
+	beforePre := windowTopKPreFilterActive.Load()
+	rawLoads := cb1b4TrackRawLoads(t)
+
+	// Full q007 CTE+JOIN under 1 MiB budget (firsts + utot + JOIN + ORDER BY).
+	got := cb1b4QueryRowsWithOpts(t, mgr, q007, query.QueryOptions{MaxMemoryBytes: 1 << 20})
+	if len(got) != numUsers {
+		t.Fatalf("q007 row count: got %d, want %d", len(got), numUsers)
+	}
+	if n := rawLoads.Load(); n != 0 {
+		t.Fatalf("q007: expected 0 raw loadCollectionToMemTable calls, got %d", n)
+	}
+	if windowTopKColumnarHits.Load()-beforeColHits <= 0 {
+		t.Fatalf("q007: expected windowTopKColumnarHits increment")
+	}
+	if windowTopKZonePredsCount.Load()-beforeZones < 2 {
+		t.Fatalf("q007: expected >=2 EventDate ZonePredicates, got delta=%d", windowTopKZonePredsCount.Load()-beforeZones)
+	}
+	if windowTopKPreFilterActive.Load()-beforePre <= 0 {
+		t.Fatalf("q007: expected PreFilterGranule activation")
+	}
+	for i, r := range got {
+		uid := r[0].(int64)
+		src := r[1].(int64)
+		cnt := r[2].(int64)
+		if uid != int64(i) || src != wantSrc[uid] || cnt != wantCnt[uid] {
+			t.Fatalf("q007 row %d mismatch: got %v, want [%d %d %d]", i, r, uid, wantSrc[uid], wantCnt[uid])
+		}
+	}
+
+	// Tight 384 KiB budget on q007 firsts Top-1 query (spillTrigger=192 KiB < ~324 KiB
+	// reducer bytes) forces internal/queryspill.Store partition spilling with zero
+	// raw loads and zero leaked spill dirs.
+	rawLoads.Store(0)
+	spilledBytes.Store(0)
+	spilledChunks.Store(0)
+	q007Spill := `SELECT UserID, TraficSourceID FROM (
+		SELECT UserID, TraficSourceID,
+			ROW_NUMBER() OVER (PARTITION BY UserID ORDER BY EventTime ASC, WatchID ASC) AS rn
+		FROM hits_q007
+		WHERE EventDate >= '2013-07-01' AND EventDate <= '2013-07-07'
+	) r WHERE r.rn = 1`
+	spillRows := cb1b4QueryRowsWithOpts(t, mgr, q007Spill, query.QueryOptions{MaxMemoryBytes: 384 << 10})
+	if len(spillRows) != numUsers {
+		t.Fatalf("q007 spill row count: got %d, want %d", len(spillRows), numUsers)
+	}
+	if n := rawLoads.Load(); n != 0 {
+		t.Fatalf("q007 spill: expected 0 raw loadCollectionToMemTable calls, got %d", n)
+	}
+	if spilledBytes.Load() <= 0 || spilledChunks.Load() <= 0 {
+		t.Fatalf("q007 spill: expected spill activity under 384 KiB budget, got bytes=%d chunks=%d", spilledBytes.Load(), spilledChunks.Load())
+	}
+	for _, r := range spillRows {
+		uid := r[0].(int64)
+		src := r[1].(int64)
+		if src != wantSrc[uid] {
+			t.Fatalf("q007 spill user %d mismatch: got %d, want %d", uid, src, wantSrc[uid])
+		}
+	}
+	afterDirs, _ := filepath.Glob(filepath.Join(os.TempDir(), "treedb-win-topk-*"))
+	if len(afterDirs) > len(beforeDirs) {
+		t.Fatalf("q007: leaked spill dirs: before=%d after=%d", len(beforeDirs), len(afterDirs))
+	}
+}
+
+func TestWindowTopK_ReducerShouldAcceptAndCloneIntoAccounting(t *testing.T) {
+	orderBy := []OrderByItem{{Expr: &IdentExpr{Parts: []string{"s"}}, Desc: false}}
+	red := newCB1B4TopKReducer(windowTopKRowNumber, 1, orderBy, true, true)
+	var tracked int64
+	charge := func(d int64) error {
+		tracked += d
+		return nil
+	}
+	release := func(d int64) {
+		tracked -= d
+	}
+
+	// Insert long string payload.
+	longStr := strings.Repeat("a", 200)
+	if err := red.add([]query.Value{query.Int64Value(1)}, []query.Value{query.Int64Value(50)}, 1, []query.Value{query.StringValue(longStr)}, charge, release); err != nil {
+		t.Fatalf("add 1: %v", err)
+	}
+	// Worse candidate must be rejected by shouldAccept with zero memory delta.
+	before := tracked
+	if _, _, accept := red.shouldAccept([]query.Value{query.Int64Value(1)}, []query.Value{query.Int64Value(60)}, 2); accept {
+		t.Fatalf("expected worse candidate to be rejected by shouldAccept")
+	}
+	if tracked != before {
+		t.Fatalf("expected tracked unchanged after reject")
+	}
+	// Better candidate with shorter string must replace in-place and release delta symmetrically.
+	if err := red.add([]query.Value{query.Int64Value(1)}, []query.Value{query.Int64Value(10)}, 3, []query.Value{query.StringValue("ok")}, charge, release); err != nil {
+		t.Fatalf("add 3: %v", err)
+	}
+	if tracked != red.bytesUsed {
+		t.Fatalf("tracked/bytesUsed mismatch after shrink: tracked=%d bytesUsed=%d", tracked, red.bytesUsed)
+	}
+	// Verify winning payload is owned and equals "ok".
+	var got string
+	_ = red.emitPartition(&red.parts[0], func(en cb1b4TopKEntry, rank int64) error {
+		if rank != 1 || en.seq != 3 {
+			t.Fatalf("unexpected winner: rank=%d seq=%d", rank, en.seq)
+		}
+		got = en.payload[0].AsString()
+		return nil
+	})
+	if got != "ok" {
+		t.Fatalf("got payload %q, want %q", got, "ok")
 	}
 }

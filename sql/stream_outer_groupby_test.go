@@ -1721,6 +1721,7 @@ func TestCB1B15_TypedInt64Stage2_ParitySpillAndFallback(t *testing.T) {
 		{query.Int64Value(1), query.Int64Value(10)},
 		{query.Float64Value(1.0), query.Int64Value(20)},
 		{query.Uint64Value(1), query.Int64Value(30)},
+		{query.DateTimeValue(1), query.Int64Value(40)},
 	} {
 		if err := numAgg.add(r); err != nil {
 			t.Fatalf("numAgg.add failed: %v", err)
@@ -1729,8 +1730,8 @@ func TestCB1B15_TypedInt64Stage2_ParitySpillAndFallback(t *testing.T) {
 	if err := numAgg.finish(); err != nil {
 		t.Fatalf("numAgg.finish failed: %v", err)
 	}
-	if len(numOut) != 1 || numOut[1][1].I64 != 3 || numOut[1][2].I64 != 60 {
-		t.Fatalf("equivalent numeric key merge failed: got %v (want 1 group with cnt=3 sum=60)", numOut)
+	if len(numOut) != 1 || numOut[1][1].I64 != 4 || numOut[1][2].I64 != 100 {
+		t.Fatalf("equivalent numeric/datetime key merge failed: got %v (want 1 group with cnt=4 sum=100)", numOut)
 	}
 
 	// 5. Regression (treedb-autoreview PRRT_kwDOWSOVKs7LTP6X): planner emits INT64

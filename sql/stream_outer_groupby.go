@@ -2546,7 +2546,7 @@ func canonicalTypedKeyPart(kv query.Value, depth, numParts int) int {
 		return 0
 	}
 	switch kv.Kind {
-	case query.KindInt64:
+	case query.KindInt64, query.KindDateTime:
 		return int(mixStage2Hash(typedInt64Hash(kv.I64), depth) % uint64(numParts))
 	case query.KindUint64:
 		if kv.U64 <= math.MaxInt64 {
@@ -2564,8 +2564,9 @@ func canonicalTypedKeyPart(kv query.Value, depth, numParts int) int {
 
 func (s *streamStage2Aggregator) promoteOrSpillLocked(row []query.Value) (bool, error) {
 	if len(s.typedKeys) > 0 {
-		expanded := int64(len(s.typedKeys)) * (int64(unsafe.Sizeof(streamStage2Entry{})) +
-			int64(len(s.typedOps))*int64(unsafe.Sizeof(windowAggAcc{})) + 32 + 24)
+		// Use the exact same estimate as promoteTypedToGenericLocked (entryBaseBytes).
+		singleEntryBytes := s.entryBaseBytes([]query.Value{query.Int64Value(0)})
+		expanded := int64(len(s.typedKeys)) * singleEntryBytes
 		extra := expanded - s.curMem
 		if extra > 0 && !s.canFitMem(s.curMem, extra) {
 			if s.budget > 0 {
@@ -3283,6 +3284,7 @@ func (s *streamStage2Aggregator) finish() error {
 		type typedPartRes struct {
 			keys     []int64
 			aggs     []typedInt64AggState
+			memUsed  int64
 			fallback bool
 			err      error
 		}
@@ -3294,17 +3296,33 @@ func (s *streamStage2Aggregator) finish() error {
 			workers = len(nonEmpty)
 		}
 		if workers > 1 && s.budget/int64(workers) >= 1<<20 {
-			workerBudget := s.budget / int64(workers)
 			nAggs := len(s.typedOps)
-			// Process partitions in bounded waves of size <= workers so retained
-			// replay results never exceed s.budget across all partitions, and
-			// reserve waveBudget against sharedBudget while each wave is live.
-			for waveStart := 0; waveStart < len(nonEmpty); waveStart += workers {
-				waveEnd := waveStart + workers
-				if waveEnd > len(nonEmpty) {
-					waveEnd = len(nonEmpty)
+			// Process partitions in bounded waves of size <= workers, sizing each
+			// wave against available sharedBudget and replacing wave allowances with
+			// actual retained memUsed immediately after workers join.
+			for waveStart := 0; waveStart < len(nonEmpty); {
+				waveCap := s.budget
+				if s.sharedBudget != nil && s.sharedBudget.limit > 0 {
+					avail := s.sharedBudget.limit - s.sharedBudget.used
+					if avail < waveCap {
+						waveCap = avail
+					}
 				}
-				wave := nonEmpty[waveStart:waveEnd]
+				waveWorkers := workers
+				if rem := len(nonEmpty) - waveStart; rem < waveWorkers {
+					waveWorkers = rem
+				}
+				for waveWorkers > 1 && waveCap/int64(waveWorkers) < 1<<20 {
+					waveWorkers--
+				}
+				if waveWorkers <= 1 || waveCap < 1<<20 {
+					// Run remaining partitions sequentially under tight shared headroom.
+					nonEmpty = nonEmpty[waveStart:]
+					break
+				}
+				wave := nonEmpty[waveStart : waveStart+waveWorkers]
+				waveStart += waveWorkers
+				workerBudget := waveCap / int64(len(wave))
 				waveReserve := int64(len(wave)) * workerBudget
 				s.chargeShared(waveReserve)
 				results := make([]typedPartRes, len(wave))
@@ -3312,25 +3330,53 @@ func (s *streamStage2Aggregator) finish() error {
 				for idx, p := range wave {
 					go func(i, partIdx int) {
 						defer func() { done <- struct{}{} }()
-						ks, ag, _, fb, err := s.replayTypedPartitionOnly(s.spill, partIdx, workerBudget, false)
-						results[i] = typedPartRes{keys: ks, aggs: ag, fallback: fb, err: err}
+						ks, ag, mu, fb, err := s.replayTypedPartitionOnly(s.spill, partIdx, workerBudget, false)
+						results[i] = typedPartRes{keys: ks, aggs: ag, memUsed: mu, fallback: fb, err: err}
 					}(idx, p)
 				}
 				for range wave {
 					<-done
 				}
+				// Release full unused wave allowances immediately and charge only
+				// actual retained memory for completed non-fallback results.
+				s.releaseShared(waveReserve)
+				var retainedCharge int64
+				for i := range results {
+					if results[i].err == nil && !results[i].fallback {
+						retainedCharge += results[i].memUsed
+					}
+				}
+				if retainedCharge > 0 {
+					s.chargeShared(retainedCharge)
+				}
+				releaseRetained := func(delta int64) {
+					if delta > 0 {
+						if delta > retainedCharge {
+							delta = retainedCharge
+						}
+						retainedCharge -= delta
+						s.releaseShared(delta)
+					}
+				}
 				for i, p := range wave {
 					r := results[i]
 					if r.err != nil {
-						s.releaseShared(waveReserve)
+						// Retry buffer-budget exhaustion serially; propagate real errors.
+						if errors.Is(r.err, query.ErrMemoryLimitExceeded) && s.ctx.Err() == nil {
+							results[i] = typedPartRes{}
+							if err := s.replayPartition(s.spill, p, 0); err != nil {
+								releaseRetained(retainedCharge)
+								return err
+							}
+							continue
+						}
+						releaseRetained(retainedCharge)
 						return r.err
 					}
 					if r.fallback {
-						// Release this worker's reservation slot before running recursive fallback replay.
-						s.releaseShared(workerBudget)
-						waveReserve -= workerBudget
+						results[i] = typedPartRes{}
 						if err := s.replayPartition(s.spill, p, 0); err != nil {
-							s.releaseShared(waveReserve)
+							releaseRetained(retainedCharge)
 							return err
 						}
 						continue
@@ -3339,24 +3385,23 @@ func (s *streamStage2Aggregator) finish() error {
 					for gi, k := range r.keys {
 						if gi&1023 == 0 {
 							if err := s.ctx.Err(); err != nil {
-								s.releaseShared(waveReserve)
+								releaseRetained(retainedCharge)
 								return err
 							}
 						}
 						if err := s.emitTypedEntry(k, r.aggs[gi*nAggs:(gi+1)*nAggs]); err != nil {
-							s.releaseShared(waveReserve)
+							releaseRetained(retainedCharge)
 							return err
 						}
 					}
 					results[i] = typedPartRes{}
-					s.releaseShared(workerBudget)
-					waveReserve -= workerBudget
+					releaseRetained(r.memUsed)
 				}
-				if waveReserve > 0 {
-					s.releaseShared(waveReserve)
+				releaseRetained(retainedCharge)
+				if waveStart >= len(nonEmpty) {
+					return nil
 				}
 			}
-			return nil
 		}
 	}
 	for _, p := range nonEmpty {

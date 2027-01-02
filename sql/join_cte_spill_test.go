@@ -838,6 +838,8 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 	defer cleanup()
 
 	cb1b6CreateAndSeedHits(t, mgr, refDB, 1200)
+	cb1b6ExecMust(t, refDB, `CREATE TABLE cb1b6_json_setop (k BIGINT NOT NULL, j JSONB)`)
+	cb1b6ExecMust(t, refDB, `INSERT INTO cb1b6_json_setop (_id, k, j) VALUES ('1', 1, '"hello"'), ('2', 2, '"world"')`)
 	tightDB := OpenDB(mgr, WithMaxMemoryBytes(512<<10))
 	defer func() { _ = tightDB.Close() }()
 
@@ -1261,8 +1263,6 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 	t.Run("spilled_setop_json_representation_parity", func(t *testing.T) {
 		setDB := OpenDB(mgr, WithMaxMemoryBytes(512<<10))
 		defer func() { _ = setDB.Close() }()
-		cb1b6ExecMust(t, refDB, `CREATE TABLE cb1b6_json_setop (k BIGINT NOT NULL, j JSONB)`)
-		cb1b6ExecMust(t, refDB, `INSERT INTO cb1b6_json_setop (_id, k, j) VALUES ('1', 1, '"hello"'), ('2', 2, '"world"')`)
 		q := `WITH s AS (
 				SELECT UserID, MIN(EventDate) AS d1, MAX(EventTime) AS t1
 				FROM hits
@@ -1770,5 +1770,108 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 		if len(cur) != 1 || cur[0][0] != int64(2) {
 			t.Fatalf("expected expression-subquery view nextval() to have executed once (next=2), got %v", cur)
 		}
+	})
+
+	// treedb-autoreview P1: equijoin with derived build expression subquery
+	// referencing a volatile view must not execute twice when outer projection
+	// forces fallback on non-projectable synthetic column h._id.
+	t.Run("speculative_physical_join_expr_subquery_view_equijoin_no_double_eval", func(t *testing.T) {
+		cb1b6ExecMust(t, refDB, `CREATE VIEW cb1b6_v_expr_eq_seq AS SELECT nextval('cb1b6_expr_eq_vol_seq') AS v`)
+		q := `SELECT COUNT(h._id) AS cnt
+			FROM hits h
+			INNER JOIN (SELECT (SELECT v FROM cb1b6_v_expr_eq_seq) AS k) d ON h.RegionID = d.k`
+		_ = cb1b6QueryRows(t, refDB, q)
+		cur := cb1b6QueryRows(t, refDB, `SELECT nextval('cb1b6_expr_eq_vol_seq')`)
+		if len(cur) != 1 || cur[0][0] != int64(2) {
+			t.Fatalf("expected equijoin expression-subquery view nextval() to have executed once (next=2), got %v", cur)
+		}
+	})
+
+	// treedb-autoreview P1: spilled set-operation CTE must decline a branch
+	// referencing a volatile view BEFORE evaluating it, so JSONB mismatch
+	// fallback does not advance nextval() twice.
+	t.Run("spilled_setop_cte_volatile_view_json_fallback_no_double_eval", func(t *testing.T) {
+		cb1b6ExecMust(t, refDB, `CREATE TABLE cb1b6_setop_j (k INT, payload JSONB)`)
+		cb1b6ExecMust(t, refDB, `INSERT INTO cb1b6_setop_j (k, payload) VALUES (1, '{"a":1}'::jsonb)`)
+		cb1b6ExecMust(t, refDB, `CREATE VIEW cb1b6_v_setop_vol AS SELECT nextval('cb1b6_setop_vol_seq') AS k, payload FROM cb1b6_setop_j`)
+		q := `WITH
+			base AS (
+				SELECT RegionID, UserID, COUNT(*) AS cnt
+				FROM hits
+				GROUP BY RegionID, UserID
+			),
+			u AS (
+				SELECT RegionID AS k, '{"b":2}' AS payload FROM base
+				UNION ALL
+				SELECT k, payload FROM cb1b6_v_setop_vol
+			)
+			SELECT COUNT(*) AS cnt FROM u`
+		_ = cb1b6QueryRows(t, tightDB, q)
+		cur := cb1b6QueryRows(t, refDB, `SELECT nextval('cb1b6_setop_vol_seq')`)
+		if len(cur) != 1 || cur[0][0] != int64(2) {
+			t.Fatalf("expected setop volatile view nextval() to have executed once (next=2), got %v", cur)
+		}
+	})
+
+	// treedb-autoreview P1: fallback small-side semi-join pushdown must treat
+	// unqualified synthetic _id as belonging to the left table when projected,
+	// rather than binding it to a conflicting right-side CTE _id column.
+	t.Run("fallback_semi_join_pushdown_synthetic_id_left_binding", func(t *testing.T) {
+		cb1b6ExecMust(t, refDB, `CREATE TABLE cb1b6_id_push (text_key TEXT, v INT)`)
+		cb1b6ExecMust(t, refDB, `INSERT INTO cb1b6_id_push (text_key, v) VALUES ('placeholder', 7)`)
+		idRows := cb1b6QueryRows(t, refDB, `SELECT _id FROM cb1b6_id_push`)
+		if len(idRows) != 1 {
+			t.Fatalf("expected 1 row in cb1b6_id_push, got %d", len(idRows))
+		}
+		docID, ok := idRows[0][0].(string)
+		if !ok || docID == "" {
+			t.Fatalf("expected non-empty string _id, got %#v", idRows[0][0])
+		}
+		cb1b6ExecMust(t, refDB, fmt.Sprintf(`UPDATE cb1b6_id_push SET text_key = '%s' WHERE v = 7`, strings.ReplaceAll(docID, "'", "''")))
+		q := `WITH c AS (
+				SELECT CAST(NULL AS TEXT) AS _id, 1 AS flag
+			)
+			SELECT h._id, h.text_key, c.flag
+			FROM cb1b6_id_push h
+			INNER JOIN c ON h.text_key = _id AND c.flag = 1`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, tightDB, q)
+		if len(want) != 1 {
+			t.Fatalf("expected 1 matching row when _id binds to left table, got %d (%v)", len(want), want)
+		}
+		cb1b6AssertRowsEqual(t, "fallback_semi_join_pushdown_synthetic_id_left_binding", got, want)
+	})
+
+	// CodeRabbit P2: copyProjectedExprMetadata must preserve docBackedCols on
+	// slot-only projections so opaque physical TEXT values are not parsed as JSON.
+	t.Run("spilled_groupby_preserves_doc_backed_text_opacity", func(t *testing.T) {
+		cb1b6ExecMust(t, refDB, `CREATE TABLE cb1b6_opaque_txt (k BIGINT NOT NULL, s TEXT NOT NULL) ENGINE = column`)
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO cb1b6_opaque_txt (_id, k, s) VALUES `)
+		for i := 1; i <= 600; i++ {
+			if i > 1 {
+				sb.WriteString(`, `)
+			}
+			fmt.Fprintf(&sb, `('%d', %d, '{"x":7}')`, i, i)
+		}
+		cb1b6ExecMust(t, refDB, sb.String())
+		opCol, err := mgr.OpenCollection("cb1b6_opaque_txt")
+		if err != nil {
+			t.Fatalf("open cb1b6_opaque_txt: %v", err)
+		}
+		if _, err := opCol.FlushColumnarBuffer(); err != nil {
+			t.Fatalf("FlushColumnarBuffer(cb1b6_opaque_txt): %v", err)
+		}
+		q := `WITH d AS (
+				SELECT k, s FROM cb1b6_opaque_txt GROUP BY k, s
+			),
+			c(k) AS (VALUES (1), (2))
+			SELECT d.s.x, COUNT(*) AS cnt
+			FROM d
+			INNER JOIN c ON d.k = c.k
+			GROUP BY d.s`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, tightDB, q)
+		cb1b6AssertRowsEqual(t, "spilled_groupby_doc_backed_text_opacity", got, want)
 	})
 }

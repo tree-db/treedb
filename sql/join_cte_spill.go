@@ -1387,8 +1387,15 @@ func selectHasSubqueryExprs(stmt *SelectStmt) bool {
 			return true
 		}
 	}
-	if exprHasAnySubquery(stmt.Where) || exprHasAnySubquery(stmt.Having) {
+	if exprHasAnySubquery(stmt.Where) || exprHasAnySubquery(stmt.Having) || exprHasAnySubquery(stmt.Limit) || exprHasAnySubquery(stmt.Offset) {
 		return true
+	}
+	for _, row := range stmt.Values {
+		for _, cell := range row {
+			if exprHasAnySubquery(cell) {
+				return true
+			}
+		}
 	}
 	for _, item := range stmt.Select {
 		if !item.Star && exprHasAnySubquery(item.Expr) {
@@ -2077,7 +2084,7 @@ func (ec *extendedExecCtx) tryEvalSpilledSetOpCTE(cte *CTEDef, partHint string) 
 		if len(bs.OrderBy) > 0 || bs.Limit != nil || bs.Offset != nil || bs.Unnest != nil || bs.From.TableFunc != nil || bs.Locking != nil || len(bs.With) > 0 || bs.Values != nil || bs.recursive != nil {
 			return false
 		}
-		if selectHasWindowExprs(bs) || selectHasSubqueryExprs(bs) || selectHasAdvisoryLocks(bs) || selectHasVolatileExprs(bs) {
+		if selectHasWindowExprs(bs) || selectTreeHasSubqueryExprs(bs) || selectHasAdvisoryLocks(bs) || selectHasVolatileExprs(bs) || ec.selectMayReferenceView(bs) {
 			return false
 		}
 		for _, item := range bs.Select {
@@ -3299,6 +3306,9 @@ func copyProjectedExprMetadata(dst, src *memTable, outIdx int, expr Expr, ce *co
 	}
 	if (ce != nil && ce.slotOnly && src.isDecodedJSON(ce.slotIdx)) || (expr != nil && exprIsJSON(expr, src.isDecodedJSONIdent)) {
 		markAsPGArrayCol(&dst.decodedJSONCols, outIdx)
+	}
+	if ce != nil && ce.slotOnly && src.isDocBackedCol(ce.slotIdx) {
+		markAsPGArrayCol(&dst.docBackedCols, outIdx)
 	}
 }
 
@@ -8041,12 +8051,40 @@ func (ec *extendedExecCtx) buildSmallSideSemiJoinPushdown(stmt *SelectStmt, from
 	}
 	meta := col.Meta()
 	schemaCols := collectionDeclaredColumnNames(meta)
-	schemaSet := make(map[string]bool, len(schemaCols))
-	for _, cn := range schemaCols {
-		schemaSet[cn] = true
+	declaredSeen := make(map[string]bool, len(schemaCols)+2)
+	allLeftCols := make([]string, 0, len(schemaCols)+2)
+	addLeftCol := func(name string) {
+		if name == "" || declaredSeen[name] {
+			return
+		}
+		declaredSeen[name] = true
+		allLeftCols = append(allLeftCols, name)
 	}
+	for _, cn := range schemaCols {
+		addLeftCol(cn)
+	}
+	if meta.Options.ColumnStore != nil {
+		for _, f := range meta.Options.ColumnStore.Columns {
+			addLeftCol(f.Name)
+		}
+	}
+	if meta.Options.RowSchema != nil {
+		for _, f := range meta.Options.RowSchema.Columns {
+			addLeftCol(f.Name)
+		}
+	}
+	// Include synthetic physical columns (_id, _doc) that the standard table
+	// loader exposes when projected so unqualified _id/_doc never misbinds to
+	// a right-side CTE column during fallback semi-join pushdown extraction.
+	addLeftCol("_id")
+	addLeftCol("_doc")
+	leftSchema := newMemTable(allLeftCols).cloneWithAlias(fromAlias, stmt.From.Name)
 	lHas := func(id *IdentExpr) bool {
-		return id != nil && len(id.Parts) == 1 && schemaSet[id.Parts[0]]
+		if id == nil || len(id.Parts) != 1 {
+			return false
+		}
+		_, sub, ok := leftSchema.resolveIdent(id)
+		return ok && sub == ""
 	}
 	pairs := extractJoinEquiKeyPairs(j, isL, isR, lHas, rHas)
 	if len(pairs) == 0 {

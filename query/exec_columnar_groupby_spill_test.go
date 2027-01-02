@@ -551,6 +551,12 @@ func TestArenaGroupTable_DistinctExtraMemoryChargedAndSpillRoundTrip(t *testing.
 }
 
 func TestColumnarGroupBySpill_MultiCountDistinctAndHighCardKeys(t *testing.T) {
+	// Keep cb1b2GroupBySpiller's whitebox spill hooks & wantSpill assertions on
+	// the disk-spilling group-by path rather than satisfying 512 KiB multi-distinct
+	// cases entirely in memory via execColumnarRoaringCountDistinct.
+	prevRoaring := roaringCountDistinctForceDisable.Swap(true)
+	defer roaringCountDistinctForceDisable.Store(prevRoaring)
+
 	fx := cb1b2OpenFixture(t, 4, 800)
 	defer fx.close()
 

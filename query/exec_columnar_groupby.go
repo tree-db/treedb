@@ -1671,18 +1671,36 @@ func appendArenaStr(arena *[]byte, b []byte, maxMem int64, usedMem *atomic.Int64
 	if off+blen > math.MaxUint32 {
 		return 0, 0, false, nil
 	}
+	need := int(off + blen)
 	oldCap := cap(*arena)
-	*arena = append(*arena, b...)
-	if newCap := cap(*arena); newCap > oldCap && usedMem != nil {
-		delta := int64(newCap - oldCap)
-		cur := usedMem.Add(delta)
-		if peakMem != nil {
-			updateAtomicMax(peakMem, cur)
-		}
-		if maxMem > 0 && cur > maxMem {
-			return 0, 0, true, ErrMemoryLimitExceeded
+	if need <= oldCap {
+		*arena = append(*arena, b...)
+		return uint32(off), uint32(blen), true, nil
+	}
+	targetCap := max(oldCap*2, 64)
+	if targetCap < need {
+		targetCap = need
+	}
+	if maxMem > 0 && usedMem != nil && targetCap > need {
+		avail := maxMem - usedMem.Load() + int64(oldCap)
+		if avail >= int64(need) && avail < int64(targetCap) {
+			targetCap = int(avail)
 		}
 	}
+	delta := int64(targetCap - oldCap)
+	if usedMem != nil && !pairHashChargeMem(usedMem, peakMem, maxMem, delta) {
+		return 0, 0, true, ErrMemoryLimitExceeded
+	}
+	grown := make([]byte, need, targetCap)
+	copy(grown, *arena)
+	copy(grown[int(off):], b)
+	if actualDelta := int64(cap(grown) - oldCap); usedMem != nil && actualDelta != delta {
+		cur := usedMem.Add(actualDelta - delta)
+		if peakMem != nil && actualDelta > delta {
+			updateAtomicMax(peakMem, cur)
+		}
+	}
+	*arena = grown
 	return uint32(off), uint32(blen), true, nil
 }
 
@@ -2091,6 +2109,72 @@ func (t *int64TypedGroupTable) grow() {
 	t.slotIdx = newSlot
 }
 
+func (t *int64TypedGroupTable) projectedBytesAfterInsert() int64 {
+	tagsLen := int64(len(t.tags))
+	if (len(t.keys)+1)*10 >= len(t.tags)*7 {
+		tagsLen *= 2
+	}
+	keysCap := int64(cap(t.keys))
+	if len(t.keys)+1 > cap(t.keys) {
+		keysCap = max(keysCap*2, max(int64(len(t.keys)+1), 8))
+	}
+	aggsCap := int64(cap(t.aggs))
+	if t.numAggs > 0 && len(t.aggs)+t.numAggs > cap(t.aggs) {
+		aggsCap = max(aggsCap*2, int64(len(t.aggs)+t.numAggs))
+	}
+	return tagsLen*5 + keysCap*8 + aggsCap*40
+}
+
+func (t *int64TypedGroupTable) findOrInsertCharged(
+	k int64,
+	accounted *int64,
+	maxMem int64,
+	usedMem, peakMem *atomic.Int64,
+) (int, bool, error) {
+	h := fmix64(uint64(k))
+	tag := uint8(h>>56) | 1
+	mask := uint64(len(t.tags) - 1)
+	pos := h & mask
+	for {
+		tg := t.tags[pos]
+		if tg == 0 {
+			break
+		}
+		if tg == tag {
+			idx := int(t.slotIdx[pos])
+			if t.keys[idx] == k {
+				return idx, false, nil
+			}
+		}
+		pos = (pos + 1) & mask
+	}
+	var reserved int64
+	if accounted != nil && usedMem != nil {
+		if proj := t.projectedBytesAfterInsert(); proj > *accounted {
+			reserved = proj - *accounted
+			if !pairHashChargeMem(usedMem, peakMem, maxMem, reserved) {
+				return -1, false, ErrMemoryLimitExceeded
+			}
+			*accounted = proj
+		}
+	}
+	idx, inserted := t.findOrInsert(k)
+	if accounted != nil && usedMem != nil {
+		actual := t.approxBytes()
+		if diff := actual - *accounted; diff != 0 {
+			cur := usedMem.Add(diff)
+			if diff > 0 && peakMem != nil {
+				updateAtomicMax(peakMem, cur)
+			}
+			*accounted = actual
+			if maxMem > 0 && cur > maxMem {
+				return -1, false, ErrMemoryLimitExceeded
+			}
+		}
+	}
+	return idx, inserted, nil
+}
+
 func (t *int64TypedGroupTable) findOrInsert(k int64) (int, bool) {
 	if (len(t.keys)+1)*10 >= len(t.tags)*7 {
 		t.grow()
@@ -2345,6 +2429,172 @@ func (t *bytesKeyTypedGroupTable) keyBytes(idx int) ([]byte, bool) {
 	}
 	off := uint32(span)
 	return t.keyArena[off : off+l], false
+}
+
+func (t *bytesKeyTypedGroupTable) projectedBytesAfterInsert(addLen int) int64 {
+	tagsLen := int64(len(t.tags))
+	if len(t.keyHashes) >= t.limit {
+		tagsLen *= 2
+	}
+	keysCap := int64(cap(t.keyHashes))
+	if len(t.keyHashes)+1 > cap(t.keyHashes) {
+		keysCap = max(keysCap*2, max(int64(len(t.keyHashes)+1), 8))
+	}
+	spansCap := int64(cap(t.keySpan))
+	if len(t.keySpan)+1 > cap(t.keySpan) {
+		spansCap = max(spansCap*2, max(int64(len(t.keySpan)+1), 8))
+	}
+	arenaCap := int64(cap(t.keyArena))
+	if addLen > 0 && len(t.keyArena)+addLen > cap(t.keyArena) {
+		arenaCap = max(arenaCap*2, max(int64(len(t.keyArena)+addLen), 64))
+	}
+	aggsCap := int64(cap(t.aggs))
+	if t.numAggs > 0 && len(t.aggs)+t.numAggs > cap(t.aggs) {
+		aggsCap = max(aggsCap*2, int64(len(t.aggs)+t.numAggs))
+	}
+	return tagsLen*5 + keysCap*8 + spansCap*8 + arenaCap + aggsCap*40
+}
+
+func (t *bytesKeyTypedGroupTable) findOrInsertBytesCharged(
+	b []byte,
+	h uint64,
+	accounted *int64,
+	maxMem int64,
+	usedMem, peakMem *atomic.Int64,
+) (int, bool, bool, error) {
+	tag := bytesKeyTag(h)
+	tags := t.tags
+	slotIdx := t.slotIdx
+	keySpan := t.keySpan
+	keyArena := t.keyArena
+	blen := uint32(len(b))
+	mask := uint64(len(tags) - 1)
+	pos := h & mask
+	for {
+		tg := tags[pos]
+		if tg == 0 {
+			break
+		}
+		if tg == tag {
+			idx := int(slotIdx[pos])
+			span := keySpan[idx]
+			if uint32(span>>32) == blen {
+				off := uint32(span)
+				if fastBytesEqualSameLen(keyArena[off:off+blen], b) {
+					return idx, false, true, nil
+				}
+			}
+		}
+		pos = (pos + 1) & mask
+	}
+	if uint64(len(b)) >= uint64(bytesKeyNullSentinel) || uint64(len(keyArena))+uint64(len(b)) > math.MaxUint32 {
+		return -1, false, false, nil
+	}
+	if accounted != nil && usedMem != nil {
+		if proj := t.projectedBytesAfterInsert(len(b)); proj > *accounted {
+			if !pairHashChargeMem(usedMem, peakMem, maxMem, proj-*accounted) {
+				return -1, false, true, ErrMemoryLimitExceeded
+			}
+			*accounted = proj
+		}
+	}
+	idx, inserted, fits := t.findOrInsertBytes(b, h)
+	if accounted != nil && usedMem != nil {
+		actual := t.approxBytes()
+		if diff := actual - *accounted; diff != 0 {
+			cur := usedMem.Add(diff)
+			if diff > 0 && peakMem != nil {
+				updateAtomicMax(peakMem, cur)
+			}
+			*accounted = actual
+			if maxMem > 0 && cur > maxMem {
+				return -1, false, true, ErrMemoryLimitExceeded
+			}
+		}
+	}
+	return idx, inserted, fits, nil
+}
+
+func (t *bytesKeyTypedGroupTable) findOrInsertNullCharged(
+	accounted *int64,
+	maxMem int64,
+	usedMem, peakMem *atomic.Int64,
+) (int, bool, error) {
+	h := bytesKeyNullHash
+	tag := bytesKeyTag(h)
+	tags := t.tags
+	slotIdx := t.slotIdx
+	keySpan := t.keySpan
+	mask := uint64(len(tags) - 1)
+	pos := h & mask
+	for {
+		tg := tags[pos]
+		if tg == 0 {
+			break
+		}
+		if tg == tag {
+			idx := int(slotIdx[pos])
+			if uint32(keySpan[idx]>>32) == bytesKeyNullSentinel {
+				return idx, false, nil
+			}
+		}
+		pos = (pos + 1) & mask
+	}
+	if accounted != nil && usedMem != nil {
+		if proj := t.projectedBytesAfterInsert(0); proj > *accounted {
+			if !pairHashChargeMem(usedMem, peakMem, maxMem, proj-*accounted) {
+				return -1, false, ErrMemoryLimitExceeded
+			}
+			*accounted = proj
+		}
+	}
+	idx, inserted := t.findOrInsertNull()
+	if accounted != nil && usedMem != nil {
+		actual := t.approxBytes()
+		if diff := actual - *accounted; diff != 0 {
+			cur := usedMem.Add(diff)
+			if diff > 0 && peakMem != nil {
+				updateAtomicMax(peakMem, cur)
+			}
+			*accounted = actual
+			if maxMem > 0 && cur > maxMem {
+				return -1, false, ErrMemoryLimitExceeded
+			}
+		}
+	}
+	return idx, inserted, nil
+}
+
+func encodedMultiKeyRowLen(
+	batch *collections.ProjectedColumnBatch,
+	keySlots []int,
+	keyKinds []collections.ProjectedColumnKind,
+	r int,
+) (int, bool) {
+	total := 0
+	for ki, slot := range keySlots {
+		col := &batch.Columns[slot]
+		if (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r]) {
+			total++
+			continue
+		}
+		switch keyKinds[ki] {
+		case collections.ProjectedColumnInt64:
+			total += 9
+		case collections.ProjectedColumnString:
+			b, ok := readColumnStringBytes(col, r)
+			if !ok {
+				total++
+				continue
+			}
+			total += 5 + len(b)
+		case collections.ProjectedColumnBool:
+			total += 2
+		default:
+			return 0, false
+		}
+	}
+	return total, true
 }
 
 func (t *bytesKeyTypedGroupTable) findOrInsertBytes(b []byte, h uint64) (int, bool, bool) {

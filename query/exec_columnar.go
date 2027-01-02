@@ -2656,6 +2656,48 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	if rows, used, err := cp.tryExecColumnarGlobalStringCountDistinct(ctx, workers, maxMem, maxScan, stats); err != nil || used {
 		return rows, err
 	}
+	var roaringScanCount atomic.Int64
+	{
+		var roaringSinkInvoked atomic.Bool
+		roaringCP := cp
+		if cp.opts.GroupRowSink != nil {
+			origSink := cp.opts.GroupRowSink
+			cpCopy := *cp
+			cpCopy.opts.GroupRowSink = func(r Row) error {
+				roaringSinkInvoked.Store(true)
+				return origSink(r)
+			}
+			roaringCP = &cpCopy
+		}
+		var roaringStats ExecutionStats
+		if stats != nil {
+			roaringStats = *stats
+		}
+		if rows, used, err := roaringCP.tryExecColumnarRoaringCountDistinct(ctx, workers, maxMem, maxScan, &roaringScanCount, &roaringStats); err != nil || used {
+			if err != nil && roaringSinkInvoked.Load() {
+				if stats != nil {
+					*stats = roaringStats
+				}
+				return rows, err
+			}
+			if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+				return cp.execColumnarFallbackWithPriorScan(ctx, stats, roaringScanCount.Load())
+			}
+			if !(errors.Is(err, ErrMemoryLimitExceeded) && maxMem >= cb1b2MinSpillBudgetBytes && maxScan <= 0) {
+				if stats != nil {
+					*stats = roaringStats
+				}
+				return rows, err
+			}
+		}
+	}
+	roaringPriorScanned := roaringScanCount.Load()
+	if maxScan > 0 && roaringPriorScanned > 0 {
+		if roaringPriorScanned > maxScan {
+			return nil, ErrScanLimitExceeded
+		}
+		return cp.execColumnarFallbackWithPriorScan(ctx, stats, roaringPriorScanned)
+	}
 	if !compiledExprHasDictRangePred(cp.filterExpr) {
 		if phPlan, ok := cp.compilePairHashCountDistinct(); ok {
 			var phSinkInvoked atomic.Bool

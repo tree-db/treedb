@@ -709,11 +709,27 @@ func matchSingleRowNumberCTE(stmt *SelectStmt, cteIdx int, params []ParamValue) 
 			check(cteName, otherAlias) || check(cteName, otherTable)
 	}
 
+	joinEffNames := func(j *JoinClause) (string, string) {
+		if j == nil {
+			return "", ""
+		}
+		alias := j.Alias
+		if alias == "" && j.TableFunc != nil {
+			alias = j.TableFunc.Name
+		}
+		return alias, j.Table
+	}
+	fromEffAlias := stmt.From.Alias
+	if fromEffAlias == "" && stmt.From.TableFunc != nil {
+		fromEffAlias = stmt.From.TableFunc.Name
+	}
+
 	if stmt.From.Subquery == nil && stmt.From.TableFunc == nil && stmt.From.Name == cte.Name && len(stmt.From.ColumnAliases) == 0 {
-		// Fail closed if any joined source alias or table name collides with the
-		// ranked CTE's alias or name (e.g. FROM ranked AS r JOIN other AS ranked).
+		// Fail closed if any joined source alias (including implicit table-function
+		// name) or table name collides with the ranked CTE's alias or name.
 		for _, j := range allJoins {
-			if j == nil || nameCollides(stmt.From.Alias, cte.Name, j.Alias, j.Table) {
+			jAlias, jTable := joinEffNames(j)
+			if j == nil || nameCollides(stmt.From.Alias, cte.Name, jAlias, jTable) {
 				return nil, false
 			}
 		}
@@ -763,14 +779,17 @@ func matchSingleRowNumberCTE(stmt *SelectStmt, cteIdx int, params []ParamValue) 
 			if j == nil || j.Subquery != nil || j.TableFunc != nil || j.Table != cte.Name || len(j.ColumnAliases) > 0 {
 				continue
 			}
-			// Fail closed if FROM or any other JOIN alias/table name collides with
-			// the ranked CTE's alias or name (e.g. FROM other AS ranked JOIN ranked AS r ON ranked.rn = 1).
-			if nameCollides(j.Alias, cte.Name, stmt.From.Alias, stmt.From.Name) {
+			// Fail closed if FROM or any other JOIN alias/table name (including
+			// implicit table-function names) collides with the ranked CTE.
+			if nameCollides(j.Alias, cte.Name, fromEffAlias, stmt.From.Name) {
 				return nil, false
 			}
 			for k, other := range allJoins {
-				if k != jIdx && other != nil && nameCollides(j.Alias, cte.Name, other.Alias, other.Table) {
-					return nil, false
+				if k != jIdx && other != nil {
+					oAlias, oTable := joinEffNames(other)
+					if nameCollides(j.Alias, cte.Name, oAlias, oTable) {
+						return nil, false
+					}
 				}
 			}
 			// Never push predicates across LEFT or FULL joins on the right side.

@@ -226,14 +226,17 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 		}
 		grpByAliasExact[alias] = slot
 	}
-	lookupCol := func(name string) (string, bool) {
+	isPartQuoted := func(id *IdentExpr, idx int) bool {
+		return id != nil && idx >= 0 && idx < len(id.quotedParts) && id.quotedParts[idx]
+	}
+	lookupCol := func(name string, quoted bool) (string, bool) {
 		if sl, ok := grpByColExact[name]; ok {
 			return sl, true
 		}
-		// Never fold an exact ungrouped source column (e.g. "K") onto a
-		// differently-cased grouped column (e.g. k), or fold across multiple
-		// case-colliding source columns.
-		if schemaColExact[name] {
+		// Never fold a quoted identifier (e.g. "K") onto a differently-cased
+		// grouped column (k), never fold an exact ungrouped source column, and
+		// never fold across multiple case-colliding source columns.
+		if quoted || schemaColExact[name] {
 			return "", false
 		}
 		low := strings.ToLower(name)
@@ -385,7 +388,7 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 			return n, true
 		case *IdentExpr:
 			if len(n.Parts) == 1 {
-				if sl, ok := lookupCol(n.Parts[0]); ok {
+				if sl, ok := lookupCol(n.Parts[0], isPartQuoted(n, 0)); ok {
 					return &IdentExpr{Parts: []string{sl}}, true
 				}
 				if !schemaColSet[strings.ToLower(n.Parts[0])] {
@@ -398,7 +401,7 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 				}
 			} else if len(n.Parts) == 2 && matchesFromQualifier(n.Parts[0]) {
 				// Qualified t.col only resolves against exact source qualifier and real GROUP BY columns.
-				if sl, ok := lookupCol(n.Parts[1]); ok {
+				if sl, ok := lookupCol(n.Parts[1], isPartQuoted(n, 1)); ok {
 					return &IdentExpr{Parts: []string{sl}}, true
 				}
 			}

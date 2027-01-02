@@ -28,7 +28,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26.0'
+          go-version: '1.27.5'
           cache: false
       - run: python3 -m unittest discover -s .github/release/d
       - name: Select previous stable release

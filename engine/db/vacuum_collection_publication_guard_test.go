@@ -1257,7 +1257,11 @@ func (ta *publicationGuardTaintAnalysis) propagateFunc(fn *types.Func, decl *ast
 // particular, a callback returned by a constructor is not an opaque field.
 func (ta *publicationGuardTaintAnalysis) propagateTuple(lhs []ast.Expr, call *ast.CallExpr) bool {
 	changed := false
-	if fn := publicationGuardCalledFunc(call.Fun, ta.source.info); fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == "iter" && fn.Name() == "Pull" && len(call.Args) == 1 && ta.verifySource("iter/iter.go", "ae73fb7933353c001ce3f85095ce248848a724e24490444918b467f725082019") {
+	if fn := publicationGuardCalledFunc(call.Fun, ta.source.info); fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == "iter" && fn.Name() == "Pull" && len(call.Args) == 1 && ta.verifySource(
+		"iter/iter.go",
+		"ae73fb7933353c001ce3f85095ce248848a724e24490444918b467f725082019", // go1.26.0
+		"e868b6ef54b1c4f437444e10bc455479dfc6e936540e738016a3447bd244f249", // go1.27.5
+	) {
 		// The pinned Pull implementation's next and stop may resume only this
 		// original sequence. Analyze that sequence body for either callback edge.
 		for _, target := range lhs {
@@ -1849,7 +1853,11 @@ func (ta *publicationGuardTaintAnalysis) reflectionCall(call *ast.CallExpr) (kin
 	if fn == nil || fn.Pkg() == nil || fn.Pkg().Path() != "internal/reflectlite" {
 		return 0, false, false
 	}
-	if !ta.verifySource("internal/reflectlite/type.go", "5ce048cf76070f0c0734694bc5c15e96886bd44f726c32f5f72ca33a1c5f94dd") || !ta.verifySource("internal/reflectlite/value.go", "37526f8c1c775bf455060cd93c6cfcc2518ba0de38f63d78cdd1def75b597212") {
+	if !ta.verifySource("internal/reflectlite/type.go", "5ce048cf76070f0c0734694bc5c15e96886bd44f726c32f5f72ca33a1c5f94dd") || !ta.verifySource(
+		"internal/reflectlite/value.go",
+		"37526f8c1c775bf455060cd93c6cfcc2518ba0de38f63d78cdd1def75b597212", // go1.26.0
+		"a234b87d88cee2662ab85b9f820f0a5d457c5f8299b46f2dc86d08ed5c2d81c1", // go1.27.5
+	) {
 		return 0, false, false
 	}
 	sig, _ := fn.Type().(*types.Signature)
@@ -1986,12 +1994,16 @@ func (ta *publicationGuardTaintAnalysis) transparentCall(call *ast.CallExpr) boo
 		switch runtime.GOOS {
 		case "linux", "darwin":
 			syscallSource = "syscall/syscall_unix.go"
-			syscallDigests = []string{"31fd5823803feb47f4ea0f13d3e0db5bd3cc6e37467bbebd8abbba8467cb20a7"}
+			syscallDigests = []string{
+				"31fd5823803feb47f4ea0f13d3e0db5bd3cc6e37467bbebd8abbba8467cb20a7", // go1.26.0
+				"7361dc67cc63399a24a39473e0e3b0b02695464236630f6963604991fd1d4873", // go1.27.5
+			}
 		case "windows":
 			syscallSource = "syscall/syscall_windows.go"
 			syscallDigests = []string{
 				"541677a2a1c76eb72e4b1ccee6831a0a68a6730bea0691dcdb1cdb0ddee6f3f3", // go1.26.0
 				"f1b22dde6bb980cf036561cee7ece968daa260cb622f32c96cebd52477b7a346", // go1.26.3
+				"d1d263b03c6296ca78344bf981242020a9ec344c23e558b80c03fbc4ad777620", // go1.27.5
 			}
 		}
 		if syscallSource != "" && ta.verifySource("os/error.go", "f073f7fb0bad2cd69df450956b4a267b5ecfb519a9089d44fe6b6e2d6f766e18") && ta.verifySource("os/error_errno.go", "3894fbb36a02dbdb543c074a2d7d316be881861dd787bb7eec06a3c074ef650b") && ta.verifySource(syscallSource, syscallDigests...) {

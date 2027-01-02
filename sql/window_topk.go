@@ -668,9 +668,13 @@ func matchSingleRowNumberCTE(stmt *SelectStmt, cteIdx int, params []ParamValue) 
 
 	allInner := true
 	allOnNonFallible := true
+	hasLateral := false
 	for _, j := range allJoins {
 		if j == nil || j.Kind == query.JoinLeft || j.IsRight || j.IsFull {
 			allInner = false
+		}
+		if j != nil && j.Lateral {
+			hasLateral = true
 		}
 		if j != nil && !exprIsNonFallibleForTopK(j.OnExpr) {
 			allOnNonFallible = false
@@ -723,7 +727,10 @@ func matchSingleRowNumberCTE(stmt *SelectStmt, cteIdx int, params []ParamValue) 
 		// might still be emitted as a preserved row even when ON is false.
 		if allInner {
 			for _, j := range allJoins {
-				if !joinIsStrictInner(j) {
+				// Treat LATERAL joins as barriers: execLateralJoin evaluates the
+				// right source per left row before applying ON, so pushing bounds
+				// from this ON or later ONs could suppress errors/volatile calls.
+				if !joinIsStrictInner(j) || j.Lateral {
 					break
 				}
 				tighten(extractRowNumberMaxRNWithMode(j.OnExpr, outerSchema, rnIdx, params, false))
@@ -735,7 +742,8 @@ func matchSingleRowNumberCTE(stmt *SelectStmt, cteIdx int, params []ParamValue) 
 			}
 		}
 		// For WHERE, the FROM side is never null-extended by LEFT joins; fail
-		// closed if any RIGHT/FULL join is present or any ON expr is fallible.
+		// closed if any RIGHT/FULL join is present, any ON expr is fallible, or
+		// any LATERAL join runs per left row before WHERE filters it.
 		fromNeverNullExtended := true
 		for _, j := range allJoins {
 			if j == nil || j.IsRight || j.IsFull {
@@ -743,7 +751,7 @@ func matchSingleRowNumberCTE(stmt *SelectStmt, cteIdx int, params []ParamValue) 
 				break
 			}
 		}
-		if fromNeverNullExtended && allOnNonFallible {
+		if fromNeverNullExtended && allOnNonFallible && !hasLateral {
 			tighten(extractRowNumberMaxRNWithMode(stmt.Where, outerSchema, rnIdx, params, false))
 		}
 	} else {
@@ -791,14 +799,17 @@ func matchSingleRowNumberCTE(stmt *SelectStmt, cteIdx int, params []ParamValue) 
 			// ON conjuncts of this strict INNER JOIN directly filter cte rows.
 			tighten(extractRowNumberMaxRNWithMode(j.OnExpr, outerSchema, rnIdx, params, false))
 			// Also allow subsequent inner joins' ON conjuncts and outer WHERE
-			// only when all joins are inner and non-fallible.
+			// only when all joins are inner, non-fallible, and non-LATERAL.
 			if allInner && allOnNonFallible {
 				for k := jIdx + 1; k < len(allJoins); k++ {
-					if joinIsStrictInner(allJoins[k]) {
-						tighten(extractRowNumberMaxRNWithMode(allJoins[k].OnExpr, outerSchema, rnIdx, params, false))
+					if !joinIsStrictInner(allJoins[k]) || allJoins[k].Lateral {
+						break
 					}
+					tighten(extractRowNumberMaxRNWithMode(allJoins[k].OnExpr, outerSchema, rnIdx, params, false))
 				}
-				tighten(extractRowNumberMaxRNWithMode(stmt.Where, outerSchema, rnIdx, params, false))
+				if !hasLateral {
+					tighten(extractRowNumberMaxRNWithMode(stmt.Where, outerSchema, rnIdx, params, false))
+				}
 			}
 			break
 		}

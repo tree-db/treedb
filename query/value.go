@@ -101,6 +101,9 @@ func Int64Value(n int64) Value { return Value{Kind: KindInt64, I64: n} }
 // timestamp units (as produced by fromUnixTimestamp64Micro).
 func MicroTimestampValue(us int64) Value { return Value{Kind: KindInt64, tsUnit: tsUnitMicro, I64: us} }
 
+// IsMicroTimestamp reports whether v carries the microsecond timestamp unit tag.
+func (v Value) IsMicroTimestamp() bool { return v.Kind == KindInt64 && v.tsUnit == tsUnitMicro }
+
 // Uint64Value returns a KindUint64 Value.
 func Uint64Value(n uint64) Value { return Value{Kind: KindUint64, U64: n} }
 

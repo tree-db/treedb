@@ -897,6 +897,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		}
 	}
 	plan.PostProject = postProject
+	c.cb1b5TryLowerDistinctToGroupBy(&plan, postProject)
 	if plan.Distinct && len(c.asTextCols) > 0 {
 		c.postDistinct = true
 		c.postLimit = plan.Limit

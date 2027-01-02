@@ -664,10 +664,29 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 		res.asPGArrayCols = append([]bool(nil), lhsTbl.asPGArrayCols...)
 	}
 
+	lhsSpillEligible := len(plan.branches) > 0 &&
+		plan.branches[0].kind != valuesSetOpUnionAll &&
+		ec.budget != nil && ec.budget.limit >= cb1b5MinSpillBudgetBytes
+	lhsBudgetExceeded := false
+	var lhsChargedBytes int64
 	rows := make([][]query.Value, 0, len(lhsTbl.rows))
 	for _, row := range lhsTbl.rows {
-		if err := ec.budget.addValues(row); err != nil {
-			return nil, err
+		if !lhsBudgetExceeded {
+			var usedBefore int64
+			if ec.budget != nil {
+				usedBefore = ec.budget.used
+			}
+			if err := ec.budget.addValues(row); err != nil {
+				if !lhsSpillEligible {
+					return nil, err
+				}
+				if ec.budget != nil {
+					ec.budget.used = usedBefore
+				}
+				lhsBudgetExceeded = true
+			} else if ec.budget != nil {
+				lhsChargedBytes += ec.budget.used - usedBefore
+			}
 		}
 		rows = append(rows, row)
 	}
@@ -756,6 +775,17 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 				rows = append(rows, row)
 			}
 		case valuesSetOpUnion:
+			if lhsBudgetExceeded || cb1b5ShouldSpillSetOp(br.kind, len(rows), len(rhsRows), ec.budget) {
+				out, outBytes, err := cb1b5EvalSetOpSpilled(ec.ctx, br.kind, rows, rhsRows, ec.budget)
+				if err != nil {
+					return nil, err
+				}
+				ec.budget.releaseBytes(lhsChargedBytes)
+				lhsChargedBytes = outBytes
+				rows = out
+				lhsBudgetExceeded = false
+				break
+			}
 			seen := make(map[uint64][][]query.Value, len(rows)+len(rhsRows))
 			dedup := make([][]query.Value, 0, len(rows)+len(rhsRows))
 			addUnique := func(r []query.Value, charge bool) error {
@@ -784,6 +814,17 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 			}
 			rows = dedup
 		case valuesSetOpIntersect, valuesSetOpIntersectAll, valuesSetOpExcept, valuesSetOpExceptAll:
+			if lhsBudgetExceeded || cb1b5ShouldSpillSetOp(br.kind, len(rows), len(rhsRows), ec.budget) {
+				out, outBytes, err := cb1b5EvalSetOpSpilled(ec.ctx, br.kind, rows, rhsRows, ec.budget)
+				if err != nil {
+					return nil, err
+				}
+				ec.budget.releaseBytes(lhsChargedBytes)
+				lhsChargedBytes = outBytes
+				rows = out
+				lhsBudgetExceeded = false
+				break
+			}
 			type setOpBagEntry struct {
 				row   []query.Value
 				count int

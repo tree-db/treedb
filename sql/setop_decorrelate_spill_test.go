@@ -499,7 +499,7 @@ func TestValuesSetOp_QuerySpillExceptAndUnion_Q022(t *testing.T) {
 		t.Fatalf("unexpected q061 intersect count: got %d want %d", len(wantIsect), nEarly/2+1)
 	}
 	opsBeforeI := cb1b5SetOpSpillOps.Load()
-	budDBI := OpenDB(mgr, WithMaxMemoryBytes(850<<10))
+	budDBI := OpenDB(mgr, WithMaxMemoryBytes(920<<10))
 	defer func() { _ = budDBI.Close() }()
 	gotIsect := cb1b5ReadAllRows(t, budDBI, q061)
 	cb1b5SortRows(gotIsect)
@@ -1091,6 +1091,51 @@ func TestDecorrelate_OuterFilterPushdown_RegionAgg_AndQuerySpillSemiJoin_Q027_Q0
 		}
 		if after := cb1b5SelectDistinctLowerOps.Load(); after != before {
 			t.Fatalf("volatile SELECT DISTINCT must not be lowered (before=%d after=%d)", before, after)
+		}
+	})
+
+	// --- Spilled set-op output charges retained rows against MaxMemoryBytes (not only MaxResultBytes) ---
+	t.Run("setop_spill_charges_retained_output", func(t *testing.T) {
+		lhs := make([][]query.Value, 0, 200)
+		for i := 0; i < 200; i++ {
+			lhs = append(lhs, []query.Value{query.StringValue(fmt.Sprintf("payload-%04d-%s", i, strings.Repeat("x", 128)))})
+		}
+		// Budget large enough for spill buffers but too small to retain all 200 decoded rows.
+		tight := newMemBudget(query.QueryOptions{MaxMemoryBytes: 12 << 10})
+		_, _, err := cb1b5EvalSetOpSpilled(context.Background(), valuesSetOpExceptAll, lhs, nil, tight)
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on oversized retained EXCEPT ALL output, got %v", err)
+		}
+		if tight.used != 0 {
+			t.Fatalf("tight.used=%d after error, want 0", tight.used)
+		}
+	})
+
+	// --- Derived table unaliased qualified column names are normalized before EXISTS rewrite ---
+	t.Run("derived_unaliased_qualified_col_normalized", func(t *testing.T) {
+		got := cb1b5ReadAllRows(t, db, `SELECT d.advengineid
+			FROM (SELECT h.userid AS uid, h.advengineid FROM cb1b5_dec_hits h LIMIT 10) d
+			WHERE EXISTS (SELECT 1 FROM cb1b5_dec_hits h2 WHERE h2.userid = d.uid AND h2.advengineid = 0)
+			ORDER BY d.advengineid LIMIT 5`)
+		if len(got) == 0 {
+			t.Fatalf("expected non-empty result from normalized derived EXISTS query")
+		}
+	})
+
+	// --- Synthetic EXISTS source must never shadow a real table named __cb1b5_exists_res_0 ---
+	t.Run("exists_no_shadow_user_table", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE __cb1b5_exists_res_0 (v BIGINT)`); err != nil {
+			t.Fatalf("create shadow sentinel table: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO __cb1b5_exists_res_0 (v) VALUES (999)`); err != nil {
+			t.Fatalf("insert shadow sentinel table: %v", err)
+		}
+		got := cb1b5ReadAllRows(t, db, `SELECT d.uid, (SELECT MAX(s.v) FROM __cb1b5_exists_res_0 s)
+			FROM (SELECT userid AS uid FROM cb1b5_dec_hits WHERE advengineid <> 0) d
+			WHERE EXISTS (SELECT 1 FROM cb1b5_dec_hits h2 WHERE h2.userid = d.uid AND h2.advengineid = 0)
+			LIMIT 1`)
+		if len(got) != 1 || got[0][1] != "999" {
+			t.Fatalf("expected nested __cb1b5_exists_res_0 lookup = 999, got %v", got)
 		}
 	})
 

@@ -781,9 +781,6 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 					return nil, err
 				}
 				ec.budget.releaseBytes(lhsChargedBytes)
-				if err := ec.budget.addBytes(outBytes); err != nil {
-					return nil, err
-				}
 				lhsChargedBytes = outBytes
 				rows = out
 				lhsBudgetExceeded = false
@@ -823,9 +820,6 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 					return nil, err
 				}
 				ec.budget.releaseBytes(lhsChargedBytes)
-				if err := ec.budget.addBytes(outBytes); err != nil {
-					return nil, err
-				}
 				lhsChargedBytes = outBytes
 				rows = out
 				lhsBudgetExceeded = false

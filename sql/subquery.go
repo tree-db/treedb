@@ -2813,6 +2813,11 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		if zeroRowMode {
 			src.rows = nil
 		}
+	} else if bound, ok := ec.cb1b5LookupBoundFrom(stmt, stmt.From.Alias); ok {
+		src = bound
+		if zeroRowMode {
+			src.rows = nil
+		}
 	} else {
 		proj := ec.buildMemTableProjection(stmt, stmt.From.Name, primaryAlias)
 		if stmt.Join == nil && len(stmt.ExtraJoins) == 0 {

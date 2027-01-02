@@ -586,8 +586,14 @@ func cb1b5ShouldSpillSetOp(kind valuesSetOpKind, lhsLen, rhsLen int, budget *mem
 	switch kind {
 	case valuesSetOpUnion, valuesSetOpExcept:
 		estHashBytes = int64(lhsLen+rhsLen) * cb1b5SetOpEntryBytes
-	case valuesSetOpIntersect, valuesSetOpIntersectAll, valuesSetOpExceptAll:
-		estHashBytes = int64(rhsLen) * cb1b5SetOpEntryBytes
+	case valuesSetOpIntersect, valuesSetOpIntersectAll:
+		outLen := lhsLen
+		if rhsLen < outLen {
+			outLen = rhsLen
+		}
+		estHashBytes = int64(rhsLen+outLen) * cb1b5SetOpEntryBytes
+	case valuesSetOpExceptAll:
+		estHashBytes = int64(rhsLen+lhsLen) * cb1b5SetOpEntryBytes
 	default:
 		return false
 	}
@@ -695,11 +701,25 @@ func cb1b5EvalSetOpSpilled(
 		leftScratch []byte
 		rightScr    []byte
 		resBytes    int64
+		outBytes    int64
+		committed   bool
 	)
+	defer func() {
+		if !committed {
+			budget.releaseBytes(outBytes)
+		}
+	}()
 	checkResultAppend := func(r []query.Value) error {
 		rb := estimateRowBytes(r)
 		if budget != nil && budget.maxResultBytes > 0 && resBytes+rb > budget.maxResultBytes {
 			return fmt.Errorf("%w: query result limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, resBytes+rb, budget.maxResultBytes)
+		}
+		if budget != nil && budget.limit > 0 {
+			if err := budget.addBytes(rb); err != nil {
+				budget.releaseBytes(rb)
+				return err
+			}
+			outBytes += rb
 		}
 		resBytes += rb
 		return nil
@@ -722,6 +742,7 @@ func cb1b5EvalSetOpSpilled(
 		chargePart := func(delta int64) error {
 			if budget != nil && budget.limit > 0 {
 				if err := budget.addBytes(delta); err != nil {
+					budget.releaseBytes(delta)
 					return err
 				}
 				partBytes += delta
@@ -864,7 +885,49 @@ func cb1b5EvalSetOpSpilled(
 		cb1b5SetOpSpillOps.Add(1)
 		cb1b5SetOpSpillBytes.Add(spilled)
 	}
+	committed = true
+	if budget != nil && budget.limit > 0 {
+		return out, outBytes, nil
+	}
 	return out, resBytes, nil
+}
+
+// cb1b5BoundFromCtxKey binds a synthetic prefiltered FROM table strictly to the
+// exact rewritten *SelectStmt pointer without modifying ec.ctes or exposing any
+// name in the SQL namespace.
+type cb1b5BoundFromCtxKey struct{}
+
+type cb1b5BoundFrom struct {
+	stmt *SelectStmt
+	tbl  *memTable
+	name string
+}
+
+func (ec *extendedExecCtx) cb1b5WithBoundFrom(stmt *SelectStmt, tbl *memTable, name string) func() {
+	prevCtx := ec.ctx
+	parent := prevCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ec.ctx = context.WithValue(parent, cb1b5BoundFromCtxKey{}, &cb1b5BoundFrom{
+		stmt: stmt,
+		tbl:  tbl,
+		name: name,
+	})
+	return func() {
+		ec.ctx = prevCtx
+	}
+}
+
+func (ec *extendedExecCtx) cb1b5LookupBoundFrom(stmt *SelectStmt, alias string) (*memTable, bool) {
+	if ec == nil || ec.ctx == nil || stmt == nil {
+		return nil, false
+	}
+	b, ok := ec.ctx.Value(cb1b5BoundFromCtxKey{}).(*cb1b5BoundFrom)
+	if !ok || b == nil || b.stmt != stmt || b.tbl == nil {
+		return nil, false
+	}
+	return b.tbl.cloneWithAlias(alias, b.name), true
 }
 
 // cb1b5OuterDomainCtxKey attaches outer-WHERE correlation domain predicates
@@ -945,15 +1008,6 @@ func (d *cb1b5OuterDomain) addPred(colExpr Expr, predTemplate Expr) {
 		outerKey: colExpr,
 		preds:    []Expr{predTemplate},
 	})
-}
-
-func cb1b5PickUnusedCTEName(ctes map[string]*memTable, base string) string {
-	for i := 0; ; i++ {
-		cand := fmt.Sprintf("%s_%d", base, i)
-		if _, exists := ctes[cand]; !exists {
-			return cand
-		}
-	}
 }
 
 func (d *cb1b5OuterDomain) hasCol(colExpr Expr) bool {
@@ -1590,15 +1644,15 @@ func (ec *extendedExecCtx) cb1b5EvalCTEScalarAggDirect(
 	if !aggFn.Star && len(aggFn.Args) != 1 {
 		return nil, false, false, nil
 	}
-	if !aggFn.Star && (aggFn.Name == "MIN" || aggFn.Name == "MAX") && exprHasMixedJSON(aggFn.Args[0], cte.isDecodedJSONIdent) {
-		return nil, false, false, nil
-	}
 
 	alias := sub.From.Alias
 	if alias == "" {
 		alias = sub.From.Name
 	}
 	src := cte.cloneWithAlias(alias, sub.From.Name)
+	if !aggFn.Star && (aggFn.Name == "MIN" || aggFn.Name == "MAX") && exprHasMixedJSON(aggFn.Args[0], src.isDecodedJSONIdent) {
+		return nil, false, false, nil
+	}
 
 	isUUID := false
 	if (aggFn.Name == "MIN" || aggFn.Name == "MAX") && len(aggFn.Args) == 1 {

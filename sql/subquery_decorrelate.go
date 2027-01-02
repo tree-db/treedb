@@ -3309,6 +3309,7 @@ func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, out
 			}
 			return nil, false, err
 		}
+		outerTbl = normalizeDerivedMemTable(outerTbl, subQ)
 		if outerTbl == nil || len(outerTbl.rows) == 0 {
 			return nil, false, nil
 		}
@@ -3470,17 +3471,6 @@ func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, out
 		filtered.rows = outRows
 	}
 
-	tmpCTEName := cb1b5PickUnusedCTEName(ec.ctes, "__cb1b5_exists_res")
-	prevTmp, hadPrev := ec.ctes[tmpCTEName]
-	ec.ctes[tmpCTEName] = filtered
-	defer func() {
-		if hadPrev {
-			ec.ctes[tmpCTEName] = prevTmp
-		} else {
-			delete(ec.ctes, tmpCTEName)
-		}
-	}()
-
 	rem := make([]Expr, 0, len(conjs)-1)
 	for i, c := range conjs {
 		if i != targetIdx {
@@ -3489,9 +3479,11 @@ func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, out
 	}
 	stmtCopy := *stmt
 	stmtCopy.With = nil
-	stmtCopy.From = TableRef{Name: tmpCTEName, Alias: origAlias}
+	stmtCopy.From = TableRef{Name: origName, Alias: origAlias}
 	stmtCopy.Where = combineAndConjuncts(rem)
 	stmtCopy.HasExtended = true
+	restoreFrom := ec.cb1b5WithBoundFrom(&stmtCopy, filtered, origName)
+	defer restoreFrom()
 	res, err := ec.evalSelect(&stmtCopy, nil)
 	if err != nil {
 		return nil, false, err
@@ -3798,16 +3790,6 @@ func (ec *extendedExecCtx) cb1b5TryDecorrelateWithOuterDomain(
 									if sErr != nil {
 										return nil, nil, false, false, sErr
 									}
-									tmpCTEName := cb1b5PickUnusedCTEName(ec.ctes, "__cb1b5_exists_phys_res")
-									prevTmp, hadPrev := ec.ctes[tmpCTEName]
-									ec.ctes[tmpCTEName] = filtered
-									defer func() {
-										if hadPrev {
-											ec.ctes[tmpCTEName] = prevTmp
-										} else {
-											delete(ec.ctes, tmpCTEName)
-										}
-									}()
 									rem := make([]Expr, 0, len(workConjs)-1)
 									for ri, rc := range workConjs {
 										if ri != i {
@@ -3816,9 +3798,11 @@ func (ec *extendedExecCtx) cb1b5TryDecorrelateWithOuterDomain(
 									}
 									stmtCopy := *stmt
 									stmtCopy.With = nil
-									stmtCopy.From = TableRef{Name: tmpCTEName, Alias: origAlias}
+									stmtCopy.From = TableRef{Name: stmt.From.Name, Alias: origAlias}
 									stmtCopy.Where = combineAndConjuncts(rem)
 									stmtCopy.HasExtended = true
+									restoreFrom := ec.cb1b5WithBoundFrom(&stmtCopy, filtered, stmt.From.Name)
+									defer restoreFrom()
 									res, rErr := ec.evalSelect(&stmtCopy, nil)
 									if rErr != nil {
 										return nil, nil, false, false, rErr

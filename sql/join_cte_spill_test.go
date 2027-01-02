@@ -1900,4 +1900,31 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 		got := cb1b6QueryRows(t, tightDB, q)
 		cb1b6AssertRowsEqual(t, "spilled_groupby_doc_backed_text_opacity", got, want)
 	})
+
+	// treedb-autoreview P1: spilled set-operation CTE must preserve inferred
+	// scalar type metadata for computed projections such as CAST(... AS UUID)
+	// so downstream comparisons with uppercase UUID literals match.
+	t.Run("spilled_setop_computed_uuid_uppercase_literal", func(t *testing.T) {
+		q := `WITH
+			base AS (
+				SELECT UserID, COUNT(*) AS cnt
+				FROM hits
+				GROUP BY UserID
+			),
+			u AS (
+				SELECT CAST(CASE WHEN UserID = 1 THEN '550e8400-e29b-41d4-a716-446655440000' ELSE '550e8400-e29b-41d4-a716-446655440001' END AS UUID) AS id
+				FROM base
+				UNION
+				SELECT CAST('550e8400-e29b-41d4-a716-446655440002' AS UUID) AS id
+			)
+			SELECT COUNT(*) AS cnt
+			FROM u
+			WHERE id = '550E8400-E29B-41D4-A716-446655440000'`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, tightDB, q)
+		if len(want) != 1 || want[0][0] != int64(1) {
+			t.Fatalf("expected uppercase UUID comparison to match 1 row, got %v", want)
+		}
+		cb1b6AssertRowsEqual(t, "spilled_setop_computed_uuid_uppercase_literal", got, want)
+	})
 }

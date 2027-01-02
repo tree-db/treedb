@@ -2157,23 +2157,8 @@ func (ec *extendedExecCtx) tryEvalSpilledSetOpCTE(cte *CTEDef, partHint string) 
 		outSchema := newMemTable(outCols)
 		for i, ce := range projCEs {
 			item := bs.Select[i]
-			if ce.slotOnly && ce.slotIdx < len(baseSchema.scalarTypes) {
-				setMemScalarType(&outSchema.scalarTypes, i, baseSchema.scalarTypes[ce.slotIdx])
-			}
-			if ce.slotOnly && ce.slotIdx < len(baseSchema.dbTypes) {
-				setMemScalarType(&outSchema.dbTypes, i, baseSchema.dbTypes[ce.slotIdx])
-			}
-			if (ce.slotOnly && baseSchema.isPGArray(ce.slotIdx)) || exprProducesPGArray(item.Expr, func(id *IdentExpr) bool {
-				if slot, subPath, ok := baseSchema.resolveIdent(id); ok && subPath == "" {
-					return baseSchema.isPGArray(slot)
-				}
-				return false
-			}) {
-				markAsPGArrayCol(&outSchema.asPGArrayCols, i)
-			} else if (ce.slotOnly && baseSchema.isJSONB(ce.slotIdx)) || classifySQLJSONBExpr(item.Expr, baseSchema.lookupColumnType) == sqlJSONBYes {
-				markAsPGArrayCol(&outSchema.asJSONBCols, i)
-			}
-			if exprHasMixedJSON(item.Expr, baseSchema.isDecodedJSONIdent) || (ce.slotOnly && baseSchema.isDecodedJSON(ce.slotIdx)) || exprIsJSON(item.Expr, baseSchema.isDecodedJSONIdent) {
+			copyProjectedExprMetadata(outSchema, baseSchema, i, item.Expr, ce)
+			if exprHasMixedJSON(item.Expr, baseSchema.isDecodedJSONIdent) {
 				markAsPGArrayCol(&outSchema.decodedJSONCols, i)
 			}
 		}

@@ -254,3 +254,165 @@ func TestWindowTopKAndSelfCTESeams_UnconsumedFallback(t *testing.T) {
 	}
 	assertSQLRowsEqual(t, "deferred_cte_unconsumed_fallback", got, [][]any{{int64(1), int64(40)}, {int64(2), int64(20)}})
 }
+
+func TestQ011_ReviewFixes_CollisionFreeSynNames_Shadow_And_UUIDInSubquery(t *testing.T) {
+	mgr, db, cleanup := cb1b4OpenTestDB(t)
+	defer cleanup()
+	defer assertNoLeakedCB1B8SpillDirs(t)
+
+	cb1b4ExecMust(t, db, `CREATE TABLE rf_hits (
+		CounterID INT NOT NULL,
+		URL TEXT NOT NULL
+	) ENGINE = column`)
+	for i := 0; i < 60; i++ {
+		cb1b4ExecMust(t, db, fmt.Sprintf(`INSERT INTO rf_hits VALUES (%d, 'https://t.test/p/%02d')`, i%5, i%20))
+	}
+
+	const largeMem = int64(64 << 20)
+	refDB := OpenDB(mgr, WithMaxMemoryBytes(largeMem))
+	defer refDB.Close()
+
+	// 1. Collision-free synthetic names (PRRT_kwDOWSOVKs7LRQWJ / PRRT_kwDOWSOVKs7LRN4d):
+	// source CTE exposes column named `__rswin_0`, which must NOT collide with
+	// the running-sum / total-sum synthesized window columns.
+	t.Run("collision_free_rswin_0_column", func(t *testing.T) {
+		q := func(extraRef string) string {
+			return fmt.Sprintf(`
+				WITH pages AS (
+					SELECT URL AS __rswin_0, COUNT(*) AS views
+					FROM rf_hits
+					GROUP BY URL
+				),
+				ranked AS (
+					SELECT __rswin_0, views,
+					       SUM(views) OVER (ORDER BY views DESC, __rswin_0 ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_views,
+					       SUM(views) OVER () AS total_views
+					FROM pages
+				)
+				SELECT CASE
+					WHEN cum_views * 2 <= total_views THEN 1
+					ELSE 2
+				END AS band,
+				COUNT(*) AS pages,
+				SUM(views) AS views,
+				MAX(__rswin_0) AS max_url
+				FROM ranked
+				%s
+				GROUP BY band
+				ORDER BY band
+			`, extraRef)
+		}
+		refRows := cb1b4QueryRows(t, refDB, q(`WHERE (SELECT COUNT(*) FROM pages) >= 0`))
+		beforeHits := runningSumWindowHits.Load()
+		gotRows := cb1b4QueryRows(t, refDB, q(``))
+		if runningSumWindowHits.Load() <= beforeHits {
+			t.Fatalf("expected runningSumWindowHits to increment for __rswin_0 source column query")
+		}
+		assertSQLRowsEqual(t, "rswin_0_collision_free", gotRows, refRows)
+	})
+
+	// 2. Later sibling CTE shadowing guard (PRRT_kwDOWSOVKs7LRQWI).
+	t.Run("later_cte_shadows_pages_base_table", func(t *testing.T) {
+		shadowQ := `
+			WITH pages AS (
+				SELECT URL, COUNT(*) AS views
+				FROM rf_hits
+				GROUP BY URL
+			),
+			rf_hits AS (
+				SELECT 'shadow' AS URL WHERE 1 = 0
+			),
+			ranked AS (
+				SELECT URL, views,
+				       SUM(views) OVER (ORDER BY views DESC, URL ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_views,
+				       SUM(views) OVER () AS total_views
+				FROM pages
+			)
+			SELECT CASE WHEN cum_views * 2 <= total_views THEN 1 ELSE 2 END AS band,
+			       COUNT(*) AS pages,
+			       SUM(views) AS views
+			FROM ranked
+			GROUP BY band
+			ORDER BY band
+		`
+		refQ := `
+			WITH pages AS (
+				SELECT URL, COUNT(*) AS views
+				FROM rf_hits
+				GROUP BY URL
+			),
+			ranked AS (
+				SELECT URL, views,
+				       SUM(views) OVER (ORDER BY views DESC, URL ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_views,
+				       SUM(views) OVER () AS total_views
+				FROM pages
+			)
+			SELECT CASE WHEN cum_views * 2 <= total_views THEN 1 ELSE 2 END AS band,
+			       COUNT(*) AS pages,
+			       SUM(views) AS views
+			FROM ranked
+			WHERE (SELECT COUNT(*) FROM pages) >= 0
+			GROUP BY band
+			ORDER BY band
+		`
+		refRows := cb1b4QueryRows(t, refDB, refQ)
+		beforeHits := runningSumWindowHits.Load()
+		gotRows := cb1b4QueryRows(t, refDB, shadowQ)
+		if runningSumWindowHits.Load() != beforeHits {
+			t.Fatalf("expected shadowed base-table pages CTE NOT to defer/stream")
+		}
+		assertSQLRowsEqual(t, "q011_later_cte_shadow_guard", gotRows, refRows)
+	})
+
+	// 3. UUID IN (SELECT ...) rewrite guard (PRRT_kwDOWSOVKs7LRQWS): uppercase vs
+	// lowercase UUID matching must preserve UUID coercion semantics.
+	t.Run("uuid_in_subquery_declines_untyped_literal_rewrite", func(t *testing.T) {
+		cb1b4ExecMust(t, db, `CREATE TABLE uuid_hits (
+			TenantText TEXT NOT NULL,
+			URL TEXT NOT NULL
+		) ENGINE = column`)
+		cb1b4ExecMust(t, db, `CREATE TABLE uuid_filter (
+			TenantUUID UUID NOT NULL
+		)`)
+		const u1Lower = "550e8400-e29b-41d4-a716-446655440000"
+		const u1Upper = "550E8400-E29B-41D4-A716-446655440000"
+		const u2Lower = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+		cb1b4ExecMust(t, db, fmt.Sprintf(`INSERT INTO uuid_hits VALUES ('%s', 'u1_a'), ('%s', 'u1_b'), ('%s', 'u2_a')`, u1Upper, u1Lower, u2Lower))
+		cb1b4ExecMust(t, db, fmt.Sprintf(`INSERT INTO uuid_filter VALUES ('%s')`, u1Lower))
+
+		uuidQ := func(extraRef string) string {
+			return fmt.Sprintf(`
+				WITH c AS (
+					SELECT TenantUUID FROM uuid_filter
+				),
+				pages AS (
+					SELECT URL, COUNT(*) AS views
+					FROM uuid_hits
+					WHERE TenantText IN (SELECT TenantUUID FROM c)
+					GROUP BY URL
+				),
+				ranked AS (
+					SELECT URL, views,
+					       SUM(views) OVER (ORDER BY views DESC, URL ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_views,
+					       SUM(views) OVER () AS total_views
+					FROM pages
+				)
+				SELECT CASE WHEN cum_views * 2 <= total_views THEN 1 ELSE 2 END AS band,
+				       COUNT(*) AS pages,
+				       SUM(views) AS views
+				FROM ranked
+				%s
+				GROUP BY band
+				ORDER BY band
+			`, extraRef)
+		}
+
+		refRows := cb1b4QueryRows(t, refDB, uuidQ(`WHERE (SELECT COUNT(*) FROM pages) >= 0`))
+		beforeHits := runningSumWindowHits.Load()
+		gotRows := cb1b4QueryRows(t, refDB, uuidQ(``))
+		if runningSumWindowHits.Load() != beforeHits {
+			t.Fatalf("expected UUID IN (SELECT ...) subquery to decline untyped literal rewrite")
+		}
+		assertSQLRowsEqual(t, "uuid_in_subquery_parity", gotRows, refRows)
+	})
+}

@@ -1097,6 +1097,75 @@ func TestQ010_SingleConsumerCTEPairStreaming(t *testing.T) {
 		t.Fatalf("q010 multi-ref ref failed: %v", err)
 	}
 	assertSQLRowsEqual(t, "q010_multi_ref", gotMulti, memTableToAnyRows(refMulti))
+
+	// Shadowing guard (PRRT_kwDOWSOVKs7LRQWI): later sibling CTE named `hits`
+	// must NOT shadow deferred predecessor CTE `m`'s definition-time binding.
+	shadowSQL := `
+		WITH m AS (
+			SELECT ClientIP, COUNT(*) AS cnt
+			FROM hits
+			GROUP BY ClientIP
+		),
+		hits AS (
+			SELECT 999999 AS ClientIP WHERE 1 = 0
+		),
+		p AS (
+			SELECT ClientIP, SUM(cnt) AS total_cnt
+			FROM m
+			GROUP BY ClientIP
+		)
+		SELECT ClientIP, total_cnt FROM p ORDER BY ClientIP
+	`
+	refShadow := cb1b4QueryRows(t, db, `SELECT ClientIP, COUNT(*) AS total_cnt FROM hits GROUP BY ClientIP ORDER BY ClientIP`)
+	beforePair = streamCTEPairHits.Load()
+	gotShadow := cb1b4QueryRows(t, db, shadowSQL)
+	if streamCTEPairHits.Load() != beforePair {
+		t.Fatalf("expected shadowed base-table CTE NOT to defer/stream")
+	}
+	assertSQLRowsEqual(t, "q010_later_cte_shadow_guard", gotShadow, refShadow)
+
+	// Consumer CTE LIMIT 0 (PRRT_kwDOWSOVKs7LRQWU): must short-circuit cleanly
+	// without scanning deferred predecessor m.
+	limitZeroConsumerSQL := `
+		WITH m AS (
+			SELECT ClientIP, UserID, COUNT(*) AS hits
+			FROM hits
+			GROUP BY ClientIP, UserID
+		),
+		p AS (
+			SELECT ClientIP, SUM(hits) AS total_hits
+			FROM m
+			GROUP BY ClientIP
+			LIMIT 0
+		)
+		SELECT ClientIP, total_hits FROM p
+	`
+	beforePair = streamCTEPairHits.Load()
+	gotLimitZero := cb1b4QueryRows(t, db, limitZeroConsumerSQL)
+	if streamCTEPairHits.Load() != beforePair {
+		t.Fatalf("expected LIMIT 0 consumer CTE NOT to trigger streaming execution")
+	}
+	if len(gotLimitZero) != 0 {
+		t.Fatalf("expected 0 rows for LIMIT 0 consumer CTE, got %v", gotLimitZero)
+	}
+
+	// Consumer CTE negative LIMIT/OFFSET must fail with ErrSyntax.
+	for _, badSQL := range []string{
+		`WITH m AS (SELECT ClientIP, COUNT(*) AS hits FROM hits GROUP BY ClientIP),
+		      p AS (SELECT ClientIP, SUM(hits) AS s FROM m GROUP BY ClientIP LIMIT -1)
+		 SELECT * FROM p`,
+		`WITH m AS (SELECT ClientIP, COUNT(*) AS hits FROM hits GROUP BY ClientIP),
+		      p AS (SELECT ClientIP, SUM(hits) AS s FROM m GROUP BY ClientIP OFFSET -1)
+		 SELECT * FROM p`,
+	} {
+		rows, err := db.Query(badSQL)
+		if err == nil {
+			rows.Close()
+		}
+		if !errors.Is(err, ErrSyntax) {
+			t.Fatalf("expected ErrSyntax for %q, got %v", badSQL, err)
+		}
+	}
 }
 
 func TestQ039_MultiHopDerivedTableChain(t *testing.T) {

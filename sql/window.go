@@ -2237,7 +2237,7 @@ type runningSumWindowPlan struct {
 	rewritItems []SelectItem
 }
 
-func matchRunningSumWindowPlan(winStmt *SelectStmt, allowWith bool) (*runningSumWindowPlan, bool) {
+func matchRunningSumWindowPlan(winStmt *SelectStmt, allowWith bool, reservedCols []string) (*runningSumWindowPlan, bool) {
 	if winStmt == nil || winStmt.From.Name == "" {
 		return nil, false
 	}
@@ -2260,9 +2260,35 @@ func matchRunningSumWindowPlan(winStmt *SelectStmt, allowWith bool) (*runningSum
 		return nil, false
 	}
 
+	// Reserve all source/CTE column names and user-referenced identifiers so
+	// synthesized __rswin_N columns can never collide with real columns.
+	usedNames := make(map[string]struct{}, len(reservedCols)+8)
+	nameGuard := &windowEvalPlan{usedNames: usedNames}
+	for _, col := range reservedCols {
+		nameGuard.reserveIdent(col)
+	}
+	nameGuard.reserveExprIdents(winStmt.Where)
+	for _, item := range winStmt.Select {
+		nameGuard.reserveExprIdents(item.Expr)
+		nameGuard.reserveIdent(item.Alias)
+	}
+	for _, ob := range winStmt.OrderBy {
+		nameGuard.reserveExprIdents(ob.Expr)
+	}
+
 	var plan runningSumWindowPlan
 	plan.winStmt = winStmt
 	winIdx := 0
+	allocSynName := func() string {
+		for {
+			cand := fmt.Sprintf("__rswin_%d", winIdx)
+			winIdx++
+			if _, taken := usedNames[cand]; !taken {
+				usedNames[cand] = struct{}{}
+				return cand
+			}
+		}
+	}
 
 	var rewriteAndCollect func(e Expr) (Expr, bool)
 	rewriteAndCollect = func(e Expr) (Expr, bool) {
@@ -2344,8 +2370,7 @@ func matchRunningSumWindowPlan(winStmt *SelectStmt, allowWith bool) (*runningSum
 					}
 				}
 			}
-			synName := fmt.Sprintf("__rswin_%d", winIdx)
-			winIdx++
+			synName := allocSynName()
 			def := runningWinAggDef{
 				fn:        fn,
 				synName:   synName,
@@ -2613,12 +2638,29 @@ func rewritePositiveSmallCTEInSubqueries(ec *extendedExecCtx, where Expr) (Expr,
 		if res == nil || len(res.columns) != 1 || len(res.rows) == 0 || len(res.rows) > runningWinMaxInCTERows {
 			return nil, false, nil
 		}
+		// Decline rewriting IN (SELECT ...) to bare literals when the subquery
+		// column carries UUID, JSON/JSONB, or PGArray metadata (or non-basic
+		// value kinds) that untyped literals would lose during IN comparison.
+		if len(res.scalarTypes) > 0 && isUUIDDeclaredType(res.scalarTypes[0]) {
+			return nil, false, nil
+		}
+		if res.isJSONB(0) || res.isDecodedJSON(0) || res.isPGArray(0) {
+			return nil, false, nil
+		}
+		if len(n.Query.Select) == 1 && isUUIDExpr(src.isUUIDColumn, n.Query.Select[0].Expr) {
+			return nil, false, nil
+		}
 		list := make([]Expr, len(res.rows))
 		for i, r := range res.rows {
 			if len(r) == 0 || r[0].IsNullOrMissing() {
 				list[i] = &LiteralExpr{Val: query.NullValue()}
-			} else {
+				continue
+			}
+			switch r[0].Kind {
+			case query.KindInt64, query.KindUint64, query.KindFloat64, query.KindBool, query.KindString:
 				list[i] = &LiteralExpr{Val: query.CloneValueOwned(r[0])}
+			default:
+				return nil, false, nil
 			}
 		}
 		return &InExpr{Child: n.Child, List: list, Negated: false}, true, nil
@@ -2655,7 +2697,7 @@ func isEligibleRunningSumWindowCTE(ec *extendedExecCtx, pagesQuery, rankedQuery,
 	if !selectIsAggregateLike(mainStmt) || !selectEligibleForOuterStream(mainStmt) {
 		return false
 	}
-	if _, ok := matchRunningSumWindowPlan(rankedQuery, false); !ok {
+	if _, ok := matchRunningSumWindowPlan(rankedQuery, false, nil); !ok {
 		return false
 	}
 	return isEligiblePagesGroupByForRunningWin(ec, pagesQuery)
@@ -2665,7 +2707,7 @@ func isEligibleRunningSumWindowMain(ec *extendedExecCtx, pagesQuery, mainStmt *S
 	if ec == nil || pagesQuery == nil || mainStmt == nil {
 		return false
 	}
-	if _, ok := matchRunningSumWindowPlan(mainStmt, true); !ok {
+	if _, ok := matchRunningSumWindowPlan(mainStmt, true, nil); !ok {
 		return false
 	}
 	return isEligiblePagesGroupByForRunningWin(ec, pagesQuery)
@@ -2950,7 +2992,7 @@ func tryEvalRunningSumWindowSpill(
 			return nil, false, nil
 		}
 	}
-	winPlan, ok := matchRunningSumWindowPlan(winStmt, !isShapeA)
+	winPlan, ok := matchRunningSumWindowPlan(winStmt, !isShapeA, nil)
 	if !ok {
 		return nil, false, nil
 	}
@@ -3058,6 +3100,12 @@ func tryEvalRunningSumWindowSpill(
 	pagesSchema.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 
 	winSrc := pagesSchema.cloneWithAlias(winStmt.From.Alias, winStmt.From.Name)
+	// Re-match with full source/CTE columns reserved so synthetic __rswin_N
+	// names never collide with real columns (e.g. a CTE exposing __rswin_0).
+	winPlan, ok = matchRunningSumWindowPlan(winStmt, !isShapeA, winSrc.columns)
+	if !ok {
+		return nil, false, nil
+	}
 	var filterCE *compiledMemExpr
 	if winStmt.Where != nil {
 		filterCE, err = compileMemExpr(winStmt.Where, winSrc, ec.params)

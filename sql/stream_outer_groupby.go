@@ -3235,6 +3235,133 @@ func isSoleMainQueryCTEConsumer(stmt *SelectStmt, cteIdx int, cteName string) bo
 	return countExactCTERefsInSelectBody(stmt, cteName) == 1
 }
 
+func collectSelectRelationNames(s *SelectStmt, out map[string]struct{}) {
+	if s == nil {
+		return
+	}
+	var walkExpr func(e Expr)
+	walkExpr = func(e Expr) {
+		if e == nil {
+			return
+		}
+		_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+			switch n := cur.(type) {
+			case *SubqueryExpr:
+				collectSelectRelationNames(n.Query, out)
+				return cur, false, false, nil
+			case *InSubqueryExpr:
+				walkExpr(n.Child)
+				collectSelectRelationNames(n.Query, out)
+				return cur, false, false, nil
+			case *ExistsExpr:
+				collectSelectRelationNames(n.Query, out)
+				return cur, false, false, nil
+			}
+			return cur, false, true, nil
+		})
+	}
+	for _, c := range s.With {
+		if c != nil {
+			collectSelectRelationNames(c.Query, out)
+		}
+	}
+	if s.From.Subquery != nil {
+		collectSelectRelationNames(s.From.Subquery, out)
+	} else if s.From.Name != "" {
+		out[s.From.Name] = struct{}{}
+	}
+	if s.Join != nil {
+		if s.Join.Subquery != nil {
+			collectSelectRelationNames(s.Join.Subquery, out)
+		} else if s.Join.Table != "" {
+			out[s.Join.Table] = struct{}{}
+		}
+		walkExpr(s.Join.OnExpr)
+	}
+	for _, ej := range s.ExtraJoins {
+		if ej == nil {
+			continue
+		}
+		if ej.Subquery != nil {
+			collectSelectRelationNames(ej.Subquery, out)
+		} else if ej.Table != "" {
+			out[ej.Table] = struct{}{}
+		}
+		walkExpr(ej.OnExpr)
+	}
+	for _, item := range s.Select {
+		walkExpr(item.Expr)
+	}
+	walkExpr(s.Where)
+	for _, g := range s.GroupBy {
+		walkExpr(g)
+	}
+	walkExpr(s.Having)
+	for _, ob := range s.OrderBy {
+		walkExpr(ob.Expr)
+	}
+	walkExpr(s.Limit)
+	walkExpr(s.Offset)
+	if s.setOp != nil {
+		for _, br := range s.setOp.branches {
+			collectSelectRelationNames(br.rhs, out)
+		}
+		for _, ob := range s.setOp.orderBy {
+			walkExpr(ob.Expr)
+		}
+		walkExpr(s.setOp.limit)
+		walkExpr(s.setOp.offset)
+	}
+}
+
+// laterCTEShadowsRefs reports whether any sibling CTE defined after cteIdx
+// shares a name with a relation referenced by q (which would shadow q's
+// definition-time binding if q were deferred and evaluated later).
+func laterCTEShadowsRefs(with []*CTEDef, cteIdx int, q *SelectStmt) bool {
+	if cteIdx < 0 || cteIdx+1 >= len(with) || q == nil {
+		return false
+	}
+	refs := make(map[string]struct{}, 4)
+	collectSelectRelationNames(q, refs)
+	if len(refs) == 0 {
+		return false
+	}
+	for i := cteIdx + 1; i < len(with); i++ {
+		later := with[i]
+		if later == nil || later.Name == "" {
+			continue
+		}
+		if _, hit := refs[later.Name]; hit {
+			return true
+		}
+		for ref := range refs {
+			if len(ref) == len(later.Name) && ref != later.Name && equalFoldASCII(ref, later.Name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
 // tryDeferStreamCTE decides whether stmt.With[cteIdx] should be deferred so a
 // downstream single-consumer aggregate CTE (T2 / q010) or unpartitioned
 // running-sum window query (T4 / q011) can stream directly via GroupRowSink
@@ -3265,6 +3392,11 @@ func tryDeferStreamCTE(
 	}
 	q := cte.Query
 	if q.setOp != nil || q.recursive != nil || q.Values != nil || len(q.With) > 0 {
+		return false
+	}
+	// Preserve definition-time relation bindings: decline deferral if any later
+	// sibling CTE shares a name with a table or CTE referenced by q.
+	if laterCTEShadowsRefs(stmt.With, cteIdx, q) {
 		return false
 	}
 
@@ -3346,6 +3478,32 @@ func tryEvalDeferredStreamCTE(
 		return nil, false, nil
 	}
 
+	// Validate consumer CTE's OFFSET / LIMIT before streaming; route LIMIT 0
+	// through zeroRow evaluation so deferred predecessor m is never scanned.
+	if p.Query.Offset != nil {
+		v, err := evalStaticParamExpr(p.Query.Offset, ec.params)
+		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
+			return nil, false, nil
+		}
+	}
+	if p.Query.Limit != nil {
+		v, err := evalStaticParamExpr(p.Query.Limit, ec.params)
+		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
+			return nil, false, nil
+		}
+		if v.I64 == 0 {
+			if err := materializeOneDeferredCTE(ec, stmt, outer, true, m, -1); err != nil {
+				return nil, true, err
+			}
+			delete(streamDeferred, mName)
+			mat, err := ec.evalSelectWithModeHint(p.Query, outer, true, nil)
+			if err != nil {
+				return nil, true, err
+			}
+			return mat, true, nil
+		}
+	}
+
 	synth := *p.Query
 	synth.With = []*CTEDef{m}
 	mat, handled, err := tryEvalStreamingOuterGroupBy(ec, &synth, nil, false, nil)
@@ -3415,7 +3573,7 @@ func materializeOneDeferredCTE(
 	cteIdx int,
 ) error {
 	var cteHint *rowNumberTopKHint
-	if !zeroRowMode {
+	if !zeroRowMode && cteIdx >= 0 {
 		if h, ok := matchSingleRowNumberCTE(stmt, cteIdx, ec.params); ok {
 			cteHint = h
 		}

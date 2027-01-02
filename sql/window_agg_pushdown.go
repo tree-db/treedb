@@ -2303,10 +2303,15 @@ func cb1b9ComputeWindowOutCols(winStmt *SelectStmt, innerSchema *memTable) []str
 	return outCols
 }
 
+func init() {
+	tryDeferGroupByCTEForWindowTopKHook = shouldDeferGroupByCTEForWindowTopK
+	tryEvalDeferredWindowTopKCTEHook = evalDeferredWindowTopKCTE
+}
+
 // shouldDeferGroupByCTEForWindowTopK identifies single-consumer GROUP BY / agg
 // CTEs (e.g., q034 `a`, q041 `h`) consumed solely as FROM of a later bounded
-// ROW_NUMBER/RANK/DENSE_RANK Top-K CTE `r`. Ready to bind to #2565's
-// tryDeferGroupByCTEForWindowTopKHook via init() once #2565 merges.
+// ROW_NUMBER/RANK/DENSE_RANK Top-K CTE `r`. Bound to
+// tryDeferGroupByCTEForWindowTopKHook in init() above.
 func shouldDeferGroupByCTEForWindowTopK(
 	ec *extendedExecCtx,
 	stmt *SelectStmt,
@@ -2416,8 +2421,8 @@ func shouldDeferGroupByCTEForWindowTopK(
 
 // evalDeferredWindowTopKCTE evaluates a Window Top-K CTE whose single-consumer
 // GROUP BY input CTE was deferred by shouldDeferGroupByCTEForWindowTopK, fusing
-// query.GroupRowSink directly into a bounded per-partition Top-K reducer. Ready
-// to bind to #2565's tryEvalDeferredWindowTopKCTEHook via init() once #2565 merges.
+// query.GroupRowSink directly into a bounded per-partition Top-K reducer. Bound
+// to tryEvalDeferredWindowTopKCTEHook in init() above.
 func evalDeferredWindowTopKCTE(
 	ec *extendedExecCtx,
 	stmt *SelectStmt,

@@ -1192,6 +1192,19 @@ func TestWindowAggPushdown_VolatileLagDisablesPartitionSpill(t *testing.T) {
 	}
 }
 
+func cb1b9QueryRowsWithoutDeferredHooks(t *testing.T, db *stdsql.DB, q string) [][]any {
+	t.Helper()
+	prevDefer := tryDeferGroupByCTEForWindowTopKHook
+	prevEval := tryEvalDeferredWindowTopKCTEHook
+	tryDeferGroupByCTEForWindowTopKHook = nil
+	tryEvalDeferredWindowTopKCTEHook = nil
+	defer func() {
+		tryDeferGroupByCTEForWindowTopKHook = prevDefer
+		tryEvalDeferredWindowTopKCTEHook = prevEval
+	}()
+	return cb1b4QueryRows(t, db, q)
+}
+
 func cb1b9CountSpillDirs(t *testing.T, prefix string) int {
 	t.Helper()
 	matches, err := filepath.Glob(filepath.Join(os.TempDir(), prefix+"*"))
@@ -1450,7 +1463,10 @@ func TestQ034_DeferredCTE_RowNumberTopK_FusedGroupRowSink(t *testing.T) {
 	WHERE rn <= 3
 	ORDER BY URLRegionID ASC, rn ASC`
 
-	want := cb1b4QueryRows(t, db, q034)
+	if tryDeferGroupByCTEForWindowTopKHook == nil || tryEvalDeferredWindowTopKCTEHook == nil {
+		t.Fatal("expected init() to bind deferred window Top-K CTE hooks")
+	}
+	want := cb1b9QueryRowsWithoutDeferredHooks(t, db, q034)
 	if len(want) != 15 {
 		t.Fatalf("q034 expected 15 rows, got %d", len(want))
 	}
@@ -1460,24 +1476,21 @@ func TestQ034_DeferredCTE_RowNumberTopK_FusedGroupRowSink(t *testing.T) {
 	beforeDeferred := windowAggTopKDeferredCTEs.Load()
 	rawLoads := cb1b4TrackRawLoads(t)
 
-	got, defCnt, evalDefCnt := cb1b9EvalWithDeferredHooks(t, mgr, q034, query.QueryOptions{MaxMemoryBytes: 512 << 10})
-	if defCnt != 1 || evalDefCnt != 1 {
-		t.Fatalf("q034: expected defer=1 evalDeferred=1, got defer=%d evalDeferred=%d", defCnt, evalDefCnt)
-	}
+	got := cb1b4QueryRowsWithOpts(t, mgr, q034, query.QueryOptions{MaxMemoryBytes: 512 << 10})
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("q034 mismatch:\ngot:  %v\nwant: %v", got, want)
+		t.Fatalf("q034 end-to-end mismatch:\ngot:  %v\nwant: %v", got, want)
 	}
-	if windowAggTopKDeferredCTEs.Load()-beforeDeferred != 1 {
-		t.Fatalf("q034: expected windowAggTopKDeferredCTEs +1")
+	if d := windowAggTopKDeferredCTEs.Load() - beforeDeferred; d != 1 {
+		t.Fatalf("q034 end-to-end: expected windowAggTopKDeferredCTEs +1, got +%d", d)
 	}
-	if windowAggTopKFusedHits.Load()-beforeHits <= 0 {
-		t.Fatalf("q034: expected windowAggTopKFusedHits increment")
+	if d := windowAggTopKFusedHits.Load() - beforeHits; d <= 0 {
+		t.Fatalf("q034 end-to-end: expected windowAggTopKFusedHits increment, got +%d", d)
 	}
 	if n := rawLoads.Load(); n != 0 {
-		t.Fatalf("q034: expected 0 raw loadCollectionToMemTable calls, got %d", n)
+		t.Fatalf("q034 end-to-end: expected 0 raw loadCollectionToMemTable calls, got %d", n)
 	}
 	if after := cb1b9CountSpillDirs(t, "treedb-win-agg-topk-"); after > beforeDirs {
-		t.Fatalf("q034: leaked spill dirs: before=%d after=%d", beforeDirs, after)
+		t.Fatalf("q034 end-to-end: leaked spill dirs: before=%d after=%d", beforeDirs, after)
 	}
 }
 
@@ -1558,29 +1571,30 @@ func TestQ041_DeferredCTE_InnerJoinSmallCTE_RankTies_FusedGroupRowSink(t *testin
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q := makeQ041(tc.winFn, tc.includeTotal)
-			want := cb1b4QueryRows(t, db, q)
+			want := cb1b9QueryRowsWithoutDeferredHooks(t, db, q)
 			if len(want) != tc.wantRows {
 				t.Fatalf("expected %d reference rows, got %d (%v)", tc.wantRows, len(want), want)
 			}
 			beforeDirs := cb1b9CountSpillDirs(t, "treedb-win-agg-topk-")
+			beforeDeferred := windowAggTopKDeferredCTEs.Load()
 			beforeHits := windowAggTopKFusedHits.Load()
 			rawLoads := cb1b4TrackRawLoads(t)
 
-			got, defCnt, evalDefCnt := cb1b9EvalWithDeferredHooks(t, mgr, q, query.QueryOptions{MaxMemoryBytes: 512 << 10})
-			if defCnt != 1 || evalDefCnt != 1 {
-				t.Fatalf("expected defer=1 evalDeferred=1, got defer=%d evalDeferred=%d", defCnt, evalDefCnt)
-			}
+			got := cb1b4QueryRowsWithOpts(t, mgr, q, query.QueryOptions{MaxMemoryBytes: 512 << 10})
 			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("%s mismatch:\ngot:  %v\nwant: %v", tc.name, got, want)
+				t.Fatalf("%s end-to-end mismatch:\ngot:  %v\nwant: %v", tc.name, got, want)
 			}
-			if windowAggTopKFusedHits.Load()-beforeHits <= 0 {
-				t.Fatalf("%s: expected windowAggTopKFusedHits increment", tc.name)
+			if d := windowAggTopKDeferredCTEs.Load() - beforeDeferred; d != 1 {
+				t.Fatalf("%s end-to-end: expected windowAggTopKDeferredCTEs +1, got +%d", tc.name, d)
+			}
+			if d := windowAggTopKFusedHits.Load() - beforeHits; d <= 0 {
+				t.Fatalf("%s end-to-end: expected windowAggTopKFusedHits increment, got +%d", tc.name, d)
 			}
 			if n := rawLoads.Load(); n != 0 {
-				t.Fatalf("%s: expected 0 raw loads, got %d", tc.name, n)
+				t.Fatalf("%s end-to-end: expected 0 raw loads, got %d", tc.name, n)
 			}
 			if after := cb1b9CountSpillDirs(t, "treedb-win-agg-topk-"); after > beforeDirs {
-				t.Fatalf("%s: leaked spill dirs: before=%d after=%d", tc.name, beforeDirs, after)
+				t.Fatalf("%s end-to-end: leaked spill dirs: before=%d after=%d", tc.name, beforeDirs, after)
 			}
 		})
 	}
@@ -1593,9 +1607,9 @@ func TestQ041_DeferredCTE_InnerJoinSmallCTE_RankTies_FusedGroupRowSink(t *testin
 		h AS (SELECT h.UserAgent, h.WatchID, COUNT(*) AS n FROM hits_q41 h INNER JOIN b ON h.UserAgent = b.UserAgent GROUP BY h.UserAgent, h.WatchID),
 		r AS (SELECT UserAgent, WatchID, n, RANK() OVER (PARTITION BY UserAgent ORDER BY n DESC, WatchID ASC) AS rk FROM h)
 	SELECT UserAgent, WatchID, n, rk FROM r WHERE rk <= 2 ORDER BY UserAgent ASC, rk ASC, WatchID ASC`
-	wantDup := cb1b4QueryRows(t, db, qDup)
+	wantDup := cb1b9QueryRowsWithoutDeferredHooks(t, db, qDup)
 	beforeHits := windowAggTopKFusedHits.Load()
-	gotDup, _, _ := cb1b9EvalWithDeferredHooks(t, mgr, qDup, query.QueryOptions{MaxMemoryBytes: 2 << 20})
+	gotDup := cb1b4QueryRowsWithOpts(t, mgr, qDup, query.QueryOptions{MaxMemoryBytes: 2 << 20})
 	if !reflect.DeepEqual(gotDup, wantDup) {
 		t.Fatalf("dup join key fallback mismatch:\ngot:  %v\nwant: %v", gotDup, wantDup)
 	}

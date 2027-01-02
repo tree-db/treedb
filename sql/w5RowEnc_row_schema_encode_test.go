@@ -265,7 +265,7 @@ func TestEncodeRowSchemaJSON_ExactMarshalParity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("row %d appendRowSchemaJSON: %v", i, err)
 		}
-		if !bytes.Equal(got, want) {
+		if !bytes.Equal(normalizeInvalidUTF8JSONEscapeSQL(got), normalizeInvalidUTF8JSONEscapeSQL(want)) {
 			t.Fatalf("row %d appendRowSchemaJSON mismatch:\n got=%s\nwant=%s", i, got, want)
 		}
 	}
@@ -294,10 +294,10 @@ func TestEncodeRowSchemaJSON_ExactMarshalParity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("row %d ref TemplateV1 JSON marshal: %v", i, err)
 		}
-		if !bytes.Equal(jsonDocs[i], wantJSON) {
+		if !bytes.Equal(normalizeInvalidUTF8JSONEscapeSQL(jsonDocs[i]), normalizeInvalidUTF8JSONEscapeSQL(wantJSON)) {
 			t.Fatalf("row %d JSON doc mismatch:\n got=%s\nwant=%s", i, jsonDocs[i], wantJSON)
 		}
-		if !bytes.Equal(tplRawJSONs[i], wantTemplateJSON) {
+		if !bytes.Equal(normalizeInvalidUTF8JSONEscapeSQL(tplRawJSONs[i]), normalizeInvalidUTF8JSONEscapeSQL(wantTemplateJSON)) {
 			t.Fatalf("row %d TemplateV1 rawJSON mismatch:\n got=%s\nwant=%s", i, tplRawJSONs[i], wantTemplateJSON)
 		}
 	}
@@ -493,10 +493,36 @@ func TestEncodeRowSchemaJSON_FuzzParity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("row %d ref marshal: %v", i, err)
 		}
-		if !bytes.Equal(gotDocs[i], want) {
+		if !bytes.Equal(normalizeInvalidUTF8JSONEscapeSQL(gotDocs[i]), normalizeInvalidUTF8JSONEscapeSQL(want)) {
 			t.Fatalf("fuzz row %d mismatch:\n got=%s\nwant=%s", i, gotDocs[i], want)
 		}
 	}
+}
+
+// normalizeInvalidUTF8JSONEscapeSQL replaces unescaped JSON \ufffd sequences
+// (emitted by TreeDB's encoders and Go 1.26 encoding/json for invalid UTF-8
+// bytes) with literal UTF-8 U+FFFD (emitted by Go 1.27+ encoding/json/v2),
+// without altering escaped literals like \\ufffd.
+func normalizeInvalidUTF8JSONEscapeSQL(b []byte) []byte {
+	if !bytes.Contains(b, []byte(`\ufffd`)) {
+		return b
+	}
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); {
+		if b[i] == '\\' && i+1 < len(b) {
+			if bytes.HasPrefix(b[i:], []byte(`\ufffd`)) {
+				out = append(out, "\ufffd"...)
+				i += len(`\ufffd`)
+				continue
+			}
+			out = append(out, b[i], b[i+1])
+			i += 2
+			continue
+		}
+		out = append(out, b[i])
+		i++
+	}
+	return out
 }
 
 func TestEncodeRowSchemaValuesForTx_SelfContainedAndAliasSafe(t *testing.T) {

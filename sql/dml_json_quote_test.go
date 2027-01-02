@@ -58,9 +58,9 @@ func TestDMLJSONQuoteParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("json.Marshal(%q): %v", tc.in, err)
 			}
-			want := string(wantBytes)
+			want := string(normalizeInvalidUTF8JSONEscapeSQL(wantBytes))
 
-			gotHelper := quoteDMLJSONString(tc.in)
+			gotHelper := string(normalizeInvalidUTF8JSONEscapeSQL([]byte(quoteDMLJSONString(tc.in))))
 			if gotHelper != want {
 				t.Fatalf("quoteDMLJSONString mismatch:\n got: %q\nwant: %q", gotHelper, want)
 			}
@@ -71,7 +71,7 @@ func TestDMLJSONQuoteParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("evalDMLExprForDocJSON(lit): %v", err)
 			}
-			if got := v1.AsString(); got != want {
+			if got := string(normalizeInvalidUTF8JSONEscapeSQL([]byte(v1.AsString()))); got != want {
 				t.Fatalf("evalDMLExprForDocJSON(lit) mismatch:\n got: %q\nwant: %q", got, want)
 			}
 
@@ -87,7 +87,7 @@ func TestDMLJSONQuoteParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("evalDMLExprForDocJSON(mixed): %v", err)
 			}
-			if got := v2.AsString(); got != want {
+			if got := string(normalizeInvalidUTF8JSONEscapeSQL([]byte(v2.AsString()))); got != want {
 				t.Fatalf("evalDMLExprForDocJSON(mixed) mismatch:\n got: %q\nwant: %q", got, want)
 			}
 
@@ -103,7 +103,7 @@ func TestDMLJSONQuoteParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("evalDMLExprForDocJSON(json): %v", err)
 			}
-			if got := v3.AsString(); got != want {
+			if got := string(normalizeInvalidUTF8JSONEscapeSQL([]byte(v3.AsString()))); got != want {
 				t.Fatalf("evalDMLExprForDocJSON(json) mismatch:\n got: %q\nwant: %q", got, want)
 			}
 		})

@@ -76,12 +76,35 @@ func TestColumnReconstructionQuoteParity(t *testing.T) {
 			}
 			// For everything except \b (0x08) and \f (0x0c) — where appendBoundedJSONString
 			// and template_v1.go emit RFC 8259 short escapes \b/\f while encoding/json emits
-			// \u0008/\u000c — require byte-for-byte parity with encoding/json.Marshal.
-			if !strings.ContainsAny(tc.s, "\b\f") && !bytes.Equal(got, want) {
+			// \u0008/\u000c — require byte-for-byte parity with encoding/json.Marshal after
+			// normalizing \ufffd vs Go 1.27+ encoding/json/v2's literal U+FFFD replacement bytes.
+			if !strings.ContainsAny(tc.s, "\b\f") && !bytes.Equal(normalizeInvalidUTF8JSONEscapeCol(got), normalizeInvalidUTF8JSONEscapeCol(want)) {
 				t.Fatalf("got=%q != json.Marshal=%q", got, want)
 			}
 		})
 	}
+}
+
+func normalizeInvalidUTF8JSONEscapeCol(b []byte) []byte {
+	if !bytes.Contains(b, []byte(`\ufffd`)) {
+		return b
+	}
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); {
+		if b[i] == '\\' && i+1 < len(b) {
+			if bytes.HasPrefix(b[i:], []byte(`\ufffd`)) {
+				out = append(out, "\ufffd"...)
+				i += len(`\ufffd`)
+				continue
+			}
+			out = append(out, b[i], b[i+1])
+			i += 2
+			continue
+		}
+		out = append(out, b[i])
+		i++
+	}
+	return out
 }
 
 func TestColumnReconstructionQuoteFunctions(t *testing.T) {

@@ -191,7 +191,7 @@ func TestDocConstraintsDirectEncodeCellParity(t *testing.T) {
 						t.Fatalf("format=%s appendDocCellJSON: %v", format, err)
 					}
 					b = append(b, '}')
-					if !bytes.Equal(b, want) {
+					if !bytes.Equal(normalizeInvalidUTF8JSONEscapeSQL(b), normalizeInvalidUTF8JSONEscapeSQL(want)) {
 						t.Fatalf("format=%s JSON mismatch:\n got: %s\nwant: %s", format, b, want)
 					}
 				}

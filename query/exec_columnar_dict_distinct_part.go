@@ -5179,6 +5179,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		return nil, true, err
 	}
 	if fallbackHit.Load() {
+		if stats != nil {
+			stats.RowsExamined = scanCount.Load()
+		}
 		return nil, false, nil
 	}
 
@@ -5234,6 +5237,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			}
 			if err := compactAllWorkerParts(w, wp, -1); err != nil {
 				if fallbackHit.Load() || errors.Is(err, errUnnestEarlyStop) {
+					if stats != nil {
+						stats.RowsExamined = totalScanned
+					}
 					return nil, false, nil
 				}
 				return nil, true, err
@@ -8573,11 +8579,17 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 	})
 	if err != nil {
 		if fallbackHit.Load() && errors.Is(err, errUnnestEarlyStop) {
+			if stats != nil {
+				stats.RowsExamined = scanCount.Load()
+			}
 			return nil, false, nil
 		}
 		return nil, true, err
 	}
 	if fallbackHit.Load() {
+		if stats != nil {
+			stats.RowsExamined = scanCount.Load()
+		}
 		return nil, false, nil
 	}
 

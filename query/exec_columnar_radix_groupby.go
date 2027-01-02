@@ -74,14 +74,16 @@ type radixIntKeySource struct {
 	isDateTrunc      bool
 	dateTruncUnit    dateTruncUnit
 	isStrDateTrunc   bool // true if source column is string (e.g. ClickBench EventTime)
+	intExpr          *cb1b11IntExpr
+	isStrIntExpr     bool
 }
 
 func (s radixIntKeySource) isComputed() bool {
-	return s.isExtract || s.isDateTrunc
+	return s.isExtract || s.isDateTrunc || s.intExpr != nil
 }
 
 func (s radixIntKeySource) isStrComputed() bool {
-	return s.isStrExtract || s.isStrDateTrunc
+	return s.isStrExtract || s.isStrDateTrunc || (s.intExpr != nil && s.isStrIntExpr)
 }
 
 type radixAggInput struct {
@@ -280,6 +282,11 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 				continue
 			}
 			if cp.opts.NullSemantics == NullSemanticsSQL {
+				if _, _, _, ok := compileSingleColRadixIntExpr(resolved, nCols, colValid, colTypes); ok {
+					preProjBySlot[pp.slotIdx] = resolved
+					preProjCost[pp.slotIdx] = cost
+					continue
+				}
 				if baseSlot, ok := matchRadixSingleIntDerivedExpr(resolved, nCols, colValid, colTypes); ok {
 					preProjBySlot[pp.slotIdx] = resolved
 					preProjCost[pp.slotIdx] = cost
@@ -389,6 +396,22 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 			plan.numIntKeys++
 			plan.hasDateTruncKey = true
 			continue
+		}
+		if cp.opts.NullSemantics == NullSemanticsSQL {
+			if slot, isStr, ie, ok := compileSingleColRadixIntExpr(ke, nCols, colValid, colTypes); ok {
+				if plan.numIntKeys >= 2 {
+					return nil, false
+				}
+				idx := plan.numIntKeys
+				plan.intKeys[idx] = radixIntKeySource{
+					colSlot:      slot,
+					intExpr:      ie,
+					isStrIntExpr: isStr,
+				}
+				plan.origKeyRole[i] = uint8(idx)
+				plan.numIntKeys++
+				continue
+			}
 		}
 		return nil, false
 	}
@@ -21671,6 +21694,7 @@ type radixHoistedIntKey struct {
 	extractField     extractFieldKind
 	extractTransform radixExtractIntTransform
 	dateTruncUnit    dateTruncUnit
+	intExpr          *cb1b11IntExpr
 	strKind          uint8 // 0 = DictBytes, 1 = FlatDict, 2 = Dict, 3 = Strings
 	hasNull          bool
 	isExtract        bool
@@ -21678,6 +21702,7 @@ type radixHoistedIntKey struct {
 	hasLUT           bool
 	isStrExtract     bool
 	isStrDateTrunc   bool
+	isStrIntExpr     bool
 	fallback         bool
 }
 
@@ -21712,6 +21737,7 @@ func hoistRadixIntKey(
 		extractField:     src.extractField,
 		extractTransform: src.extractTransform,
 		dateTruncUnit:    src.dateTruncUnit,
+		intExpr:          src.intExpr,
 		strKind:          strKind,
 		hasNull:          c.Valid != nil || c.Missing != nil,
 		isExtract:        src.isExtract,
@@ -21719,6 +21745,7 @@ func hoistRadixIntKey(
 		hasLUT:           hasLUT,
 		isStrExtract:     src.isStrExtract,
 		isStrDateTrunc:   src.isStrDateTrunc,
+		isStrIntExpr:     src.isStrIntExpr,
 	}
 }
 
@@ -21766,7 +21793,7 @@ func (k *radixHoistedIntKey) readStrBytes(r int) ([]byte, bool) {
 }
 
 func (k *radixHoistedIntKey) read(r int) (int64, bool) {
-	if !k.hasNull && !k.isExtract && !k.isDateTrunc {
+	if !k.hasNull && !k.isExtract && !k.isDateTrunc && k.intExpr == nil {
 		return k.int64s[r], false
 	}
 	return k.readSlow(r)
@@ -21776,7 +21803,7 @@ func (k *radixHoistedIntKey) readSlow(r int) (int64, bool) {
 	if k.hasNull && ((k.missing != nil && k.missing[r]) || (k.valid != nil && !k.valid[r])) {
 		return 0, true
 	}
-	if !k.isExtract && !k.isDateTrunc {
+	if !k.isExtract && !k.isDateTrunc && k.intExpr == nil {
 		return k.int64s[r], false
 	}
 	if k.hasLUT {
@@ -21790,6 +21817,23 @@ func (k *radixHoistedIntKey) readSlow(r int) (int64, bool) {
 			return 0, true
 		}
 		return k.lutVals[code], false
+	}
+	if k.intExpr != nil {
+		if k.isStrIntExpr {
+			b, isNull := k.readStrBytes(r)
+			if isNull {
+				return 0, true
+			}
+			var cache radixDatePrefixCache
+			v, ok := evalCB1B11SingleStrColBytes(k.intExpr, b, &cache)
+			return v, !ok
+		}
+		v, ok, fb := evalCB1B11SingleIntColVal(k.intExpr, k.int64s[r])
+		if fb {
+			k.fallback = true
+			return 0, true
+		}
+		return v, !ok
 	}
 	if k.isDateTrunc {
 		if k.isStrDateTrunc {
@@ -22329,6 +22373,60 @@ func prepareExtractLUT(c *collections.ProjectedColumnSlice, field extractFieldKi
 			v, isNull := evalRadixExtractBytesCached(field, []byte(s), &cache)
 			vs[ci] = v
 			if isNull {
+				ns[ci] = 1
+			} else {
+				ns[ci] = 0
+			}
+		}
+	}
+	return true
+}
+
+func prepareIntExprStrLUT(c *collections.ProjectedColumnSlice, ie *cb1b11IntExpr, vals *[]int64, nulls *[]uint8) bool {
+	if c.Kind != collections.ProjectedColumnString || ie == nil {
+		return false
+	}
+	dictLen := radixDictLen(c)
+	if dictLen == 0 {
+		return false
+	}
+	if cap(*vals) < dictLen {
+		*vals = make([]int64, dictLen)
+		*nulls = make([]uint8, dictLen)
+	} else {
+		*vals = (*vals)[:dictLen]
+		*nulls = (*nulls)[:dictLen]
+	}
+	vs := *vals
+	ns := *nulls
+	var cache radixDatePrefixCache
+	if c.DictBytes != nil {
+		for ci, b := range c.DictBytes {
+			v, ok := evalCB1B11SingleStrColBytes(ie, b, &cache)
+			vs[ci] = v
+			if !ok {
+				ns[ci] = 1
+			} else {
+				ns[ci] = 0
+			}
+		}
+	} else if len(c.DictOffsets) > 1 {
+		arena := c.DictArena
+		offs := c.DictOffsets
+		for ci := 0; ci < dictLen; ci++ {
+			v, ok := evalCB1B11SingleStrColBytes(ie, arena[offs[ci]:offs[ci+1]], &cache)
+			vs[ci] = v
+			if !ok {
+				ns[ci] = 1
+			} else {
+				ns[ci] = 0
+			}
+		}
+	} else {
+		for ci, s := range c.Dict {
+			v, ok := evalCB1B11SingleStrColBytes(ie, []byte(s), &cache)
+			vs[ci] = v
+			if !ok {
 				ns[ci] = 1
 			} else {
 				ns[ci] = 0
@@ -25633,6 +25731,7 @@ func (b *radixBatchComputedLUTs) syncOpenScatterCursors(w *radixPhase1Worker) {
 
 type radixComputedLUTKey struct {
 	dictKey      radixDictRefKey
+	intExpr      *cb1b11IntExpr
 	isDateTrunc  bool
 	extractField extractFieldKind
 	dateTruncU   dateTruncUnit
@@ -26116,6 +26215,67 @@ func prepareRadixBatchComputedLUTsWithBudget(
 			}
 			out.hasExtLUT[i] = hasLUT
 			if hasLUT && len(w.extractVals[i]) > 0 {
+				out.extLUTHasNull[i] = bytes.IndexByte(w.extractNull[i], 1) >= 0
+			}
+		} else if src.intExpr != nil && src.isStrIntExpr {
+			cSrc := &batch.Columns[src.colSlot]
+			dLen := radixDictLen(cSrc)
+			if dLen == 0 {
+				if budgetBytes >= 0 {
+					w.releaseComputedLUTSlot(i)
+				}
+				continue
+			}
+			if w.lutCache != nil {
+				if ck, dictBytes, okKey := makeRadixComputedLUTKey(cSrc, false, 0, 0, false); okKey {
+					ck.intExpr = src.intExpr
+					var ent *radixComputedLUTEntry
+					var cachedOK, didBuild bool
+					if w.lastLUTEntry[i] != nil && w.lastLUTKey[i] == ck {
+						ent = w.lastLUTEntry[i]
+						cachedOK = true
+					} else {
+						ent, cachedOK, didBuild = w.lutCache.getOrBuild(ck, int64(dLen)*9, dictBytes, func(e *radixComputedLUTEntry) {
+							var vs []int64
+							var ns []uint8
+							e.hasLUT = prepareIntExprStrLUT(cSrc, src.intExpr, &vs, &ns)
+							e.vals = vs
+							e.nulls = ns
+							if e.hasLUT && len(vs) > 0 {
+								e.hasNull = bytes.IndexByte(ns, 1) >= 0
+							}
+						})
+						if cachedOK {
+							w.lastLUTKey[i] = ck
+							w.lastLUTEntry[i] = ent
+						}
+					}
+					if didBuild {
+						builtAny = true
+					}
+					if cachedOK {
+						w.extractVals[i] = ent.vals
+						w.extractNull[i] = ent.nulls
+						w.extractSharedI64[i] = true
+						out.hasExtLUT[i] = ent.hasLUT
+						out.extLUTHasNull[i] = ent.hasNull
+						continue
+					}
+				}
+			}
+			if !fitsSlot(i, dLen, dLen, 0) {
+				w.releaseComputedLUTSlot(i)
+				continue
+			}
+			w.detachSharedLUTI64(i)
+			builtAny = true
+			out.hasExtLUT[i] = prepareIntExprStrLUT(
+				cSrc,
+				src.intExpr,
+				&w.extractVals[i],
+				&w.extractNull[i],
+			)
+			if out.hasExtLUT[i] && len(w.extractVals[i]) > 0 {
 				out.extLUTHasNull[i] = bytes.IndexByte(w.extractNull[i], 1) >= 0
 			}
 		}

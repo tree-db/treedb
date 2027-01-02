@@ -4212,10 +4212,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		sameColDictFilter = true
 		for i := range fastFilter {
 			fp := &fastFilter[i]
-			if fp.slotIdx != keySlot0 ||
-				(fp.kind != colPredDictEq && fp.kind != colPredDictNeq &&
-					fp.kind != colPredDictIn && fp.kind != colPredDictLike &&
-					fp.kind != colPredDictMultiLike) {
+			if fp.slotIdx != keySlot0 || !isDictPredKind(fp.kind) {
 				sameColDictFilter = false
 				break
 			}

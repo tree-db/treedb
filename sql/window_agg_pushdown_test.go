@@ -970,4 +970,75 @@ func TestWindowAggPushdown_ReviewFixes_P1_P2(t *testing.T) {
 			t.Fatalf("expected ErrMemoryLimitExceeded on tight Top-K spill replay budget, got %v", err)
 		}
 	})
+
+	// HIGH (autoreview PRRT_kwDOWSOVKs7LPJJY / Codex PRRT_kwDOWSOVKs7LPHzG):
+	// Alias/table collision in JOIN queries must decline CTE Top-K pushdown.
+	t.Run("join_alias_collision_declines_pushdown", func(t *testing.T) {
+		q1 := `WITH ranked AS (
+			SELECT a, b, ROW_NUMBER() OVER (PARTITION BY a ORDER BY b DESC) AS rn FROM cb1b4_p1
+		)
+		SELECT r.a FROM cb1b4_p1 AS ranked JOIN ranked AS r ON ranked.rn = 1`
+		if h, ok := matchSingleRowNumberCTE(cb1b4ParseSelect(t, q1), 0, nil); ok {
+			t.Fatalf("expected collision decline for FROM other AS ranked JOIN ranked AS r, got %+v", h)
+		}
+		q2 := `WITH ranked AS (
+			SELECT a, b, ROW_NUMBER() OVER (PARTITION BY a ORDER BY b DESC) AS rn FROM cb1b4_p1
+		)
+		SELECT r.a FROM ranked AS r JOIN cb1b4_p1 AS ranked ON ranked.rn = 1`
+		if h, ok := matchSingleRowNumberCTE(cb1b4ParseSelect(t, q2), 0, nil); ok {
+			t.Fatalf("expected collision decline for FROM ranked AS r JOIN other AS ranked, got %+v", h)
+		}
+	})
+
+	// HIGH (autoreview PRRT_kwDOWSOVKs7LPJJX & PRRT_kwDOWSOVKs7LPJJo):
+	// MaxScanDocs > 0 must bypass tryEvalColumnarWindowTopK, and sessionLookup
+	// must be wired into schemaTbl for current_setting('application_name').
+	t.Run("columnar_topk_maxscandocs_and_session_lookup", func(t *testing.T) {
+		q := `SELECT a, b FROM (SELECT a, b, ROW_NUMBER() OVER (PARTITION BY a ORDER BY b DESC) AS rn FROM cb1b4_p1 WHERE current_setting('application_name') = 'cb1b4_app') r WHERE r.rn = 1 ORDER BY a ASC`
+		sel, err := Parse(q)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		resolved, err := resolveSelectWithSearchPath(context.Background(), mgr, nil, sel.(*SelectStmt))
+		if err != nil {
+			t.Fatalf("resolveSelect: %v", err)
+		}
+		ctx := WithSessionParamLookup(context.Background(), func(name string) (string, bool) {
+			if name == "application_name" {
+				return "cb1b4_app", true
+			}
+			return "", false
+		})
+		rawLoads := cb1b4TrackRawLoads(t)
+		ec := &extendedExecCtx{
+			ctx:    ctx,
+			mgr:    mgr,
+			budget: newMemBudget(query.QueryOptions{}),
+			ctes:   make(map[string]*memTable),
+		}
+		tbl, err := ec.evalSelect(resolved, nil)
+		if err != nil {
+			t.Fatalf("evalSelect with application_name: %v", err)
+		}
+		if len(tbl.rows) != 2 {
+			t.Fatalf("expected 2 rows with matching application_name, got %d", len(tbl.rows))
+		}
+		if rawLoads.Load() != 0 {
+			t.Fatalf("expected 0 raw loads on columnar Top-K with sessionLookup, got %d", rawLoads.Load())
+		}
+
+		// With MaxScanDocs > 0, tryEvalColumnarWindowTopK must decline cleanly.
+		rawLoads.Store(0)
+		ecMax := &extendedExecCtx{
+			ctx:    ctx,
+			mgr:    mgr,
+			opts:   query.QueryOptions{MaxScanDocs: 2},
+			budget: newMemBudget(query.QueryOptions{MaxScanDocs: 2}),
+			ctes:   make(map[string]*memTable),
+		}
+		_, err = ecMax.evalSelect(resolved, nil)
+		if err == nil && rawLoads.Load() == 0 {
+			t.Fatalf("expected MaxScanDocs > 0 to bypass tryEvalColumnarWindowTopK (rawLoads=0)")
+		}
+	})
 }

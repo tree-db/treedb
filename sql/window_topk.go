@@ -695,7 +695,22 @@ func matchSingleRowNumberCTE(stmt *SelectStmt, cteIdx int, params []ParamValue) 
 		rnName string
 	)
 
+	nameCollides := func(cteAlias, cteName, otherAlias, otherTable string) bool {
+		check := func(a, b string) bool {
+			return a != "" && b != "" && strings.EqualFold(a, b)
+		}
+		return check(cteAlias, otherAlias) || check(cteAlias, otherTable) ||
+			check(cteName, otherAlias) || check(cteName, otherTable)
+	}
+
 	if stmt.From.Subquery == nil && stmt.From.TableFunc == nil && stmt.From.Name == cte.Name && len(stmt.From.ColumnAliases) == 0 {
+		// Fail closed if any joined source alias or table name collides with the
+		// ranked CTE's alias or name (e.g. FROM ranked AS r JOIN other AS ranked).
+		for _, j := range allJoins {
+			if j == nil || nameCollides(stmt.From.Alias, cte.Name, j.Alias, j.Table) {
+				return nil, false
+			}
+		}
 		var (
 			outerSchema *memTable
 			ok          bool
@@ -731,6 +746,16 @@ func matchSingleRowNumberCTE(stmt *SelectStmt, cteIdx int, params []ParamValue) 
 		for jIdx, j := range allJoins {
 			if j == nil || j.Subquery != nil || j.TableFunc != nil || j.Table != cte.Name || len(j.ColumnAliases) > 0 {
 				continue
+			}
+			// Fail closed if FROM or any other JOIN alias/table name collides with
+			// the ranked CTE's alias or name (e.g. FROM other AS ranked JOIN ranked AS r ON ranked.rn = 1).
+			if nameCollides(j.Alias, cte.Name, stmt.From.Alias, stmt.From.Name) {
+				return nil, false
+			}
+			for k, other := range allJoins {
+				if k != jIdx && other != nil && nameCollides(j.Alias, cte.Name, other.Alias, other.Table) {
+					return nil, false
+				}
 			}
 			// Never push predicates across LEFT or FULL joins on the right side.
 			if !joinIsStrictInner(j) {
@@ -2183,6 +2208,9 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 	if len(stmt.With) > 0 || stmt.setOp != nil || stmt.recursive != nil || stmt.Values != nil {
 		return nil, false, nil
 	}
+	if ec.opts.MaxScanDocs > 0 {
+		return nil, false, nil
+	}
 	if stmt.From.Name == "" || stmt.From.Subquery != nil || stmt.From.TableFunc != nil || stmt.From.Lateral {
 		return nil, false, nil
 	}
@@ -2361,7 +2389,8 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 		return nil, false, nil
 	}
 
-	// Build minimal schema memTable for expression compilation.
+	// Build minimal schema memTable for expression compilation, preserving
+	// statement context / database name / session lookup identically to sql/subquery.go.
 	schemaTbl := newMemTable(reqCols)
 	applyCollectionMemTableTypes(schemaTbl, meta)
 	if stmt.From.Alias != "" {
@@ -2369,6 +2398,9 @@ func (ec *extendedExecCtx) tryEvalColumnarWindowTopK(
 	} else {
 		schemaTbl = schemaTbl.cloneWithAlias(stmt.From.Name, stmt.From.Name)
 	}
+	schemaTbl.databaseName = DatabaseNameFromContext(ec.ctx)
+	schemaTbl.catalogCtx = ec.ctx
+	schemaTbl.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 
 	var whereCE *compiledMemExpr
 	if whereExpr != nil {

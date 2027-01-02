@@ -2825,6 +2825,9 @@ func (cp *CompiledPlan) finalizeTypedDistinctGroups(
 	if totalGroups == 0 {
 		return nil, nil
 	}
+	if cp.canStreamGroupRows() {
+		return cp.streamGroupedEntriesToSink(ctx, totalGroups, tupleCols, fillBorrowed, materializeOwned, maxMem, stats)
+	}
 	if cp.plan.Distinct || cp.plan.Limit <= 0 {
 		tuples := make([][]Value, totalGroups)
 		for i := 0; i < totalGroups; i++ {
@@ -2928,7 +2931,7 @@ func (cp *CompiledPlan) finalizeTypedDistinctGroups(
 
 			if len(h) < keep {
 				owned := make([]Value, len(cp.orderBy))
-				entryBytes := int64(len(owned)) * valueElemSize
+				var entryBytes int64
 				for oi := range owned {
 					owned[oi] = CloneValueOwned(keyScratch[oi])
 					entryBytes += ValueApproxBytes(owned[oi])

@@ -12,3 +12,7 @@ var tryEvalStreamingOuterGroupByHook func(
 	zeroRowMode bool,
 	rnHint *rowNumberTopKHint,
 ) (*memTable, bool, error)
+
+func init() {
+	tryEvalStreamingOuterGroupByHook = tryEvalStreamingOuterGroupBy
+}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"math/big"
@@ -15343,6 +15344,9 @@ type radixPhase2Collector struct {
 	waiterHeldGen       uint64
 	activePhase2Workers atomic.Int32
 	mu                  sync.Mutex
+	useSink             bool
+	sinkRows            atomic.Int64
+	sinkErr             error
 	topKHeap            []radixTopKItem
 	topKMem             int64
 	topKHeapCapMem      int64
@@ -21177,6 +21181,66 @@ func (c *radixPhase2Collector) harvestTableWithRelease(
 		return nil
 
 	default: // radixOutAll
+		if c.useSink {
+			for i := 0; i < scanEnd; i++ {
+				if i&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				if useFlatI64 && i < flatLen && flat[i].count == 0 {
+					continue
+				}
+				if cp.havingExpr != nil {
+					if err := tbl.fillTuple(i, tupScratch, false, &scratch.RowArena); err != nil {
+						scratch.RowArena.Reset()
+						return err
+					}
+					ok, err := cp.havingExpr.EvalBool(tupScratch, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+					scratch.RowArena.Reset()
+					if err != nil {
+						return err
+					}
+					if !ok {
+						continue
+					}
+				}
+				vals := make([]Value, numCols)
+				if err := tbl.fillTuple(i, vals, true, &scratch.RowArena); err != nil {
+					scratch.RowArena.Reset()
+					return err
+				}
+				scratch.RowArena.Reset()
+				outVals := vals
+				if len(cp.postProject) > 0 {
+					outVals = make([]Value, len(cp.postProject))
+					for pi, pp := range cp.postProject {
+						v, err := pp.expr.Eval(vals, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+						scratch.RowArena.Reset()
+						if err != nil {
+							return err
+						}
+						outVals[pi] = CloneValueOwned(v)
+					}
+				}
+				c.mu.Lock()
+				if c.sinkErr != nil {
+					err := c.sinkErr
+					c.mu.Unlock()
+					return err
+				}
+				c.sinkRows.Add(1)
+				err := cp.opts.GroupRowSink(Row{Columns: cp.outputCols, Values: outVals})
+				if err != nil {
+					c.sinkErr = err
+				}
+				c.mu.Unlock()
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		var (
 			local         [][]Value
 			localMem      int64
@@ -31511,6 +31575,7 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 		maxMem:        collectorMaxMem,
 		store:         store,
 		pinnedDictMem: pinnedDictMem,
+		useSink:       cp.canStreamGroupRowsNoDistinct() && mode == radixOutAll,
 	}
 	store.readBudget = collector
 	collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
@@ -32534,6 +32599,9 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 	}
 
 	if isSampled && collector.foundGroups.Load() < int64(keep) {
+		if delivered := collector.sinkRows.Load(); delivered > 0 {
+			return nil, true, false, fmt.Errorf("query: cannot retry sampled radix pass after GroupRowSink delivery (%d rows)", delivered)
+		}
 		// Sampled partitions yielded fewer than offset+limit groups: fall back
 		// cleanly to a full scan over all numParts partitions.
 		return nil, true, false, nil
@@ -32605,6 +32673,9 @@ func (cp *CompiledPlan) execRadixGroupByPassWithOpts(
 		return rows, true, true, err
 
 	default: // radixOutAll
+		if collector.useSink {
+			return nil, true, true, nil
+		}
 		sort.Slice(collector.partRows, func(i, j int) bool {
 			return collector.partRows[i].partSeq < collector.partRows[j].partSeq
 		})

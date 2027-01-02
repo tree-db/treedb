@@ -1,0 +1,482 @@
+package sql
+
+import (
+	"context"
+	stdsql "database/sql"
+	"errors"
+	"fmt"
+	"math"
+	"reflect"
+	"strings"
+	"testing"
+
+	"treedb.dev/collections"
+	"treedb.dev/query"
+)
+
+func setupStreamOuterHitsDB(t *testing.T, rowCount int) (*collections.CollectionManager, *stdsql.DB, func()) {
+	t.Helper()
+	mgr, db, cleanup := cb1b4OpenTestDB(t)
+	cb1b4ExecMust(t, db, `CREATE TABLE hits (
+		CounterID INT NOT NULL,
+		UserID INT NOT NULL,
+		FUniqID INT NOT NULL,
+		ClientIP INT NOT NULL,
+		URL TEXT NOT NULL,
+		SearchPhrase TEXT NOT NULL,
+		AdvEngineID INT NOT NULL
+	) ENGINE = column`)
+	cb1b4ExecMust(t, db, `CREATE TABLE hits_empty (
+		CounterID INT NOT NULL,
+		UserID INT NOT NULL,
+		FUniqID INT NOT NULL,
+		ClientIP INT NOT NULL,
+		URL TEXT NOT NULL,
+		SearchPhrase TEXT NOT NULL,
+		AdvEngineID INT NOT NULL
+	) ENGINE = column`)
+
+	if rowCount > 0 {
+		col, err := mgr.OpenCollection("hits")
+		if err != nil {
+			cleanup()
+			t.Fatalf("open hits: %v", err)
+		}
+		const batchSize = 1000
+		for base := 0; base < rowCount; base += batchSize {
+			end := min(base+batchSize, rowCount)
+			ids := make([][]byte, 0, end-base)
+			docs := make([][]byte, 0, end-base)
+			for i := base; i < end; i++ {
+				// High cardinality UserID / FUniqID (~rowCount distinct groups) so
+				// materializing inner memTable exceeds a tight 2 MiB budget.
+				counterID := i % 1500
+				userID := 100000 + i
+				funiqID := 500000 + i
+				clientIP := (i * 37) % 13
+				url := fmt.Sprintf("https://site.test/p/%d", i%19)
+				phrase := ""
+				if i%4 == 0 {
+					phrase = fmt.Sprintf("term_%d", i%7)
+				}
+				adv := i % 3
+				ids = append(ids, []byte(fmt.Sprintf("h_%07d", i)))
+				docs = append(docs, []byte(fmt.Sprintf(`{"CounterID":%d,"UserID":%d,"FUniqID":%d,"ClientIP":%d,"URL":%q,"SearchPhrase":%q,"AdvEngineID":%d}`,
+					counterID, userID, funiqID, clientIP, url, phrase, adv)))
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				cleanup()
+				t.Fatalf("InsertBatch: %v", err)
+			}
+		}
+		if err := col.Flush(); err != nil {
+			cleanup()
+			t.Fatalf("Flush: %v", err)
+		}
+	}
+	return mgr, db, cleanup
+}
+
+func assertSQLRowsEqual(t *testing.T, label string, got, want [][]any) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: row count mismatch: got %d, want %d\n got=%v\nwant=%v", label, len(got), len(want), got, want)
+	}
+	for i := range got {
+		if len(got[i]) != len(want[i]) {
+			t.Fatalf("%s: row %d col count mismatch: got %d, want %d", label, i, len(got[i]), len(want[i]))
+		}
+		for j := range got[i] {
+			gv, wv := got[i][j], want[i][j]
+			if gf, gok := gv.(float64); gok {
+				if wf, wok := wv.(float64); wok {
+					if math.Abs(gf-wf) <= 1e-9*math.Max(1, math.Abs(wf)) {
+						continue
+					}
+				}
+			}
+			if !reflect.DeepEqual(gv, wv) {
+				t.Fatalf("%s: row %d col %d mismatch:\n got=%#v\nwant=%#v", label, i, j, gv, wv)
+			}
+		}
+	}
+}
+
+func memTableToAnyRows(tbl *memTable) [][]any {
+	out := make([][]any, len(tbl.rows))
+	for i, r := range tbl.rows {
+		row := make([]any, len(r))
+		for j, v := range r {
+			switch v.Kind {
+			case query.KindMissing, query.KindNull:
+				row[j] = nil
+			case query.KindInt64:
+				row[j] = v.I64
+			case query.KindUint64:
+				row[j] = int64(v.U64)
+			case query.KindFloat64:
+				row[j] = v.F64
+			case query.KindBool:
+				row[j] = v.Bool
+			case query.KindString, query.KindBytes:
+				row[j] = v.AsString()
+			default:
+				row[j] = v
+			}
+		}
+		out[i] = row
+	}
+	return out
+}
+
+func parseSelectStmtForTest(t *testing.T, mgr *collections.CollectionManager, sqlText string) *SelectStmt {
+	t.Helper()
+	stmt, err := Parse(sqlText)
+	if err != nil {
+		t.Fatalf("Parse(%q): %v", sqlText, err)
+	}
+	sel, ok := stmt.(*SelectStmt)
+	if !ok {
+		t.Fatalf("expected *SelectStmt, got %T", stmt)
+	}
+	resolved, err := resolveSelectWithSearchPath(context.Background(), mgr, nil, sel)
+	if err != nil {
+		t.Fatalf("resolveSelectWithSearchPath(%q): %v", sqlText, err)
+	}
+	return resolved
+}
+
+func runHookDirectly(t *testing.T, mgr *collections.CollectionManager, sqlText string, maxMem int64) (*memTable, bool, error) {
+	t.Helper()
+	sel := parseSelectStmtForTest(t, mgr, sqlText)
+	opts := query.QueryOptions{
+		MaxMemoryBytes: maxMem,
+		NullSemantics:  query.NullSemanticsSQL,
+	}
+	ec := &extendedExecCtx{
+		ctx:    context.Background(),
+		mgr:    mgr,
+		opts:   opts,
+		budget: newMemBudget(opts),
+		ctes:   make(map[string]*memTable),
+	}
+	return tryEvalStreamingOuterGroupBy(ec, sel, nil, false, nil)
+}
+
+func runWithoutHook(t *testing.T, mgr *collections.CollectionManager, sqlText string, maxMem int64) (*memTable, error) {
+	t.Helper()
+	prev := tryEvalStreamingOuterGroupByHook
+	tryEvalStreamingOuterGroupByHook = nil
+	defer func() { tryEvalStreamingOuterGroupByHook = prev }()
+
+	sel := parseSelectStmtForTest(t, mgr, sqlText)
+	opts := query.QueryOptions{
+		MaxMemoryBytes: maxMem,
+		NullSemantics:  query.NullSemanticsSQL,
+	}
+	ec := &extendedExecCtx{
+		ctx:    context.Background(),
+		mgr:    mgr,
+		opts:   opts,
+		budget: newMemBudget(opts),
+		ctes:   make(map[string]*memTable),
+	}
+	return ec.evalSelect(sel, nil)
+}
+
+func TestStreamOuterGroupBy_Q015_Q039_Q086_Q095_Q099_BoundedMemParity(t *testing.T) {
+	// 18,000 rows with 18,000 unique UserIDs/FUniqIDs exceeds a 2 MiB budget when
+	// materializing inner memTable ([][]query.Value), proving streaming is required.
+	mgr, db, cleanup := setupStreamOuterHitsDB(t, 18000)
+	defer cleanup()
+
+	const tightMem = int64(2 << 20)
+	const largeMem = int64(64 << 20)
+
+	tightDB := OpenDB(mgr, WithMaxMemoryBytes(tightMem))
+	defer tightDB.Close()
+
+	// Note: q015 is tested directly through tryEvalStreamingOuterGroupBy until
+	// the 6-line hook move above `if stmt.setOp != nil` lands in sql/subquery.go
+	// (Option B). q039, q086, q095, and q099 run end-to-end through stdsql.DB.
+	q015 := func(tbl string) string {
+		return fmt.Sprintf(`
+			WITH per_user AS (
+				SELECT UserID, COUNT(*) AS cnt, COUNT(DISTINCT ClientIP) AS ips
+				FROM %s
+				GROUP BY UserID
+			),
+			buckets AS (
+				SELECT CASE
+					WHEN ips <= 1 THEN 1
+					WHEN ips <= 3 THEN 2
+					ELSE 3
+				END AS bucket_id, ips
+				FROM per_user
+			)
+			SELECT bucket_id, COUNT(*) AS users, MAX(ips) AS max_ips
+			FROM buckets
+			GROUP BY bucket_id
+			UNION ALL
+			SELECT 99, COUNT(*) AS users, MAX(ips) AS max_ips
+			FROM buckets
+			ORDER BY bucket_id
+		`, tbl)
+	}
+	q039 := func(tbl string) string {
+		return fmt.Sprintf(`
+			WITH uv AS (
+				SELECT CounterID, UserID, COUNT(*) AS views
+				FROM %s
+				GROUP BY CounterID, UserID
+			),
+			c AS (
+				SELECT CounterID, COUNT(*) AS users, SUM(views) AS total_views
+				FROM uv
+				GROUP BY CounterID
+				HAVING COUNT(*) >= 1
+			)
+			SELECT CASE
+				WHEN users <= 5 THEN 1
+				WHEN users <= 12 THEN 2
+				ELSE 3
+			END AS depth_class,
+			COUNT(*) AS sites,
+			SUM(total_views) AS all_views
+			FROM c
+			GROUP BY depth_class
+			ORDER BY depth_class
+		`, tbl)
+	}
+	q086 := func(tbl string) string {
+		return fmt.Sprintf(`
+			WITH drift_values AS (
+				SELECT UserID, COUNT(*) AS hits_cnt, MAX(ClientIP) - MIN(ClientIP) AS ip_drift
+				FROM %s
+				WHERE AdvEngineID >= 0
+				GROUP BY UserID
+			)
+			SELECT CASE WHEN ip_drift = 0 THEN 0 ELSE 1 END AS drifted,
+			       COUNT(*) AS users,
+			       SUM(hits_cnt) AS total_hits
+			FROM drift_values
+			GROUP BY drifted
+			ORDER BY drifted
+		`, tbl)
+	}
+	q095 := func(tbl string) string {
+		return fmt.Sprintf(`
+			WITH per_funiq AS (
+				SELECT FUniqID, COUNT(DISTINCT URL) AS urls, COUNT(DISTINCT ClientIP) AS ips
+				FROM %s
+				GROUP BY FUniqID
+			)
+			SELECT CASE WHEN urls <= 1 THEN 'one' ELSE 'many' END AS user_bucket,
+			       COUNT(*) AS users,
+			       SUM(ips) AS total_ips
+			FROM per_funiq
+			GROUP BY user_bucket
+			ORDER BY user_bucket
+		`, tbl)
+	}
+	q099 := func(tbl string) string {
+		return fmt.Sprintf(`
+			SELECT CASE
+				WHEN ips <= 1 THEN 1
+				WHEN ips <= 2 THEN 2
+				ELSE 3
+			END AS ip_bucket,
+			COUNT(*) AS users,
+			SUM(cnt) AS total_hits
+			FROM (
+				SELECT UserID, COUNT(*) AS cnt, COUNT(DISTINCT ClientIP) AS ips
+				FROM %s
+				GROUP BY UserID
+			) u
+			GROUP BY ip_bucket
+			ORDER BY ip_bucket
+		`, tbl)
+	}
+
+	// q015: populated + empty table parity via direct hook call.
+	t.Run("q015_dual_branch_union_all", func(t *testing.T) {
+		sqlText := q015("hits")
+		if _, err := runWithoutHook(t, mgr, sqlText, tightMem); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected unstreamed q015 under 2 MiB to fail with ErrMemoryLimitExceeded, got %v", err)
+		}
+		refTbl, err := runWithoutHook(t, mgr, sqlText, largeMem)
+		if err != nil {
+			t.Fatalf("reference q015 failed: %v", err)
+		}
+		beforeHits := streamOuterGroupByHits.Load()
+		gotTbl, handled, err := runHookDirectly(t, mgr, sqlText, tightMem)
+		if err != nil || !handled {
+			t.Fatalf("streaming q015 handled=%v err=%v", handled, err)
+		}
+		if streamOuterGroupByHits.Load() <= beforeHits {
+			t.Fatalf("expected streamOuterGroupByHits to increment for q015")
+		}
+		assertSQLRowsEqual(t, "q015_populated", memTableToAnyRows(gotTbl), memTableToAnyRows(refTbl))
+
+		// 0-row empty table: branch 1 emits 0 rows, branch 2 emits [99, 0, NULL].
+		emptySQL := q015("hits_empty")
+		refEmpty, err := runWithoutHook(t, mgr, emptySQL, largeMem)
+		if err != nil {
+			t.Fatalf("reference empty q015 failed: %v", err)
+		}
+		gotEmpty, handled, err := runHookDirectly(t, mgr, emptySQL, tightMem)
+		if err != nil || !handled {
+			t.Fatalf("streaming empty q015 handled=%v err=%v", handled, err)
+		}
+		assertSQLRowsEqual(t, "q015_empty", memTableToAnyRows(gotEmpty), memTableToAnyRows(refEmpty))
+		wantEmpty := [][]any{{int64(99), int64(0), nil}}
+		assertSQLRowsEqual(t, "q015_empty_exact", memTableToAnyRows(gotEmpty), wantEmpty)
+	})
+
+	// End-to-end SQL tests for q039, q086, q095, q099.
+	cases := []struct {
+		name  string
+		build func(string) string
+	}{
+		{"q039_3stage_uv_c_depth_class", q039},
+		{"q086_drift_values", q086},
+		{"q095_multi_count_distinct_funiqid", q095},
+		{"q099_userid_ip_bucket", q099},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sqlText := tc.build("hits")
+			// Confirm unstreamed materialization blows the 2 MiB budget.
+			if _, err := runWithoutHook(t, mgr, sqlText, tightMem); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+				t.Fatalf("%s: expected unstreamed execution under 2 MiB to fail with ErrMemoryLimitExceeded, got %v", tc.name, err)
+			}
+			refTbl, err := runWithoutHook(t, mgr, sqlText, largeMem)
+			if err != nil {
+				t.Fatalf("%s: reference failed: %v", tc.name, err)
+			}
+			beforeHits := streamOuterGroupByHits.Load()
+			got := cb1b4QueryRows(t, tightDB, sqlText)
+			if streamOuterGroupByHits.Load() <= beforeHits {
+				t.Fatalf("%s: expected streamOuterGroupByHits to increment", tc.name)
+			}
+			assertSQLRowsEqual(t, tc.name, got, memTableToAnyRows(refTbl))
+
+			// Empty table parity.
+			emptySQL := tc.build("hits_empty")
+			refEmpty, err := runWithoutHook(t, mgr, emptySQL, largeMem)
+			if err != nil {
+				t.Fatalf("%s empty reference failed: %v", tc.name, err)
+			}
+			gotEmpty := cb1b4QueryRows(t, tightDB, emptySQL)
+			assertSQLRowsEqual(t, tc.name+"_empty", gotEmpty, memTableToAnyRows(refEmpty))
+		})
+	}
+
+	// Verify Stage 2 queryspill.Store spillover specifically when c exceeds budget.
+	t.Run("q039_stage2_queryspill_under_tight_budget", func(t *testing.T) {
+		sqlText := q039("hits")
+		refTbl, err := runWithoutHook(t, mgr, sqlText, largeMem)
+		if err != nil {
+			t.Fatalf("q039 reference failed: %v", err)
+		}
+		beforeSpills := streamOuterStage2SpillEvents.Load()
+		beforeChunks := streamOuterStage2SpillChunks.Load()
+		// 1500 CounterIDs * ~180B/entry ≈ 270 KiB > stage2Budget (128 KiB / 2 = 64 KiB).
+		gotTbl, handled, err := runHookDirectly(t, mgr, sqlText, 128<<10)
+		if err != nil || !handled {
+			t.Fatalf("q039 tight stage2 handled=%v err=%v", handled, err)
+		}
+		if streamOuterStage2SpillEvents.Load() <= beforeSpills || streamOuterStage2SpillChunks.Load() <= beforeChunks {
+			t.Fatalf("expected Stage 2 queryspill spillover: events delta=%d chunks delta=%d",
+				streamOuterStage2SpillEvents.Load()-beforeSpills,
+				streamOuterStage2SpillChunks.Load()-beforeChunks)
+		}
+		assertSQLRowsEqual(t, "q039_spilled", memTableToAnyRows(gotTbl), memTableToAnyRows(refTbl))
+	})
+
+	// Suppress unused db variable cleanly if needed; also check simple sanity via db.
+	_ = db
+}
+
+func TestStreamOuterGroupBy_DeclinesAndSemantics(t *testing.T) {
+	mgr, db, cleanup := setupStreamOuterHitsDB(t, 200)
+	defer cleanup()
+
+	baseSQL := `
+		WITH u AS (
+			SELECT UserID, COUNT(*) AS cnt
+			FROM hits
+			GROUP BY UserID
+			HAVING COUNT(*) >= 1
+		)
+		SELECT CAST(cnt AS INT) AS c, COUNT(*) AS users
+		FROM u
+		GROUP BY CAST(cnt AS INT)
+		ORDER BY c DESC
+		LIMIT 5 OFFSET 0
+	`
+
+	t.Run("having_cast_orderby_limit_offset_parity", func(t *testing.T) {
+		refTbl, err := runWithoutHook(t, mgr, baseSQL, 16<<20)
+		if err != nil {
+			t.Fatalf("ref failed: %v", err)
+		}
+		got := cb1b4QueryRows(t, db, baseSQL)
+		assertSQLRowsEqual(t, "having_cast", got, memTableToAnyRows(refTbl))
+	})
+
+	t.Run("declines_rnHint_zeroRow_volatile_and_maxResultBytes", func(t *testing.T) {
+		sel := parseSelectStmtForTest(t, mgr, baseSQL)
+		opts := query.QueryOptions{MaxMemoryBytes: 16 << 20, NullSemantics: query.NullSemanticsSQL}
+		ec := &extendedExecCtx{
+			ctx:    context.Background(),
+			mgr:    mgr,
+			opts:   opts,
+			budget: newMemBudget(opts),
+			ctes:   make(map[string]*memTable),
+		}
+
+		if _, handled, err := tryEvalStreamingOuterGroupBy(ec, sel, nil, true, nil); err != nil || handled {
+			t.Fatalf("zeroRowMode should decline: handled=%v err=%v", handled, err)
+		}
+		if _, handled, err := tryEvalStreamingOuterGroupBy(ec, sel, nil, false, &rowNumberTopKHint{}); err != nil || handled {
+			t.Fatalf("rnHint != nil should decline: handled=%v err=%v", handled, err)
+		}
+		volSel := parseSelectStmtForTest(t, mgr, `
+			WITH u AS (SELECT UserID, COUNT(*) AS cnt FROM hits GROUP BY UserID)
+			SELECT RANDOM() AS r, COUNT(*) FROM u GROUP BY RANDOM()
+		`)
+		if _, handled, err := tryEvalStreamingOuterGroupBy(ec, volSel, nil, false, nil); err != nil || handled {
+			t.Fatalf("volatile RANDOM() should decline: handled=%v err=%v", handled, err)
+		}
+		resOpts := query.QueryOptions{MaxMemoryBytes: 16 << 20, MaxResultBytes: 1024, NullSemantics: query.NullSemanticsSQL}
+		resEC := &extendedExecCtx{
+			ctx:    context.Background(),
+			mgr:    mgr,
+			opts:   resOpts,
+			budget: newMemBudget(resOpts),
+			ctes:   make(map[string]*memTable),
+		}
+		if _, handled, err := tryEvalStreamingOuterGroupBy(resEC, sel, nil, false, nil); err != nil || handled {
+			t.Fatalf("MaxResultBytes > 0 should decline: handled=%v err=%v", handled, err)
+		}
+	})
+
+	t.Run("propagates_canceled_context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		sel := parseSelectStmtForTest(t, mgr, baseSQL)
+		opts := query.QueryOptions{MaxMemoryBytes: 16 << 20, NullSemantics: query.NullSemanticsSQL}
+		ec := &extendedExecCtx{
+			ctx:    ctx,
+			mgr:    mgr,
+			opts:   opts,
+			budget: newMemBudget(opts),
+			ctes:   make(map[string]*memTable),
+		}
+		_, _, err := tryEvalStreamingOuterGroupBy(ec, sel, nil, false, nil)
+		if !errors.Is(err, context.Canceled) && (err == nil || !strings.Contains(err.Error(), "context canceled")) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+}

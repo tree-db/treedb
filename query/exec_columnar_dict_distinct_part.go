@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"math/bits"
 	"runtime"
@@ -5315,10 +5316,45 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	// =========================================================================
 	// Phase 2: Lock-Free Parallel L2-Resident Per-Partition Aggregation + Top-K
 	// =========================================================================
+	useSink := cp.canStreamGroupRowsNoDistinct()
+	var (
+		sinkMu   sync.Mutex
+		sinkRows atomic.Int64
+		sinkErr  error
+	)
+	emitToSink := func(tup []Value, rowArena *ByteArena) error {
+		var vals []Value
+		if len(cp.postProject) > 0 {
+			vals = make([]Value, len(cp.postProject))
+			for pi, pp := range cp.postProject {
+				v, err := pp.expr.Eval(tup, RowMeta{}, rowArena, cp.opts.NullSemantics)
+				rowArena.Reset()
+				if err != nil {
+					return err
+				}
+				vals[pi] = CloneValueOwned(v)
+			}
+		} else {
+			vals = tup
+		}
+		sinkMu.Lock()
+		if sinkErr != nil {
+			err := sinkErr
+			sinkMu.Unlock()
+			return err
+		}
+		sinkRows.Add(1)
+		err := cp.opts.GroupRowSink(Row{Columns: cp.outputCols, Values: vals})
+		if err != nil {
+			sinkErr = err
+		}
+		sinkMu.Unlock()
+		return err
+	}
 	useTopK := false
 	useUnorderedLimit := false
 	keep := 0
-	if cp.plan.Limit > 0 && !cp.plan.Distinct {
+	if !useSink && cp.plan.Limit > 0 && !cp.plan.Distinct {
 		off := cp.plan.Offset
 		if off < 0 {
 			off = 0
@@ -5825,6 +5861,13 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 					break
 				}
 				ownedTup := cloneTupleOwned(tupScratch)
+				if useSink {
+					if err := emitToSink(ownedTup, &rowArena); err != nil {
+						setPhase2Err(err)
+						return false, false, false
+					}
+					continue
+				}
 				if maxMem > 0 {
 					entryBytes := tupleOwnedApproxBytes(ownedTup)
 					if !reserveHarvestMem(entryBytes) {
@@ -6628,6 +6671,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		return nil, true, phase2Err
 	}
 	if phase2Fallback.Load() {
+		if delivered := sinkRows.Load(); delivered > 0 {
+			return nil, true, fmt.Errorf("query: cannot fall back after GroupRowSink delivery (%d rows)", delivered)
+		}
 		return nil, false, nil
 	}
 
@@ -6667,7 +6713,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	notifyColumnarPreFilterStatsHook(scanStats)
 	stats.GroupsCreated = totalGroups.Load()
 	stats.MemoryBytesUsed = peakMem.Load()
-	if len(combined) == 0 {
+	if useSink || len(combined) == 0 {
 		return nil, true, nil
 	}
 	rows, err := cp.finalizeGroupedTuples(ctx, combined, stats)
@@ -8863,6 +8909,68 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 		}
 	}
 	tupleCols := 1 + len(cp.groupAggs)
+	exactIntSumStr := cp.opts.ExactIntSumString
+	if cp.canStreamGroupRowsNoDistinct() {
+		scratch := AcquireExecutorScratch(maxMem)
+		defer scratch.Release()
+		for gi := 0; gi < emitGroups; gi++ {
+			if gi&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, true, err
+				}
+			}
+			tup := make([]Value, tupleCols)
+			kb, isNull := globalGroups.keyBytes(gi)
+			if isNull {
+				tup[0] = NullValue()
+			} else {
+				tup[0] = StringBytesValue(bytes.Clone(kb))
+			}
+			if numSib > 0 {
+				base := gi * numSib
+				for si, sp := range p.siblingAggs {
+					tup[1+sp.aggIdx] = finalizeTypedAggValue(
+						&globalGroups.aggs[base+si],
+						sp.op,
+						lockedSibKinds[si],
+						globalGroups.aggStrArena,
+						sem,
+						exactIntSumStr,
+						false,
+					)
+				}
+			}
+			dc := Int64Value(globalDistinctCounts[gi].Load())
+			for _, ai := range p.distinctAggIdxs {
+				tup[1+ai] = dc
+			}
+			if cp.havingExpr != nil {
+				ok, err := cp.havingExpr.EvalBool(tup, RowMeta{}, &scratch.RowArena, sem)
+				scratch.RowArena.Reset()
+				if err != nil {
+					return nil, true, err
+				}
+				if !ok {
+					continue
+				}
+			}
+			if err := cp.emitSingleGroupRowToSink(tup, &scratch.RowArena); err != nil {
+				return nil, true, err
+			}
+		}
+		dictDistinctPartExecHits.Add(1)
+		dictDistinctStrPartExecHits.Add(1)
+		dictDistinctPartLastNumParts.Store(int64(numParts))
+		dictDistinctPartLastInitWorkers.Store(initWorkers)
+		stats.RowsExamined = totalScanned
+		stats.PrimaryDocsRead = 0
+		stats.FullDocsMaterialized = 0
+		recordColumnarScanStats(stats, scanStats)
+		notifyColumnarPreFilterStatsHook(scanStats)
+		stats.GroupsCreated = int64(numGlobalGroups)
+		stats.MemoryBytesUsed = peakMem.Load()
+		return nil, true, nil
+	}
 	estTupleBytes := int64(emitGroups) * (24 + int64(tupleCols)*int64(unsafe.Sizeof(Value{})))
 	for gi := 0; gi < emitGroups; gi++ {
 		if kb, isNull := globalGroups.keyBytes(gi); !isNull {
@@ -8875,7 +8983,6 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinctString(
 	defer curMem.Add(-estTupleBytes)
 
 	tuples := make([][]Value, emitGroups)
-	exactIntSumStr := cp.opts.ExactIntSumString
 	for gi := 0; gi < emitGroups; gi++ {
 		tup := make([]Value, tupleCols)
 		kb, isNull := globalGroups.keyBytes(gi)

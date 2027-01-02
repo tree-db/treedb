@@ -4268,7 +4268,7 @@ func (c *connHandler) lookupSessionParam(param string) (string, bool) {
 		if granted := c.admittedQueryMaxMem.Load(); granted > 0 {
 			if v, ok := c.session[param]; ok && !strings.EqualFold(strings.TrimSpace(v), "default") {
 				if parsed, pErr := parseSessionMemoryBytes(v); pErr == nil && parsed > 0 && parsed <= granted {
-					return v, true
+					return strconv.FormatInt(parsed, 10), true
 				}
 			}
 			return strconv.FormatInt(granted, 10), true
@@ -4284,42 +4284,34 @@ func (c *connHandler) lookupSessionParam(param string) (string, bool) {
 
 func parseSessionMemoryBytes(raw string) (int64, error) {
 	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && ((s[0] == '\'' && s[len(s)-1] == '\'') || (s[0] == '"' && s[len(s)-1] == '"')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
 	if s == "" {
 		return 0, strconv.ErrSyntax
 	}
-	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return n, nil
-	}
-	// Match SQL setting syntax with binary/decimal byte suffixes.
+	// Match sql.parseMemoryBytesValue exactly (binary multipliers for KB/MB/GB).
 	upper := strings.ToUpper(s)
-	var (
-		numStr string
-		mult   int64
-	)
+	mult := int64(1)
+	numStr := upper
 	switch {
-	case strings.HasSuffix(upper, "TIB"):
-		numStr, mult = strings.TrimSpace(s[:len(s)-3]), 1<<40
 	case strings.HasSuffix(upper, "GIB"):
-		numStr, mult = strings.TrimSpace(s[:len(s)-3]), 1<<30
-	case strings.HasSuffix(upper, "MIB"):
-		numStr, mult = strings.TrimSpace(s[:len(s)-3]), 1<<20
-	case strings.HasSuffix(upper, "KIB"):
-		numStr, mult = strings.TrimSpace(s[:len(s)-3]), 1<<10
-	case strings.HasSuffix(upper, "TB"):
-		numStr, mult = strings.TrimSpace(s[:len(s)-2]), 1_000_000_000_000
+		numStr, mult = strings.TrimSpace(upper[:len(upper)-3]), 1<<30
 	case strings.HasSuffix(upper, "GB"):
-		numStr, mult = strings.TrimSpace(s[:len(s)-2]), 1_000_000_000
+		numStr, mult = strings.TrimSpace(upper[:len(upper)-2]), 1<<30
+	case strings.HasSuffix(upper, "MIB"):
+		numStr, mult = strings.TrimSpace(upper[:len(upper)-3]), 1<<20
 	case strings.HasSuffix(upper, "MB"):
-		numStr, mult = strings.TrimSpace(s[:len(s)-2]), 1_000_000
+		numStr, mult = strings.TrimSpace(upper[:len(upper)-2]), 1<<20
+	case strings.HasSuffix(upper, "KIB"):
+		numStr, mult = strings.TrimSpace(upper[:len(upper)-3]), 1<<10
 	case strings.HasSuffix(upper, "KB"):
-		numStr, mult = strings.TrimSpace(s[:len(s)-2]), 1_000
-	case strings.HasSuffix(upper, "B"):
-		numStr, mult = strings.TrimSpace(s[:len(s)-1]), 1
-	default:
-		return 0, strconv.ErrSyntax
+		numStr, mult = strings.TrimSpace(upper[:len(upper)-2]), 1<<10
+	case strings.HasSuffix(upper, "B") && len(upper) > 1:
+		numStr, mult = strings.TrimSpace(upper[:len(upper)-1]), 1
 	}
 	n, err := strconv.ParseInt(numStr, 10, 64)
-	if err != nil || n < 0 {
+	if err != nil || n <= 0 {
 		return 0, strconv.ErrSyntax
 	}
 	if mult > 1 && n > math.MaxInt64/mult {

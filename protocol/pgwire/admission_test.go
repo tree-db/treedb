@@ -2225,11 +2225,15 @@ func TestPGWire_ProcessSharedQueryBudget_ScalesUnder4ParallelWorkers(t *testing.
 		t.Fatalf("expected non-starved staggered worker budgets >= 2 GiB, got b2=%d b3=%d b4=%d", b2, b3, b4)
 	}
 
-	// Explicit session SET max_memory_bytes below grant takes precedence;
+	// Explicit session SET max_memory_bytes below grant takes precedence and uses binary units matching SQL;
 	// explicit session SET above grant cannot exceed the admitted reservation.
-	c1.session["max_memory_bytes"] = "1048576"
+	c1.session["max_memory_bytes"] = "1 MB"
 	if v, ok := c1.lookupSessionParam("max_memory_bytes"); !ok || v != "1048576" {
-		t.Fatalf("explicit session override below grant got (%q, %v), want (\"1048576\", true)", v, ok)
+		t.Fatalf("explicit session override 1 MB got (%q, %v), want (\"1048576\", true)", v, ok)
+	}
+	c1.session["max_memory_bytes"] = "1GB"
+	if v, ok := c1.lookupSessionParam("max_memory_bytes"); !ok || v != strconv.FormatInt(1<<30, 10) {
+		t.Fatalf("explicit session override 1GB got (%q, %v), want (%d, true)", v, ok, 1<<30)
 	}
 	c1.session["max_memory_bytes"] = strconv.FormatInt(baseMaxMem*2, 10)
 	if v, ok := c1.lookupSessionParam("max_memory_bytes"); !ok || v != strconv.FormatInt(baseMaxMem, 10) {

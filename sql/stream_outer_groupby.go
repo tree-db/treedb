@@ -8,6 +8,8 @@ import (
 	"math"
 	"math/big"
 	"reflect"
+	"sort"
+	"strings"
 	"sync/atomic"
 	"unsafe"
 
@@ -99,19 +101,22 @@ type streamGroupStageSpec struct {
 }
 
 type streamOuterPlan struct {
-	innerStmt      *SelectStmt
-	innerCTERename []string
-	preProj        []streamProjStage
-	stage2         *streamGroupStageSpec
-	postProj       []streamProjStage
-	branches       []*streamGroupStageSpec
-	isSetOp        bool
-	setOpOrderBy   []OrderByItem
-	setOpLimit     Expr
-	setOpOffset    Expr
-	setOpHasLimit  bool
-	setOpLimitVal  int
-	setOpOffsetVal int
+	innerStmt       *SelectStmt
+	innerCTERename  []string
+	preProj         []streamProjStage
+	stage2          *streamGroupStageSpec
+	postProj        []streamProjStage
+	branches        []*streamGroupStageSpec
+	isSetOp         bool
+	setOpWrapSelect []SelectItem
+	setOpWrapAlias  string
+	setOpInnerStmt  *SelectStmt
+	setOpOrderBy    []OrderByItem
+	setOpLimit      Expr
+	setOpOffset     Expr
+	setOpHasLimit   bool
+	setOpLimitVal   int
+	setOpOffsetVal  int
 }
 
 // tryEvalStreamingOuterGroupBy matches single-consumer derived tables and CTE
@@ -219,9 +224,7 @@ func tryEvalStreamingOuterGroupBy(
 			return err
 		}
 		sinkRows.Add(1)
-		row := make([]query.Value, len(r.Values))
-		copy(row, r.Values)
-		if err := feedFn(row); err != nil {
+		if err := feedFn(r.Values); err != nil {
 			sinkErr = err
 			return err
 		}
@@ -302,23 +305,70 @@ func tryEvalStreamingOuterGroupBy(
 		branchCompiled[i] = bc
 	}
 
+	// Build reusable per-stage row buffers (zero per-row slice allocations on GroupRowSink).
+	var extractBuf []query.Value
+	if len(cs.JoinExtracts) > 0 {
+		extractBuf = make([]query.Value, len(innerCols))
+	}
+	preProjBufs := make([][]query.Value, len(preProjCompiled))
+	for i := range preProjCompiled {
+		preProjBufs[i] = make([]query.Value, len(preProjCompiled[i].exprs))
+	}
+	postProjBufs := make([][]query.Value, len(postProjCompiled))
+	for i := range postProjCompiled {
+		postProjBufs[i] = make([]query.Value, len(postProjCompiled[i].exprs))
+	}
+
 	// Build outer branch accumulators (fan-out target for post-Stage2 rows).
-	outerAccs := make([]*streamGroupAccumulator, len(branchCompiled))
-	for i, bc := range branchCompiled {
-		outerAccs[i] = newStreamGroupAccumulator(bc, ec.budget, 0)
+	// When there is a single non-DISTINCT terminal branch under a memory budget
+	// and no Stage 2, back it with a queryspill.Store-backed streamStage2Aggregator
+	// so terminal CTE/query accumulators (e.g. q010 `p`) never overflow ec.budget.
+	var terminalSpill *streamStage2Aggregator
+	var terminalFinalize func() (*memTable, error)
+	var outerAccs []*streamGroupAccumulator
+	if stage2Compiled == nil && len(branchCompiled) == 1 && !branchCompiled[0].hasDistinct && !plan.isSetOp && ec.budget != nil && ec.budget.limit > 0 {
+		bc := branchCompiled[0]
+		var termBudget int64
+		rem := ec.budget.limit - ec.budget.used
+		if rem <= 0 {
+			return nil, true, query.ErrMemoryLimitExceeded
+		}
+		termBudget = ec.budget.limit / 2
+		if termBudget < 64<<10 && ec.budget.limit >= 64<<10 {
+			termBudget = 64 << 10
+		} else if termBudget == 0 {
+			termBudget = ec.budget.limit
+		}
+		if rem < termBudget {
+			termBudget = rem
+		}
+		var okT bool
+		terminalSpill, terminalFinalize, okT = newSpillableTerminalBranch(ec, bc, termBudget)
+		if okT {
+			defer terminalSpill.close()
+		}
+	}
+	if terminalSpill == nil {
+		outerAccs = make([]*streamGroupAccumulator, len(branchCompiled))
+		for i, bc := range branchCompiled {
+			outerAccs[i] = newStreamGroupAccumulator(bc, ec.budget, 0)
+		}
 	}
 
 	emitToOuter := func(row []query.Value) error {
 		cur := row
 		for i := range postProjCompiled {
-			next, keep, err := postProjCompiled[i].eval(cur)
+			keep, err := postProjCompiled[i].evalInto(postProjBufs[i], cur)
 			if err != nil {
 				return err
 			}
 			if !keep {
 				return nil
 			}
-			cur = next
+			cur = postProjBufs[i]
+		}
+		if terminalSpill != nil {
+			return terminalSpill.add(cur)
 		}
 		for _, acc := range outerAccs {
 			if err := acc.add(cur); err != nil {
@@ -358,9 +408,9 @@ func tryEvalStreamingOuterGroupBy(
 	feedFn = func(raw []query.Value) error {
 		row := raw
 		if len(cs.JoinExtracts) > 0 {
-			extracted := make([]query.Value, len(innerCols))
+			clear(extractBuf)
 			for _, je := range cs.JoinExtracts {
-				if je.OutColIdx >= len(extracted) {
+				if je.OutColIdx >= len(extractBuf) {
 					continue
 				}
 				var v query.Value
@@ -370,30 +420,32 @@ func tryEvalStreamingOuterGroupBy(
 				if je.Field != "" {
 					v = lookupObjectPath(v, je.Field)
 				}
-				extracted[je.OutColIdx] = v
+				extractBuf[je.OutColIdx] = v
 			}
-			row = extracted
+			row = extractBuf
 		} else if len(row) != len(innerCols) {
-			padded := make([]query.Value, len(innerCols))
-			for i := range padded {
+			if len(extractBuf) != len(innerCols) {
+				extractBuf = make([]query.Value, len(innerCols))
+			}
+			for i := range extractBuf {
 				if i < len(row) {
-					padded[i] = row[i]
+					extractBuf[i] = row[i]
 				} else {
-					padded[i] = query.NullValue()
+					extractBuf[i] = query.NullValue()
 				}
 			}
-			row = padded
+			row = extractBuf
 		}
 		cur := row
 		for i := range preProjCompiled {
-			next, keep, err := preProjCompiled[i].eval(cur)
+			keep, err := preProjCompiled[i].evalInto(preProjBufs[i], cur)
 			if err != nil {
 				return err
 			}
 			if !keep {
 				return nil
 			}
-			cur = next
+			cur = preProjBufs[i]
 		}
 		if stage2Spill != nil {
 			return stage2Spill.add(cur)
@@ -422,9 +474,7 @@ func tryEvalStreamingOuterGroupBy(
 				return nil, true, err
 			}
 			sinkRows.Add(1)
-			row := make([]query.Value, len(r.Values))
-			copy(row, r.Values)
-			if err := feedFn(row); err != nil {
+			if err := feedFn(r.Values); err != nil {
 				return nil, true, err
 			}
 		}
@@ -435,6 +485,18 @@ func tryEvalStreamingOuterGroupBy(
 		if err := stage2Spill.finish(); err != nil {
 			return nil, true, err
 		}
+	}
+
+	if terminalSpill != nil {
+		if err := terminalSpill.finish(); err != nil {
+			return nil, true, err
+		}
+		bt, err := terminalFinalize()
+		if err != nil {
+			return nil, true, err
+		}
+		streamOuterGroupByHits.Add(1)
+		return bt, true, nil
 	}
 
 	// Finalize outer branches via ec.evalSelect over tiny O(outer_groups) memTables.
@@ -455,6 +517,9 @@ func tryEvalStreamingOuterGroupBy(
 	// Combine UNION ALL branches, reconciling column metadata left-to-right to
 	// match evalValuesSetOp (JSONB, decoded JSON, scalar types, and PG arrays).
 	lhsTbl := branchTbls[0]
+	if plan.setOpInnerStmt != nil {
+		lhsTbl = normalizeDerivedMemTable(lhsTbl, plan.setOpInnerStmt)
+	}
 	combined := newMemTable(lhsTbl.columns)
 	combined.databaseName = lhsTbl.databaseName
 	combined.populateCols = lhsTbl.populateCols
@@ -548,7 +613,7 @@ func tryEvalStreamingOuterGroupBy(
 	}
 	combined.rows = rows
 
-	if len(plan.setOpOrderBy) == 0 && plan.setOpLimit == nil && plan.setOpOffset == nil {
+	if len(plan.setOpWrapSelect) == 0 && len(plan.setOpOrderBy) == 0 && plan.setOpLimit == nil && plan.setOpOffset == nil {
 		return combined, true, nil
 	}
 
@@ -564,9 +629,13 @@ func tryEvalStreamingOuterGroupBy(
 			delete(ec.ctes, streamOuterSetOpCTEName)
 		}
 	}()
+	wrapSelect := plan.setOpWrapSelect
+	if len(wrapSelect) == 0 {
+		wrapSelect = []SelectItem{{Star: true}}
+	}
 	finalTbl, err := ec.evalSelect(&SelectStmt{
-		Select:      []SelectItem{{Star: true}},
-		From:        TableRef{Name: streamOuterSetOpCTEName},
+		Select:      wrapSelect,
+		From:        TableRef{Name: streamOuterSetOpCTEName, Alias: plan.setOpWrapAlias},
 		OrderBy:     plan.setOpOrderBy,
 		Limit:       plan.setOpLimit,
 		Offset:      plan.setOpOffset,
@@ -611,13 +680,47 @@ func matchStreamOuterPlan(ec *extendedExecCtx, stmt *SelectStmt) (*streamOuterPl
 	}
 
 	// Identify terminal branches (1 for plain SELECT, >= 2 for UNION ALL).
+	// Also unwrap trivial outer SELECT cols FROM (branch1 UNION ALL branch2) t
+	// [ORDER BY ...] [LIMIT ...] [OFFSET ...] (e.g. q015).
 	var rawBranches []*SelectStmt
 	var plan streamOuterPlan
-	if stmt.setOp != nil {
-		if len(stmt.setOp.branches) == 0 {
+	setOpStmt := stmt
+	if stmt.setOp == nil && stmt.From.Subquery != nil && stmt.From.Subquery.setOp != nil {
+		innerSet := stmt.From.Subquery
+		if stmt.Join == nil && len(stmt.ExtraJoins) == 0 && stmt.Unnest == nil &&
+			stmt.From.TableFunc == nil && !stmt.From.Lateral && len(stmt.From.ColumnAliases) == 0 &&
+			stmt.Where == nil && stmt.Having == nil && len(stmt.GroupBy) == 0 && !stmt.Distinct &&
+			len(innerSet.With) == 0 &&
+			innerSet.setOp.limit == nil && innerSet.setOp.offset == nil && len(innerSet.setOp.orderBy) == 0 &&
+			len(stmt.Select) > 0 {
+			wrapOK := true
+			for _, item := range stmt.Select {
+				if !item.Star && (exprDisallowedForStreamOuter(item.Expr) || containsNonWindowAggregate(item.Expr)) {
+					wrapOK = false
+					break
+				}
+			}
+			for _, ob := range stmt.OrderBy {
+				if exprDisallowedForStreamOuter(ob.Expr) {
+					wrapOK = false
+					break
+				}
+			}
+			if wrapOK {
+				setOpStmt = innerSet
+				plan.setOpWrapSelect = stmt.Select
+				plan.setOpWrapAlias = stmt.From.Alias
+				plan.setOpOrderBy = stmt.OrderBy
+				plan.setOpLimit = stmt.Limit
+				plan.setOpOffset = stmt.Offset
+			}
+		}
+	}
+	if setOpStmt.setOp != nil {
+		if len(setOpStmt.setOp.branches) == 0 {
 			return nil, false
 		}
-		for _, br := range stmt.setOp.branches {
+		for _, br := range setOpStmt.setOp.branches {
 			if br.kind != valuesSetOpUnionAll || br.rhs == nil {
 				return nil, false
 			}
@@ -629,7 +732,7 @@ func matchStreamOuterPlan(ec *extendedExecCtx, stmt *SelectStmt) (*streamOuterPl
 			}
 			rawBranches = append(rawBranches, br.rhs)
 		}
-		lhs := *stmt
+		lhs := *setOpStmt
 		lhs.setOp = nil
 		lhs.With = nil
 		if lhs.Limit != nil || lhs.Offset != nil || len(lhs.OrderBy) > 0 {
@@ -637,9 +740,12 @@ func matchStreamOuterPlan(ec *extendedExecCtx, stmt *SelectStmt) (*streamOuterPl
 		}
 		rawBranches = append([]*SelectStmt{&lhs}, rawBranches...)
 		plan.isSetOp = true
-		plan.setOpOrderBy = stmt.setOp.orderBy
-		plan.setOpLimit = stmt.setOp.limit
-		plan.setOpOffset = stmt.setOp.offset
+		plan.setOpInnerStmt = &lhs
+		if len(plan.setOpWrapSelect) == 0 {
+			plan.setOpOrderBy = setOpStmt.setOp.orderBy
+			plan.setOpLimit = setOpStmt.setOp.limit
+			plan.setOpOffset = setOpStmt.setOp.offset
+		}
 		for _, ob := range plan.setOpOrderBy {
 			if exprDisallowedForStreamOuter(ob.Expr) {
 				return nil, false
@@ -977,23 +1083,31 @@ type compiledStreamProjStage struct {
 	exprs  []*compiledMemExpr
 }
 
-func (c *compiledStreamProjStage) eval(row []query.Value) ([]query.Value, bool, error) {
+func (c *compiledStreamProjStage) evalInto(dst, row []query.Value) (bool, error) {
 	if c.filter != nil {
 		ok, err := c.filter.evalBool(row)
 		if err != nil {
-			return nil, false, err
+			return false, err
 		}
 		if !ok {
-			return nil, false, nil
+			return false, nil
 		}
 	}
-	out := make([]query.Value, len(c.exprs))
 	for i, ce := range c.exprs {
 		v, err := ce.eval(row)
 		if err != nil {
-			return nil, false, err
+			return false, err
 		}
-		out[i] = v
+		dst[i] = v
+	}
+	return true, nil
+}
+
+func (c *compiledStreamProjStage) eval(row []query.Value) ([]query.Value, bool, error) {
+	out := make([]query.Value, len(c.exprs))
+	keep, err := c.evalInto(out, row)
+	if err != nil || !keep {
+		return nil, false, err
 	}
 	return out, true, nil
 }
@@ -1874,6 +1988,9 @@ type streamStage2Aggregator struct {
 	sharedBudget *memBudget
 	sharedCharge int64
 	emit         func([]query.Value) error
+	emitGroup    func([]query.Value) error
+	emitGrpRow   []query.Value
+	emitOutRow   []query.Value
 	havingExpr   *compiledMemExpr
 	projExprs    []*compiledMemExpr
 
@@ -1911,9 +2028,15 @@ func newStreamStage2Aggregator(
 	}
 	proj := make([]*compiledMemExpr, len(spec.selectItems))
 	for i, si := range spec.selectItems {
-		cp, err := compileMemExpr(si.Expr, spec.grpTblSchema, params)
-		if err != nil {
-			return nil, false
+		var cp *compiledMemExpr
+		var err error
+		if exprHasMixedJSON(si.Expr, spec.grpTblSchema.isDecodedJSONIdent) {
+			cp = compileMixedJSONNormalizedExpr(si.Expr, spec.grpTblSchema, params)
+		} else {
+			cp, err = compileMemExpr(si.Expr, spec.grpTblSchema, params)
+			if err != nil {
+				return nil, false
+			}
 		}
 		proj[i] = cp
 	}
@@ -2221,7 +2344,10 @@ func (s *streamStage2Aggregator) spillRawCurrent() error {
 
 func (s *streamStage2Aggregator) emitEntry(g *streamStage2Entry) error {
 	nKeys := len(s.spec.compiledKeys)
-	grpRow := make([]query.Value, nKeys+len(s.spec.aggs))
+	if len(s.emitGrpRow) != nKeys+len(s.spec.aggs) {
+		s.emitGrpRow = make([]query.Value, nKeys+len(s.spec.aggs))
+	}
+	grpRow := s.emitGrpRow
 	copy(grpRow, g.keys)
 	for i := range s.spec.aggs {
 		grpRow[nKeys+i] = g.accs[i].result()
@@ -2235,7 +2361,13 @@ func (s *streamStage2Aggregator) emitEntry(g *streamStage2Entry) error {
 			return nil
 		}
 	}
-	outRow := make([]query.Value, len(s.projExprs))
+	if s.emitGroup != nil {
+		return s.emitGroup(grpRow)
+	}
+	if len(s.emitOutRow) != len(s.projExprs) {
+		s.emitOutRow = make([]query.Value, len(s.projExprs))
+	}
+	outRow := s.emitOutRow
 	for i, pe := range s.projExprs {
 		v, err := pe.eval(grpRow)
 		if err != nil {
@@ -2244,6 +2376,327 @@ func (s *streamStage2Aggregator) emitEntry(g *streamStage2Entry) error {
 		outRow[i] = v
 	}
 	return s.emit(outRow)
+}
+
+func newSpillableTerminalBranch(
+	ec *extendedExecCtx,
+	bc *streamGroupStageSpec,
+	termBudget int64,
+) (*streamStage2Aggregator, func() (*memTable, error), bool) {
+	agg, ok := newStreamStage2Aggregator(ec.ctx, bc, ec.params, termBudget, ec.budget, nil)
+	if !ok {
+		return nil, nil, false
+	}
+
+	// Build selectList = selectItems + hiddenOrder (matching streamGroupAccumulator.finalize).
+	selectList := bc.selectItems
+	if len(bc.hiddenOrder) > 0 {
+		selectList = make([]SelectItem, 0, len(bc.selectItems)+len(bc.hiddenOrder))
+		selectList = append(selectList, bc.selectItems...)
+		selectList = append(selectList, bc.hiddenOrder...)
+	}
+
+	// Check whether we can do bounded Top-K batch reduction during replay (e.g. q010 LIMIT 20).
+	// Evaluate ONLY ORDER BY keys during ranking so non-sort projections (including
+	// fallible expressions on rows excluded by LIMIT/OFFSET and mixed-JSON normalization)
+	// run strictly once in finalize() via ec.evalSelect.
+	hasTopK := false
+	keepK := 0
+	var sortCEs []*compiledMemExpr
+	if !bc.distinct && len(bc.orderByItems) > 0 && bc.limitExpr != nil {
+		limV, limErr := evalStaticParamExpr(bc.limitExpr, ec.params)
+		off := int64(0)
+		offOK := true
+		if bc.offsetExpr != nil {
+			ov, oErr := evalStaticParamExpr(bc.offsetExpr, ec.params)
+			if oErr != nil || ov.Kind != query.KindInt64 || ov.I64 < 0 {
+				offOK = false
+			} else {
+				off = ov.I64
+			}
+		}
+		if limErr == nil && limV.Kind == query.KindInt64 && limV.I64 >= 0 && offOK &&
+			limV.I64 <= 10000 && off <= 10000 && limV.I64+off > 0 {
+			nameTbl := newMemTable(nil)
+			colExprByName := make(map[string]Expr, len(selectList))
+			colsUnique := true
+			for i, si := range selectList {
+				if si.Star {
+					colsUnique = false
+					break
+				}
+				nm := si.Alias
+				if nm == "" {
+					nm = nameTbl.defaultProjectionName(si.Expr, fmt.Sprintf("col%d", i))
+				}
+				if nm == "" {
+					colsUnique = false
+					break
+				}
+				low := strings.ToLower(nm)
+				if _, dup := colExprByName[low]; dup {
+					colsUnique = false
+					break
+				}
+				colExprByName[low] = si.Expr
+			}
+			if colsUnique {
+				ces := make([]*compiledMemExpr, len(bc.orderByItems))
+				ceOK := true
+				for i, ob := range bc.orderByItems {
+					var sortExpr Expr
+					switch ex := ob.Expr.(type) {
+					case *LiteralExpr:
+						if ex.Val.Kind != query.KindInt64 || ex.Val.I64 < 1 || int(ex.Val.I64) > len(selectList) {
+							ceOK = false
+						} else {
+							sortExpr = selectList[int(ex.Val.I64)-1].Expr
+						}
+					case *IdentExpr:
+						if len(ex.Parts) != 1 {
+							ceOK = false
+						} else if e, found := colExprByName[strings.ToLower(ex.Parts[0])]; found {
+							sortExpr = e
+						} else {
+							ceOK = false
+						}
+					default:
+						ceOK = false
+					}
+					if !ceOK {
+						break
+					}
+					if exprHasMixedJSON(sortExpr, bc.grpTblSchema.isDecodedJSONIdent) {
+						ces[i] = compileMixedJSONNormalizedExpr(sortExpr, bc.grpTblSchema, ec.params)
+					} else {
+						ce, cErr := compileMemExpr(sortExpr, bc.grpTblSchema, ec.params)
+						if cErr != nil {
+							ceOK = false
+							break
+						}
+						ces[i] = ce
+					}
+				}
+				if ceOK {
+					hasTopK = true
+					keepK = int(limV.I64 + off)
+					sortCEs = ces
+				}
+			}
+		}
+	}
+
+	trimHidden := func(res *memTable) *memTable {
+		if len(bc.hiddenOrder) == 0 {
+			return res
+		}
+		want := len(bc.selectItems)
+		trimmed := newMemTable(bc.outCols)
+		trimmed.databaseName = res.databaseName
+		trimmed.populateCols = res.populateCols
+		if len(res.asJSONBCols) > want {
+			trimmed.asJSONBCols = append([]bool(nil), res.asJSONBCols[:want]...)
+		} else {
+			trimmed.asJSONBCols = append([]bool(nil), res.asJSONBCols...)
+		}
+		if len(res.decodedJSONCols) > want {
+			trimmed.decodedJSONCols = append([]bool(nil), res.decodedJSONCols[:want]...)
+		} else {
+			trimmed.decodedJSONCols = append([]bool(nil), res.decodedJSONCols...)
+		}
+		if len(res.scalarTypes) > want {
+			trimmed.scalarTypes = append([]string(nil), res.scalarTypes[:want]...)
+		} else {
+			trimmed.scalarTypes = append([]string(nil), res.scalarTypes...)
+		}
+		if len(res.asPGArrayCols) > 0 {
+			if len(res.asPGArrayCols) > want {
+				trimmed.asPGArrayCols = append([]bool(nil), res.asPGArrayCols[:want]...)
+			} else {
+				trimmed.asPGArrayCols = append([]bool(nil), res.asPGArrayCols...)
+			}
+		}
+		trimmed.rows = make([][]query.Value, len(res.rows))
+		for i, r := range res.rows {
+			if len(r) > want {
+				trimmed.rows[i] = r[:want]
+			} else {
+				trimmed.rows[i] = r
+			}
+		}
+		return trimmed
+	}
+
+	if hasTopK {
+		type termTopKItem struct {
+			keys   []query.Value
+			grpRow []query.Value
+			bytes  int64
+		}
+		var pending []termTopKItem
+		var pendingBytes int64
+		batchLimit := keepK * 2
+		if batchLimit < 64 {
+			batchLimit = 64
+		}
+		reducePending := func() {
+			sort.SliceStable(pending, func(i, j int) bool {
+				return compareOrderKeysOnly(pending[i].keys, pending[j].keys, bc.orderByItems) < 0
+			})
+			if len(pending) > keepK {
+				var dropped int64
+				for i := keepK; i < len(pending); i++ {
+					dropped += pending[i].bytes
+				}
+				pending = pending[:keepK]
+				if dropped > 0 {
+					pendingBytes -= dropped
+					if ec.budget != nil {
+						ec.budget.releaseBytes(dropped)
+					}
+				}
+			}
+		}
+		agg.emitGroup = func(grpRow []query.Value) error {
+			keys := make([]query.Value, len(sortCEs))
+			var rb int64 = 48
+			for i, ce := range sortCEs {
+				v, err := ce.eval(grpRow)
+				if err != nil {
+					return err
+				}
+				cv := query.CloneValueOwned(v)
+				keys[i] = cv
+				rb += estimateValueBytes(cv)
+			}
+			cp := make([]query.Value, len(grpRow))
+			for i, v := range grpRow {
+				cv := query.CloneValueOwned(v)
+				cp[i] = cv
+				rb += estimateValueBytes(cv)
+			}
+			if ec.budget != nil {
+				if err := ec.budget.addBytes(rb); err != nil {
+					return err
+				}
+			}
+			pendingBytes += rb
+			pending = append(pending, termTopKItem{keys: keys, grpRow: cp, bytes: rb})
+			if len(pending) >= batchLimit {
+				reducePending()
+			}
+			return nil
+		}
+		finalize := func() (*memTable, error) {
+			if len(pending) > 1 {
+				reducePending()
+			}
+			grpRows := make([][]query.Value, len(pending))
+			for i := range pending {
+				grpRows[i] = pending[i].grpRow
+			}
+			pending = nil
+			grpTbl := newMemTable(bc.grpTblCols)
+			grpTbl.inheritColumnMetadata(bc.grpTblSchema)
+			grpTbl.databaseName = bc.grpTblSchema.databaseName
+			grpTbl.catalogCtx = bc.grpTblSchema.catalogCtx
+			grpTbl.sessionLookup = bc.grpTblSchema.sessionLookup
+			grpTbl.rows = grpRows
+			prev, hadPrev := ec.ctes[streamOuterSynthCTEName]
+			if ec.ctes == nil {
+				ec.ctes = make(map[string]*memTable, 1)
+			}
+			ec.ctes[streamOuterSynthCTEName] = grpTbl
+			defer func() {
+				if hadPrev {
+					ec.ctes[streamOuterSynthCTEName] = prev
+				} else {
+					delete(ec.ctes, streamOuterSynthCTEName)
+				}
+				if pendingBytes > 0 && ec.budget != nil {
+					ec.budget.releaseBytes(pendingBytes)
+					pendingBytes = 0
+				}
+			}()
+			res, err := ec.evalSelect(&SelectStmt{
+				From:        TableRef{Name: streamOuterSynthCTEName},
+				Select:      selectList,
+				Having:      nil,
+				Where:       nil, // HAVING already applied in streamStage2Aggregator.emitEntry
+				Distinct:    false,
+				OrderBy:     bc.orderByItems,
+				Limit:       bc.limitExpr,
+				Offset:      bc.offsetExpr,
+				HasExtended: true,
+			}, nil)
+			if err != nil {
+				return nil, err
+			}
+			return trimHidden(res), nil
+		}
+		return agg, finalize, true
+	}
+
+	// Non-Top-K terminal branch: spill during accumulation, then finalize once from emitted group rows.
+	var grpRows [][]query.Value
+	var grpBytes int64
+	agg.emitGroup = func(grpRow []query.Value) error {
+		cp := make([]query.Value, len(grpRow))
+		var rb int64 = 24
+		for i, v := range grpRow {
+			cv := query.CloneValueOwned(v)
+			cp[i] = cv
+			rb += estimateValueBytes(cv)
+		}
+		if ec.budget != nil {
+			if err := ec.budget.addBytes(rb); err != nil {
+				return err
+			}
+		}
+		grpBytes += rb
+		grpRows = append(grpRows, cp)
+		return nil
+	}
+	finalize := func() (*memTable, error) {
+		grpTbl := newMemTable(bc.grpTblCols)
+		grpTbl.inheritColumnMetadata(bc.grpTblSchema)
+		grpTbl.databaseName = bc.grpTblSchema.databaseName
+		grpTbl.catalogCtx = bc.grpTblSchema.catalogCtx
+		grpTbl.sessionLookup = bc.grpTblSchema.sessionLookup
+		grpTbl.rows = grpRows
+		prev, hadPrev := ec.ctes[streamOuterSynthCTEName]
+		if ec.ctes == nil {
+			ec.ctes = make(map[string]*memTable, 1)
+		}
+		ec.ctes[streamOuterSynthCTEName] = grpTbl
+		defer func() {
+			if hadPrev {
+				ec.ctes[streamOuterSynthCTEName] = prev
+			} else {
+				delete(ec.ctes, streamOuterSynthCTEName)
+			}
+			if grpBytes > 0 && ec.budget != nil {
+				ec.budget.releaseBytes(grpBytes)
+				grpBytes = 0
+			}
+		}()
+		res, err := ec.evalSelect(&SelectStmt{
+			From:        TableRef{Name: streamOuterSynthCTEName},
+			Select:      selectList,
+			Having:      nil,
+			Where:       nil, // HAVING already applied in streamStage2Aggregator.emitEntry
+			Distinct:    bc.distinct,
+			OrderBy:     bc.orderByItems,
+			Limit:       bc.limitExpr,
+			Offset:      bc.offsetExpr,
+			HasExtended: true,
+		}, nil)
+		if err != nil {
+			return nil, err
+		}
+		return trimHidden(res), nil
+	}
+	return agg, finalize, true
 }
 
 func (s *streamStage2Aggregator) finish() error {
@@ -2401,20 +2854,10 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 		return nil
 	}
 
+	// Store.ForEachChunk already reserves read scratch against spillCur and clears
+	// it before returning; do not double-charge spillCur or carry it into child replay.
 	var readScratch []byte
-	var readScratchMem int64
-	defer func() {
-		if readScratchMem > 0 {
-			s.spillCur.Add(-readScratchMem)
-			s.releaseShared(readScratchMem)
-			readScratchMem = 0
-		}
-	}()
 	err := store.ForEachChunk(s.ctx, partIdx, &readScratch, func(chunk []byte, recs int) error {
-		if d := int64(cap(readScratch)) - readScratchMem; d != 0 {
-			readScratchMem += d
-			s.chargeSpillBuf(d)
-		}
 		if err := s.ctx.Err(); err != nil {
 			return err
 		}
@@ -2520,6 +2963,16 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 					}
 				}
 				if growth > 0 && !s.canFitMem(memUsed, growth) {
+					if len(groups) > 1 && depth < streamOuterSpillMaxDepth {
+						if err := startSubSplit(); err != nil {
+							return err
+						}
+						sp := int(mixStage2Hash(h, depth+1) % uint64(subParts))
+						if err := flushSubBuf(sp, chunk[recStart:pos]); err != nil {
+							return err
+						}
+						continue
+					}
 					return query.ErrMemoryLimitExceeded
 				}
 				for ai, ag := range s.spec.aggs {
@@ -2543,6 +2996,16 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 					growth += mergeWindowAggGrowthDelta(&e.accs[ai], &partAccs[ai])
 				}
 				if growth > 0 && !s.canFitMem(memUsed, growth) {
+					if len(groups) > 1 && depth < streamOuterSpillMaxDepth {
+						if err := startSubSplit(); err != nil {
+							return err
+						}
+						sp := int(mixStage2Hash(h, depth+1) % uint64(subParts))
+						if err := flushSubBuf(sp, chunk[recStart:pos]); err != nil {
+							return err
+						}
+						continue
+					}
 					return query.ErrMemoryLimitExceeded
 				}
 				for ai := 0; ai < nAggs; ai++ {
@@ -3366,6 +3829,82 @@ func equalFoldASCII(a, b string) bool {
 // downstream single-consumer aggregate CTE (T2 / q010) or unpartitioned
 // running-sum window query (T4 / q011) can stream directly via GroupRowSink
 // without materializing the intermediate GROUP BY CTE into ec.ctes.
+func isPlainSingleConsumerProjCTE(s *SelectStmt) bool {
+	if s == nil || s.setOp != nil || s.recursive != nil || s.Values != nil || len(s.With) > 0 {
+		return false
+	}
+	if s.Join != nil || len(s.ExtraJoins) > 0 || s.Unnest != nil {
+		return false
+	}
+	if s.From.Subquery != nil || s.From.TableFunc != nil || s.From.Lateral || len(s.From.ColumnAliases) > 0 {
+		return false
+	}
+	if s.Distinct || s.Having != nil || len(s.GroupBy) > 0 || s.Limit != nil || s.Offset != nil || len(s.OrderBy) > 0 {
+		return false
+	}
+	if exprDisallowedForStreamOuter(s.Where) {
+		return false
+	}
+	for _, item := range s.Select {
+		if item.Star || exprDisallowedForStreamOuter(item.Expr) || containsNonWindowAggregate(item.Expr) {
+			return false
+		}
+	}
+	return true
+}
+
+// isEligibleRunningSumChainConsumer reports whether `ranked` (consuming `pages`)
+// feeds either directly into an eligible main aggregate query (Shape A),
+// directly into a single-consumer `bands` aggregate CTE (q011 Shape A-agg),
+// or through a single-consumer plain projection/filter `bands` CTE into an
+// eligible main aggregate query (q011 Shape A-proj).
+func isEligibleRunningSumChainConsumer(
+	ec *extendedExecCtx,
+	stmt *SelectStmt,
+	pagesQuery *SelectStmt,
+	rankedIdx int,
+	ranked *CTEDef,
+) bool {
+	if ranked == nil || ranked.Name == "" || ranked.Query == nil {
+		return false
+	}
+	if _, shadows := ec.ctes[ranked.Name]; shadows || countCTENameDefs(stmt.With, ranked.Name) != 1 {
+		return false
+	}
+	// Existing Shape A: pages -> ranked -> main
+	if isSoleMainQueryCTEConsumer(stmt, rankedIdx, ranked.Name) {
+		return isEligibleRunningSumWindowCTE(ec, pagesQuery, ranked.Query, stmt)
+	}
+	// Extended 4-CTE chain: pages -> ranked -> bands -> main
+	bandsIdx := findSingleCTEConsumerIdx(stmt, rankedIdx, ranked.Name)
+	if bandsIdx <= rankedIdx {
+		return false
+	}
+	bands := stmt.With[bandsIdx]
+	if bands == nil || bands.Name == "" || bands.Query == nil {
+		return false
+	}
+	if _, shadows := ec.ctes[bands.Name]; shadows || countCTENameDefs(stmt.With, bands.Name) != 1 {
+		return false
+	}
+	if laterCTEShadowsRefs(stmt.With, rankedIdx, ranked.Query) {
+		return false
+	}
+	// Subcase A-agg: `bands` itself is the GROUP BY aggregate CTE over `ranked`.
+	if isEligibleRunningSumWindowCTE(ec, pagesQuery, ranked.Query, bands.Query) {
+		return true
+	}
+	// Subcase A-proj: `bands` is a plain row-level projection/filter CTE over `ranked`,
+	// consumed solely by an eligible aggregate `main`.
+	if isPlainSingleConsumerProjCTE(bands.Query) &&
+		!laterCTEShadowsRefs(stmt.With, bandsIdx, bands.Query) &&
+		isSoleMainQueryCTEConsumer(stmt, bandsIdx, bands.Name) &&
+		isEligibleRunningSumWindowCTE(ec, pagesQuery, ranked.Query, stmt) {
+		return true
+	}
+	return false
+}
+
 func tryDeferStreamCTE(
 	ec *extendedExecCtx,
 	stmt *SelectStmt,
@@ -3414,22 +3953,31 @@ func tryDeferStreamCTE(
 			}
 			// Case 2a: T4 (q011) — eligible inner GROUP BY CTE (optionally with
 			// positive IN (SELECT col FROM small_cte) conjuncts) consumed solely
-			// by a downstream running-sum window CTE `ranked` that is consumed solely
-			// by the main query.
-			if isSoleMainQueryCTEConsumer(stmt, consumerIdx, consumer.Name) &&
-				isEligibleRunningSumWindowCTE(ec, q, consumer.Query, stmt) {
+			// by a downstream running-sum window CTE `ranked` (3-CTE or 4-CTE chain).
+			if isEligibleRunningSumChainConsumer(ec, stmt, q, consumerIdx, consumer) {
 				return true
 			}
 		}
 	}
 
 	// Case 2b: T4 (q011) — running-sum window CTE `ranked` whose source CTE
-	// `pages` is already deferred in streamDeferred, and `ranked` is consumed
-	// solely by an eligible main query.
-	if len(streamDeferred) > 0 && isSoleMainQueryCTEConsumer(stmt, cteIdx, cte.Name) {
+	// `pages` is already deferred in streamDeferred (3-CTE or 4-CTE chain).
+	if len(streamDeferred) > 0 {
 		if pagesCTE, ok := streamDeferred[q.From.Name]; ok && pagesCTE != nil {
-			if isEligibleRunningSumWindowCTE(ec, pagesCTE.Query, q, stmt) {
+			if isEligibleRunningSumChainConsumer(ec, stmt, pagesCTE.Query, cteIdx, cte) {
 				return true
+			}
+		}
+		// Case 2d: T4 (q011 4-CTE Shape A-proj) — plain projection/filter CTE `bands`
+		// whose source CTE `ranked` (and its source `pages`) are already in streamDeferred,
+		// consumed solely by the main query.
+		if isPlainSingleConsumerProjCTE(q) && isSoleMainQueryCTEConsumer(stmt, cteIdx, cte.Name) {
+			if rankedCTE, ok := streamDeferred[q.From.Name]; ok && rankedCTE != nil && rankedCTE.Query != nil {
+				if pagesCTE, ok2 := streamDeferred[rankedCTE.Query.From.Name]; ok2 && pagesCTE != nil && pagesCTE.Name != rankedCTE.Name {
+					if isEligibleRunningSumWindowCTE(ec, pagesCTE.Query, rankedCTE.Query, stmt) {
+						return true
+					}
+				}
 			}
 		}
 	}
@@ -3480,6 +4028,7 @@ func tryEvalDeferredStreamCTE(
 
 	// Validate consumer CTE's OFFSET / LIMIT before streaming; route LIMIT 0
 	// through zeroRow evaluation so deferred predecessor m is never scanned.
+	var limitZero bool
 	if p.Query.Offset != nil {
 		v, err := evalStaticParamExpr(p.Query.Offset, ec.params)
 		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
@@ -3492,16 +4041,53 @@ func tryEvalDeferredStreamCTE(
 			return nil, false, nil
 		}
 		if v.I64 == 0 {
-			if err := materializeOneDeferredCTE(ec, stmt, outer, true, m, -1); err != nil {
-				return nil, true, err
-			}
-			delete(streamDeferred, mName)
-			mat, err := ec.evalSelectWithModeHint(p.Query, outer, true, nil)
-			if err != nil {
-				return nil, true, err
-			}
-			return mat, true, nil
+			limitZero = true
 		}
+	}
+
+	// T3 (q011 4-CTE Shape A-agg): pages -> ranked -> bands(GROUP BY) -> main.
+	if m.Query != nil {
+		if pagesCTE, ok2 := streamDeferred[m.Query.From.Name]; ok2 && pagesCTE != nil && pagesCTE.Name != m.Name {
+			if _, sh := ec.ctes[pagesCTE.Name]; !sh && isEligibleRunningSumWindowCTE(ec, pagesCTE.Query, m.Query, p.Query) {
+				if limitZero {
+					if err := materializeOneDeferredCTE(ec, stmt, outer, true, pagesCTE, -1); err != nil {
+						return nil, true, err
+					}
+					if err := materializeOneDeferredCTE(ec, stmt, outer, true, m, -1); err != nil {
+						return nil, true, err
+					}
+					delete(streamDeferred, pagesCTE.Name)
+					delete(streamDeferred, mName)
+					mat, err := ec.evalSelectWithModeHint(p.Query, outer, true, nil)
+					if err != nil {
+						return nil, true, err
+					}
+					return mat, true, nil
+				}
+				mat, handled, err := tryEvalRunningSumWindowSpill(ec, p.Query, pagesCTE, m)
+				if err != nil {
+					return nil, true, err
+				}
+				if handled {
+					delete(streamDeferred, pagesCTE.Name)
+					delete(streamDeferred, mName)
+					return mat, true, nil
+				}
+				return nil, false, nil
+			}
+		}
+	}
+
+	if limitZero {
+		if err := materializeOneDeferredCTE(ec, stmt, outer, true, m, -1); err != nil {
+			return nil, true, err
+		}
+		delete(streamDeferred, mName)
+		mat, err := ec.evalSelectWithModeHint(p.Query, outer, true, nil)
+		if err != nil {
+			return nil, true, err
+		}
+		return mat, true, nil
 	}
 
 	synth := *p.Query
@@ -3534,6 +4120,27 @@ func tryEvalDeferredStreamCTEsForMain(
 	srcCTE, ok := streamDeferred[srcName]
 	if !ok || srcCTE == nil || srcCTE.Query == nil {
 		return nil, false, nil
+	}
+
+	// Shape A-proj (q011 4-CTE): pages -> ranked -> bands(proj/filter) -> main
+	if rankedFrom := srcCTE.Query.From.Name; rankedFrom != "" {
+		if rankedCTE, ok2 := streamDeferred[rankedFrom]; ok2 && rankedCTE != nil && rankedCTE.Query != nil && rankedCTE.Name != srcCTE.Name {
+			if pagesFrom := rankedCTE.Query.From.Name; pagesFrom != "" {
+				if pagesCTE, ok3 := streamDeferred[pagesFrom]; ok3 && pagesCTE != nil && pagesCTE.Name != rankedCTE.Name && pagesCTE.Name != srcCTE.Name {
+					mat, handled, err := tryEvalRunningSumWindowSpillWithPostProj(ec, stmt, pagesCTE, rankedCTE, srcCTE)
+					if err != nil {
+						return nil, true, err
+					}
+					if handled {
+						delete(streamDeferred, srcCTE.Name)
+						delete(streamDeferred, rankedCTE.Name)
+						delete(streamDeferred, pagesCTE.Name)
+						return mat, true, nil
+					}
+					return nil, false, nil
+				}
+			}
+		}
 	}
 
 	// Shape A: pages -> ranked -> main

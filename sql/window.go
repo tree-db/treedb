@@ -2974,6 +2974,16 @@ func tryEvalRunningSumWindowSpill(
 	pagesCTE *CTEDef,
 	rankedCTE *CTEDef,
 ) (*memTable, bool, error) {
+	return tryEvalRunningSumWindowSpillWithPostProj(ec, mainStmt, pagesCTE, rankedCTE, nil)
+}
+
+func tryEvalRunningSumWindowSpillWithPostProj(
+	ec *extendedExecCtx,
+	mainStmt *SelectStmt,
+	pagesCTE *CTEDef,
+	rankedCTE *CTEDef,
+	bandsCTE *CTEDef,
+) (*memTable, bool, error) {
 	if ec == nil || mainStmt == nil || pagesCTE == nil || pagesCTE.Query == nil {
 		return nil, false, nil
 	}
@@ -3051,9 +3061,7 @@ func tryEvalRunningSumWindowSpill(
 			return err
 		}
 		sinkRows.Add(1)
-		row := make([]query.Value, len(r.Values))
-		copy(row, r.Values)
-		if err := feedRow(row); err != nil {
+		if err := feedRow(r.Values); err != nil {
 			sinkErr = err
 			return err
 		}
@@ -3193,10 +3201,38 @@ func tryEvalRunningSumWindowSpill(
 		rankedOutSchema = normalizeDerivedMemTable(rankedOutSchema, winStmt)
 	}
 
+	var postProj *compiledStreamProjStage
 	var outerAcc *streamGroupAccumulator
 	var outTbl *memTable
 	if isShapeA {
-		outerSpec, ok2 := compileStreamGroupStage(&streamGroupStageSpec{stmt: mainStmt}, rankedOutSchema, ec.params)
+		outerSrc := rankedOutSchema
+		if bandsCTE != nil {
+			if bandsCTE.Query == nil {
+				return nil, false, nil
+			}
+			var bOutCols []string
+			if len(bandsCTE.Columns) > 0 {
+				if len(bandsCTE.Columns) != len(bandsCTE.Query.Select) {
+					return nil, false, nil
+				}
+				bOutCols = append([]string(nil), bandsCTE.Columns...)
+			}
+			ps := []streamProjStage{{
+				stmt:      bandsCTE.Query,
+				fromAlias: bandsCTE.Query.From.Alias,
+				fromName:  bandsCTE.Query.From.Name,
+				filter:    bandsCTE.Query.Where,
+				items:     bandsCTE.Query.Select,
+				outCol:    bOutCols,
+			}}
+			compiled, nextSchema, okP := compileStreamProjStages(ps, rankedOutSchema, ec.params)
+			if !okP || len(compiled) != 1 {
+				return nil, false, nil
+			}
+			postProj = &compiled[0]
+			outerSrc = nextSchema
+		}
+		outerSpec, ok2 := compileStreamGroupStage(&streamGroupStageSpec{stmt: mainStmt}, outerSrc, ec.params)
 		if !ok2 {
 			return nil, false, nil
 		}
@@ -3435,9 +3471,7 @@ func tryEvalRunningSumWindowSpill(
 				return nil, true, err
 			}
 			sinkRows.Add(1)
-			row := make([]query.Value, len(r.Values))
-			copy(row, r.Values)
-			if err := feedRow(row); err != nil {
+			if err := feedRow(r.Values); err != nil {
 				return nil, true, err
 			}
 		}
@@ -3456,6 +3490,11 @@ func tryEvalRunningSumWindowSpill(
 		runAccs[i] = windowAggAcc{op: w.op, star: w.star}
 	}
 	evalRowBuf := make([]query.Value, len(winSrc.columns)+len(winPlan.wins))
+	emitOutBuf := make([]query.Value, len(projCEs))
+	var postProjBuf []query.Value
+	if postProj != nil {
+		postProjBuf = make([]query.Value, len(postProj.exprs))
+	}
 	emitSortedRow := func(sr runningWinSortRow) error {
 		copy(evalRowBuf, sr.payload)
 		for i, wi := range winPlan.runningIdxs {
@@ -3465,6 +3504,27 @@ func tryEvalRunningSumWindowSpill(
 		for i, wi := range winPlan.totalIdxs {
 			evalRowBuf[len(winSrc.columns)+wi] = totVals[i]
 		}
+		if isShapeA {
+			for i, ce := range projCEs {
+				v, pErr := ce.eval(evalRowBuf)
+				if pErr != nil {
+					return pErr
+				}
+				emitOutBuf[i] = v
+			}
+			cur := emitOutBuf
+			if postProj != nil {
+				keep, pErr := postProj.evalInto(postProjBuf, cur)
+				if pErr != nil {
+					return pErr
+				}
+				if !keep {
+					return nil
+				}
+				cur = postProjBuf
+			}
+			return outerAcc.add(cur)
+		}
 		outRow := make([]query.Value, len(projCEs))
 		for i, ce := range projCEs {
 			v, pErr := ce.eval(evalRowBuf)
@@ -3472,9 +3532,6 @@ func tryEvalRunningSumWindowSpill(
 				return pErr
 			}
 			outRow[i] = v
-		}
-		if isShapeA {
-			return outerAcc.add(outRow)
 		}
 		if err := ec.budget.addValues(outRow); err != nil {
 			return err

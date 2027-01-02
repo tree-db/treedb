@@ -2,6 +2,7 @@ package sql
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"treedb.dev/query"
@@ -415,4 +416,139 @@ func TestQ011_ReviewFixes_CollisionFreeSynNames_Shadow_And_UUIDInSubquery(t *tes
 		}
 		assertSQLRowsEqual(t, "uuid_in_subquery_parity", gotRows, refRows)
 	})
+}
+
+func TestCB1B12_Q011_FourCTEChainStreaming(t *testing.T) {
+	mgr, db, cleanup := cb1b4OpenTestDB(t)
+	defer cleanup()
+	defer assertNoLeakedCB1B8SpillDirs(t)
+
+	cb1b4ExecMust(t, db, `CREATE TABLE hits (
+		CounterID INT NOT NULL,
+		URL TEXT NOT NULL
+	) ENGINE = column`)
+	var vals []string
+	for cid := 1; cid <= 30; cid++ {
+		for u := 1; u <= 80; u++ {
+			reps := (u % 3) + 1
+			for r := 0; r < reps; r++ {
+				vals = append(vals, fmt.Sprintf("(%d, 'https://c%02d.example/page/%04d/%s')", cid, cid, u, strings.Repeat("p", 32)))
+			}
+		}
+	}
+	for i := 0; i < len(vals); i += 400 {
+		end := i + 400
+		if end > len(vals) {
+			end = len(vals)
+		}
+		cb1b4ExecMust(t, db, `INSERT INTO hits VALUES `+strings.Join(vals[i:end], ", "))
+	}
+
+	const tightMem = int64(256 << 10)
+	const largeMem = int64(64 << 20)
+	refDB := OpenDB(mgr, WithMaxMemoryBytes(largeMem))
+	defer refDB.Close()
+	tightDB := OpenDB(mgr, WithMaxMemoryBytes(tightMem))
+	defer tightDB.Close()
+
+	// Shape A-proj: c -> pages -> ranked -> bands(proj) -> main(GROUP BY band)
+	qProj := func(extraRef string) string {
+		return fmt.Sprintf(`
+			WITH c AS (
+				SELECT CounterID
+				FROM hits
+				GROUP BY CounterID
+				ORDER BY COUNT(*) DESC, CounterID ASC
+				LIMIT 25
+			),
+			pages AS (
+				SELECT URL, COUNT(*) AS views
+				FROM hits
+				WHERE CounterID IN (SELECT CounterID FROM c) AND URL <> ''
+				GROUP BY URL
+			),
+			ranked AS (
+				SELECT URL, views,
+				       SUM(views) OVER (ORDER BY views DESC, URL ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_views,
+				       SUM(views) OVER () AS total_views
+				FROM pages
+			),
+			bands AS (
+				SELECT CASE
+					WHEN cum_views * 4 <= total_views THEN 1
+					WHEN cum_views * 2 <= total_views THEN 2
+					ELSE 3
+				END AS band,
+				views
+				FROM ranked
+			)
+			SELECT band, COUNT(*) AS pages, SUM(views) AS views
+			FROM bands
+			%s
+			GROUP BY band
+			ORDER BY band
+		`, extraRef)
+	}
+	refProj := cb1b4QueryRows(t, refDB, qProj(`WHERE (SELECT COUNT(*) FROM pages) >= 0`))
+	beforeHits := runningSumWindowHits.Load()
+	beforeSpills := runningSumWindowSpillEvents.Load()
+	gotProj := cb1b4QueryRows(t, tightDB, qProj(``))
+	if runningSumWindowHits.Load() <= beforeHits {
+		t.Fatalf("expected runningSumWindowHits to increment for 4-CTE Shape A-proj")
+	}
+	if runningSumWindowSpillEvents.Load() <= beforeSpills {
+		t.Fatalf("expected runningSumWindowSpillEvents to increment for 4-CTE Shape A-proj under 256 KiB")
+	}
+	assertSQLRowsEqual(t, "q011_4cte_proj_chain", gotProj, refProj)
+
+	// Shape A-agg: c -> pages -> ranked -> bands(GROUP BY band) -> main(ORDER BY band)
+	qAgg := func(extraRef string) string {
+		return fmt.Sprintf(`
+			WITH c AS (
+				SELECT CounterID
+				FROM hits
+				GROUP BY CounterID
+				ORDER BY COUNT(*) DESC, CounterID ASC
+				LIMIT 25
+			),
+			pages AS (
+				SELECT URL, COUNT(*) AS views
+				FROM hits
+				WHERE CounterID IN (SELECT CounterID FROM c) AND URL <> ''
+				GROUP BY URL
+			),
+			ranked AS (
+				SELECT URL, views,
+				       SUM(views) OVER (ORDER BY views DESC, URL ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_views,
+				       SUM(views) OVER () AS total_views
+				FROM pages
+			),
+			bands AS (
+				SELECT CASE
+					WHEN cum_views * 4 <= total_views THEN 1
+					WHEN cum_views * 2 <= total_views THEN 2
+					ELSE 3
+				END AS band,
+				COUNT(*) AS pages,
+				SUM(views) AS views
+				FROM ranked
+				%s
+				GROUP BY band
+			)
+			SELECT band, pages, views
+			FROM bands
+			ORDER BY band
+		`, extraRef)
+	}
+	refAgg := cb1b4QueryRows(t, refDB, qAgg(`WHERE (SELECT COUNT(*) FROM pages) >= 0`))
+	beforeHits = runningSumWindowHits.Load()
+	beforeSpills = runningSumWindowSpillEvents.Load()
+	gotAgg := cb1b4QueryRows(t, tightDB, qAgg(``))
+	if runningSumWindowHits.Load() <= beforeHits {
+		t.Fatalf("expected runningSumWindowHits to increment for 4-CTE Shape A-agg")
+	}
+	if runningSumWindowSpillEvents.Load() <= beforeSpills {
+		t.Fatalf("expected runningSumWindowSpillEvents to increment for 4-CTE Shape A-agg under 256 KiB")
+	}
+	assertSQLRowsEqual(t, "q011_4cte_agg_chain", gotAgg, refAgg)
 }

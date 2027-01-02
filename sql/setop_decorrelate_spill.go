@@ -2106,6 +2106,10 @@ func (ec *extendedExecCtx) cb1b5EvalInnerCorrKeysSpillable(
 		return tbl, nil, err
 	}
 	if cteTbl, isCTE := ec.ctes[sub.From.Name]; isCTE {
+		if len(sub.From.ColumnAliases) > 0 || sub.From.Lateral {
+			tbl, err := ec.cb1b5EvalInnerCorrKeys(sub, innerOnly, innerCorrExprs, domainPreds)
+			return tbl, nil, err
+		}
 		if cteTbl == nil || len(cteTbl.rows) == 0 {
 			return newMemTable(make([]string, len(innerCorrExprs))), nil, nil
 		}

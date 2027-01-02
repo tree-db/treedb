@@ -696,7 +696,7 @@ func chooseJoinSpillTrigger(remBudget int64) int64 {
 	// multi-stage disk joins. Under tight/test budgets (<= 4 MiB), keep a 25%
 	// trigger so spill paths remain exercised under 512 KiB - 1 MiB limits.
 	if remBudget > 4<<20 {
-		return (remBudget * 3) / 4
+		return remBudget - remBudget/4
 	}
 	t := remBudget / 4
 	if t < 24<<10 {
@@ -5083,14 +5083,55 @@ func exprOnlyRefsBuildForTinyJoin(
 	return ok
 }
 
-func isPlainNumericForTinyJoinSumAvg(e Expr, physSchema *memTable) bool {
+func isPlainNumericForTinyJoinSumAvg(e Expr, meta collections.CollectionMeta, physSchema *memTable, colByExact map[string]collections.ColumnStoreColumn) bool {
 	if e == nil || physSchema == nil {
 		return false
 	}
 	dt := InferExprType(e, physSchema.exprTypeScope())
 	switch dt.Kind {
-	case SQLTypeInt2, SQLTypeInt4, SQLTypeInt8, SQLTypeUint64, SQLTypeFloat4, SQLTypeFloat8, SQLTypeUnknown, SQLTypeUntypedLiteral:
+	case SQLTypeInt2, SQLTypeInt4, SQLTypeInt8, SQLTypeUint64, SQLTypeFloat4, SQLTypeFloat8, SQLTypeUntypedLiteral:
 		return true
+	case SQLTypeUnknown:
+		// For bare/qualified physical columns whose scalarTypes entry is empty,
+		// verify the physical ColumnStore/RowSchema column is a plain numeric type.
+		id, ok := e.(*IdentExpr)
+		if !ok {
+			return false
+		}
+		slot, sub, found := physSchema.resolveIdent(id)
+		if !found || sub != "" || slot < 0 || slot >= len(physSchema.columns) {
+			return false
+		}
+		colName := physSchema.columns[slot]
+		if meta.Options.RowSchema != nil {
+			if colDef, ok := rowSchemaColumnByName(meta.Options.RowSchema, colName); ok {
+				if colDef.ArrayElementType != "" || isUUIDDeclaredType(colDef.DeclaredType) {
+					return false
+				}
+				switch colDef.Type {
+				case collections.RowColInt64:
+					return isPlainIntDeclaredType(colDef.DeclaredType)
+				case collections.RowColFloat64:
+					return colDef.DeclaredType == "" || strings.EqualFold(colDef.DeclaredType, "real") ||
+						strings.EqualFold(colDef.DeclaredType, "float4") || strings.EqualFold(colDef.DeclaredType, "float8") ||
+						strings.EqualFold(colDef.DeclaredType, "double precision") || strings.EqualFold(colDef.DeclaredType, "double") ||
+						strings.EqualFold(colDef.DeclaredType, "float")
+				default:
+					return false
+				}
+			}
+		}
+		if csCol, ok := colByExact[colName]; ok {
+			switch csCol.ValueType {
+			case collections.ColumnStoreValueInt8, collections.ColumnStoreValueInt16,
+				collections.ColumnStoreValueInt32, collections.ColumnStoreValueInt64,
+				collections.ColumnStoreValueUint8, collections.ColumnStoreValueUint16,
+				collections.ColumnStoreValueUint32, collections.ColumnStoreValueUint64,
+				collections.ColumnStoreValueFloat32, collections.ColumnStoreValueDouble:
+				return true
+			}
+		}
+		return false
 	default:
 		return false
 	}
@@ -5106,8 +5147,9 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 	stmt *SelectStmt,
 	col *collections.Collection,
 	meta collections.CollectionMeta,
-	physTable, physAlias, buildTable, buildAlias string,
+	physTable, physOrigAlias, physAlias, buildTable, buildAlias string,
 	fullPhysSchema, physSchema, buildSchema, buildMem *memTable,
+	colByExact map[string]collections.ColumnStoreColumn,
 	pairs []joinEquiKeyPair,
 	reqCols []string,
 	physKeySlots, buildKeySlots []int,
@@ -5208,7 +5250,7 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 	preGroupPhysSlot := make([]int, 0, len(pairs)+len(acc.grpKeys))
 	for ki := range pairs {
 		pSlot := physKeySlots[ki]
-		preGroupExprs = append(preGroupExprs, &IdentExpr{Parts: []string{physAlias, reqCols[pSlot]}})
+		preGroupExprs = append(preGroupExprs, &IdentExpr{Parts: []string{reqCols[pSlot]}, quotedParts: []bool{true}})
 		preGroupPhysSlot = append(preGroupPhysSlot, pSlot)
 	}
 
@@ -5346,7 +5388,7 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 			})
 			aggPlans[ai] = aggPlanItem{kind: tinyAggCount, preSlot1: slot}
 		case "SUM":
-			if !isPlainNumericForTinyJoinSumAvg(arg, physSchema) {
+			if !isPlainNumericForTinyJoinSumAvg(arg, meta, physSchema, colByExact) {
 				return nil, false, nil
 			}
 			slot := len(preSelect)
@@ -5356,7 +5398,7 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 			})
 			aggPlans[ai] = aggPlanItem{kind: tinyAggSum, preSlot1: slot}
 		case "AVG":
-			if !isPlainNumericForTinyJoinSumAvg(arg, physSchema) {
+			if !isPlainNumericForTinyJoinSumAvg(arg, meta, physSchema, colByExact) {
 				return nil, false, nil
 			}
 			sumSlot := len(preSelect)
@@ -5408,7 +5450,7 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 			}
 		}
 		inPred := &InExpr{
-			Child: &IdentExpr{Parts: []string{physAlias, pk.colName}},
+			Child: &IdentExpr{Parts: []string{pk.colName}, quotedParts: []bool{true}},
 			List:  lits,
 		}
 		if preWhere == nil {
@@ -5418,69 +5460,52 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 		}
 	}
 
+	// Use 1-based positional ordinals in preStmt.GroupBy (matching
+	// cb1b5EvalInnerCorrKeys) so constant integer GROUP BY expressions
+	// resolved from SELECT aliases (e.g. `SELECT 99 AS tag ... GROUP BY tag`)
+	// are never misinterpreted as out-of-range ordinals by the native compiler.
+	preGroupByPos := make([]Expr, len(preGroupExprs))
+	for j := range preGroupExprs {
+		preGroupByPos[j] = &LiteralExpr{Val: query.Int64Value(int64(j + 1))}
+	}
 	preStmt := &SelectStmt{
 		Select:  preSelect,
-		From:    TableRef{Name: physTable, Alias: physAlias},
+		From:    TableRef{Name: physTable, Alias: physOrigAlias},
 		Where:   preWhere,
-		GroupBy: preGroupExprs,
+		GroupBy: preGroupByPos,
 	}
 
+	// Reserve a disjoint half of remaining budget for the native pre-aggregation
+	// plan and stream finalized pre-agg rows directly into `acc` via GroupRowSink
+	// so res.Rows + acc.groups never double-spend ec.budget.limit.
 	remBudget := ec.remainingSpillBudget()
-	opts := ec.opts
-	opts.NullSemantics = query.NullSemanticsSQL
+	var nativeBudget int64
 	if ec.budget != nil && ec.budget.limit > 0 {
 		if remBudget <= 0 {
 			return nil, true, fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used, ec.budget.limit)
 		}
-		opts.MaxMemoryBytes = remBudget
-	}
-	opts.MaxResultBytes = 0
-	opts.OmitRowID = true
-	opts.SkipOrderByDocIDTieBreak = true
-
-	cs, err := compileSelectWithContext(ec.ctx, col, ec.mgr, preStmt, ec.params, opts, DatabaseNameFromContext(ec.ctx))
-	if err != nil {
-		if errors.Is(err, ErrUnsupportedSQL) || errors.Is(err, query.ErrUnsupportedPlan) {
-			return nil, false, nil
-		}
-		return nil, true, err
-	}
-	if len(cs.JoinExtracts) > 0 {
-		return nil, false, nil
-	}
-
-	res, err := cs.Plan.Execute(ec.ctx)
-	if err != nil {
-		if errors.Is(err, ErrUnsupportedSQL) || errors.Is(err, query.ErrUnsupportedPlan) {
-			return nil, false, nil
-		}
-		return nil, true, err
-	}
-
-	if hk := testJoinCTESpillHooks.Load(); hk != nil {
-		if hk.onSmallSidePushdown != nil {
-			hk.onSmallSidePushdown(physTable, pushedColNames, buildPushedMaxDistinct, false)
-		}
-		if hk.onTinyJoinNativeGroupBy != nil {
-			hk.onTinyJoinNativeGroupBy(physTable, len(res.Rows))
+		nativeBudget = remBudget / 2
+		if nativeBudget < 1 {
+			nativeBudget = 1
 		}
 	}
 
-	// Join tiny pre-aggregated result against uniqueBuild and roll up directly
-	// into acc (reusing streamingJoinGroupAcc.finalize() for HAVING/SELECT/ORDER/LIMIT).
 	pKeyBuf := make([]query.Value, len(pairs))
-	for ri, r := range res.Rows {
-		if ri&1023 == 0 {
+	var preRowCount int
+	var sinkCalled bool
+	consumePreRow := func(vals []query.Value) error {
+		preRowCount++
+		if preRowCount&1023 == 0 {
 			if cErr := ec.ctx.Err(); cErr != nil {
-				return nil, true, cErr
+				return cErr
 			}
 		}
-		if len(r.Values) < len(preSelect) {
-			continue
+		if len(vals) < len(preSelect) {
+			return nil
 		}
 		allNonNull := true
 		for ki := range pairs {
-			v := r.Values[ki]
+			v := vals[ki]
 			if v.IsNullOrMissing() {
 				allNonNull = false
 				break
@@ -5488,11 +5513,11 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 			pKeyBuf[ki] = v
 		}
 		if !allNonNull {
-			continue
+			return nil
 		}
 		cands := uniqueBuild[joinSpillHashTuple(pKeyBuf, 0)]
 		if len(cands) == 0 {
-			continue
+			return nil
 		}
 		matchedIdx := -1
 		for _, bIdx := range cands {
@@ -5510,7 +5535,7 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 			}
 		}
 		if matchedIdx < 0 {
-			continue
+			return nil
 		}
 		bRow := buildMem.rows[matchedIdx]
 
@@ -5519,11 +5544,11 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 			if gsSrc.fromBuild {
 				v, bErr := gsSrc.buildCE.eval(bRow)
 				if bErr != nil {
-					return nil, true, bErr
+					return bErr
 				}
 				acc.keyBuf[gi] = v
 			} else {
-				acc.keyBuf[gi] = r.Values[gsSrc.preIdx]
+				acc.keyBuf[gi] = vals[gsSrc.preIdx]
 			}
 		}
 
@@ -5534,7 +5559,7 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 				var gErr error
 				gs, gErr = acc.newGroup(nil)
 				if gErr != nil {
-					return nil, true, gErr
+					return gErr
 				}
 				acc.groups = append(acc.groups, gs)
 			} else {
@@ -5553,7 +5578,7 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 				var gErr error
 				gs, gErr = acc.newGroup(kCopy)
 				if gErr != nil {
-					return nil, true, gErr
+					return gErr
 				}
 				acc.groups = append(acc.groups, gs)
 				acc.buckets[h] = append(acc.buckets[h], gs)
@@ -5564,24 +5589,27 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 		for ai, ap := range aggPlans {
 			switch ap.kind {
 			case tinyAggCount:
-				v := r.Values[ap.preSlot1]
+				v := vals[ap.preSlot1]
 				if v.Kind == query.KindInt64 && v.I64 > 0 {
 					gs.accs[ai].count += v.I64
 				}
 			case tinyAggSum:
-				v := r.Values[ap.preSlot1]
+				v := vals[ap.preSlot1]
 				if !v.IsNullOrMissing() {
 					gs.accs[ai].add(v)
 				}
 			case tinyAggAvg:
-				sumV := r.Values[ap.preSlot1]
-				cntV := r.Values[ap.preSlot2]
+				sumV := vals[ap.preSlot1]
+				cntV := vals[ap.preSlot2]
 				if cntV.Kind == query.KindInt64 && cntV.I64 > 0 && !sumV.IsNullOrMissing() {
+					prevCnt := gs.accs[ai].count
 					gs.accs[ai].add(sumV)
-					gs.accs[ai].count += cntV.I64 - 1
+					if gs.accs[ai].count > prevCnt {
+						gs.accs[ai].count += cntV.I64 - 1
+					}
 				}
 			case tinyAggMin, tinyAggMax:
-				v := r.Values[ap.preSlot1]
+				v := vals[ap.preSlot1]
 				if v.IsNullOrMissing() {
 					continue
 				}
@@ -5606,7 +5634,7 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 					if delta := newBytes - oldBytes; delta > 0 {
 						if bErr := acc.ec.budget.addBytes(delta); bErr != nil {
 							acc.ec.budget.releaseBytes(delta)
-							return nil, true, bErr
+							return bErr
 						}
 						acc.groupMemBytes += delta
 					} else if delta < 0 {
@@ -5618,7 +5646,7 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 				}
 				gs.accs[ai].add(v)
 			case tinyAggCountDistinctPreKey:
-				v := r.Values[ap.preSlot1]
+				v := vals[ap.preSlot1]
 				if v.IsNullOrMissing() {
 					continue
 				}
@@ -5643,7 +5671,7 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 				}
 				if bErr := acc.ec.budget.addBytes(inc); bErr != nil {
 					acc.ec.budget.releaseBytes(inc)
-					return nil, true, bErr
+					return bErr
 				}
 				acc.groupMemBytes += inc
 				gs.distinctMem[ai] += inc
@@ -5651,9 +5679,75 @@ func (ec *extendedExecCtx) tryExecTinyUniqueJoinNativeGroupBy(
 				gs.accs[ai].add(vOwned)
 			}
 		}
+		return nil
 	}
 
-	res.Rows = nil
+	opts := ec.opts
+	opts.NullSemantics = query.NullSemanticsSQL
+	opts.MaxMemoryBytes = nativeBudget
+	opts.MaxResultBytes = 0
+	opts.OmitRowID = true
+	opts.SkipOrderByDocIDTieBreak = true
+	opts.GroupRowSink = func(r query.Row) error {
+		sinkCalled = true
+		return consumePreRow(r.Values)
+	}
+
+	cs, err := compileSelectWithContext(ec.ctx, col, ec.mgr, preStmt, ec.params, opts, DatabaseNameFromContext(ec.ctx))
+	if err != nil {
+		if errors.Is(err, ErrUnsupportedSQL) || errors.Is(err, query.ErrUnsupportedPlan) {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	if len(cs.JoinExtracts) > 0 {
+		return nil, false, nil
+	}
+
+	var nativeReserved int64
+	releaseNativeReserve := func() {
+		if nativeReserved > 0 {
+			ec.budget.releaseBytes(nativeReserved)
+			nativeReserved = 0
+		}
+	}
+	if nativeBudget > 0 && ec.budget != nil && ec.budget.limit > 0 {
+		if rErr := ec.budget.addBytes(nativeBudget); rErr != nil {
+			ec.budget.releaseBytes(nativeBudget)
+			return nil, true, rErr
+		}
+		nativeReserved = nativeBudget
+	}
+	defer releaseNativeReserve()
+
+	res, err := cs.Plan.Execute(ec.ctx)
+	if err != nil {
+		releaseNativeReserve()
+		if !sinkCalled && (errors.Is(err, ErrUnsupportedSQL) || errors.Is(err, query.ErrUnsupportedPlan)) {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	if !sinkCalled {
+		for _, r := range res.Rows {
+			if cErr := consumePreRow(r.Values); cErr != nil {
+				releaseNativeReserve()
+				return nil, true, cErr
+			}
+		}
+		res.Rows = nil
+	}
+	releaseNativeReserve()
+
+	if hk := testJoinCTESpillHooks.Load(); hk != nil {
+		if hk.onSmallSidePushdown != nil {
+			hk.onSmallSidePushdown(physTable, pushedColNames, buildPushedMaxDistinct, false)
+		}
+		if hk.onTinyJoinNativeGroupBy != nil {
+			hk.onTinyJoinNativeGroupBy(physTable, preRowCount)
+		}
+	}
+
 	releaseUnique()
 	outTbl, fErr := acc.finalize()
 	return outTbl, true, fErr
@@ -6309,9 +6403,13 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 			// result against buildMem (50x-90x faster than single-threaded row scan).
 			if j.Kind == query.JoinInner && hasAgg && rnHint == nil && len(buildPushedKeys) == len(pairs) &&
 				nonNullBuildRows > 0 && nonNullBuildRows <= tinyJoinNativeGroupByMaxBuildRows {
+				physOrigAlias := stmt.From.Alias
+				if !physOnLeft {
+					physOrigAlias = j.Alias
+				}
 				if tbl, handled, gErr := ec.tryExecTinyUniqueJoinNativeGroupBy(
-					stmt, col, meta, physTable, physAlias, buildTable, buildAlias,
-					fullPhysSchema, physSchema, buildSchema, buildMem,
+					stmt, col, meta, physTable, physOrigAlias, physAlias, buildTable, buildAlias,
+					fullPhysSchema, physSchema, buildSchema, buildMem, colByExact,
 					pairs, reqCols, physKeySlots, buildKeySlots, buildPushedKeys, buildPushedMaxDistinct,
 					physOnlyWhere, j.OnExpr, acc,
 				); gErr != nil || handled {

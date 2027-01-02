@@ -2558,12 +2558,13 @@ func (ec *extendedExecCtx) decorrelateScalarAggSubquery(n *SubqueryExpr, outer *
 	}
 
 	// Build local CTE scope and validate no outer references outside WHERE.
-	scopeCTEs := ec.ctes
+	scopeCTEs := ec.allCTESchemas()
 	if len(sub.With) > 0 {
-		scopeCTEs = make(map[string]*memTable, len(ec.ctes)+len(sub.With))
-		for k, v := range ec.ctes {
-			scopeCTEs[k] = v
+		copied := make(map[string]*memTable, len(scopeCTEs)+len(sub.With))
+		for k, v := range scopeCTEs {
+			copied[k] = v
 		}
+		scopeCTEs = copied
 		for _, cte := range sub.With {
 			if cte.Query != nil {
 				cAliases, cCols := collectInnerScope(cte.Query, ec.mgr, scopeCTEs)
@@ -3118,12 +3119,13 @@ func (ec *extendedExecCtx) cb1b5ExtractPureExistsCorrelation(
 			return nil, nil, nil, false
 		}
 	}
-	scopeCTEs := ec.ctes
+	scopeCTEs := ec.allCTESchemas()
 	if len(sub.With) > 0 {
-		scopeCTEs = make(map[string]*memTable, len(ec.ctes)+len(sub.With))
-		for k, v := range ec.ctes {
-			scopeCTEs[k] = v
+		copied := make(map[string]*memTable, len(scopeCTEs)+len(sub.With))
+		for k, v := range scopeCTEs {
+			copied[k] = v
 		}
+		scopeCTEs = copied
 		for _, cte := range sub.With {
 			if cte.Query != nil {
 				cAliases, cCols := collectInnerScope(cte.Query, ec.mgr, scopeCTEs)
@@ -3502,6 +3504,10 @@ func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, out
 	aliasedOuter.databaseName = DatabaseNameFromContext(ec.ctx)
 	aliasedOuter.catalogCtx = ec.ctx
 	aliasedOuter.sessionLookup = SessionParamLookupFromContext(ec.ctx)
+	var savedBudgetBeforeExists int64
+	if ec.budget != nil {
+		savedBudgetBeforeExists = ec.budget.used
+	}
 	directDomain := cb1b5ExtractDirectOuterDomain(conjs, aliasedOuter.isUUIDColumn)
 	outerDomain, addedCand := ec.cb1b5ExtractMemTableCandidateDomain(outerTbl, aliasedOuter, outerCorrExprs, directDomain)
 	defer outerDomain.Release()
@@ -3517,10 +3523,6 @@ func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, out
 		return nil, false, nil
 	}
 
-	var savedBudgetBeforeExists int64
-	if ec.budget != nil {
-		savedBudgetBeforeExists = ec.budget.used
-	}
 	trySpilledCTEFallback := func(origErr error) (*memTable, bool, error) {
 		if isDerived || !errors.Is(origErr, query.ErrMemoryLimitExceeded) || !ec.canUseJoinCTESpill() {
 			return nil, false, origErr
@@ -3538,6 +3540,10 @@ func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, out
 	innerTbl, innerSpill, err := ec.cb1b5EvalInnerCorrKeysSpillable(targetEx.Query, innerOnly, innerCorrExprs, domainPreds)
 	if err != nil {
 		if errors.Is(err, ErrUnsupportedSQL) {
+			outerDomain.Release()
+			if ec.budget != nil {
+				ec.budget.used = savedBudgetBeforeExists
+			}
 			return nil, false, nil
 		}
 		return trySpilledCTEFallback(err)
@@ -3548,6 +3554,10 @@ func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, out
 
 	needSpill := innerSpill != nil || cb1b5ShouldSpillExists(len(outerTbl.rows), len(innerTbl.rows), k, ec.budget)
 	if !needSpill && !addedCand {
+		outerDomain.Release()
+		if ec.budget != nil {
+			ec.budget.used = savedBudgetBeforeExists
+		}
 		return nil, false, nil
 	}
 
@@ -3555,6 +3565,10 @@ func (ec *extendedExecCtx) cb1b5TryOuterDerivedOrCTEExists(stmt *SelectStmt, out
 	for i, oe := range outerCorrExprs {
 		ce, cErr := compileMemExpr(oe, aliasedOuter, ec.params)
 		if cErr != nil {
+			outerDomain.Release()
+			if ec.budget != nil {
+				ec.budget.used = savedBudgetBeforeExists
+			}
 			return nil, false, nil
 		}
 		outerCorrCEs[i] = ce
@@ -4069,6 +4083,14 @@ func (ec *extendedExecCtx) cb1b5TryDecorrelateWithOuterDomain(
 									if ri != i && !exprIsInfallibleNoSideEffects(rc) {
 										allOtherInfallible = false
 										break
+									}
+								}
+								if allOtherInfallible {
+									for _, oe := range oc {
+										if !exprIsInfallibleNoSideEffects(oe) {
+											allOtherInfallible = false
+											break
+										}
 									}
 								}
 								if allOtherInfallible {

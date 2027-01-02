@@ -2608,6 +2608,30 @@ func TestCB1B13_Q027_Q014_Q007_Q073_Q100(t *testing.T) {
 			t.Fatalf("LEFT JOIN MUST decline native GROUP BY rewrite, got %d activations", n)
 		}
 		cb1b6AssertRowsEqual(t, "left_join_declined", gotLeft, wantLeft)
+
+		// 6. Constant integer GROUP BY alias (e.g. `SELECT 99 AS tag ... GROUP BY tag`)
+		// must NOT fail with ErrSyntax ordinal error in preStmt.GroupBy.
+		qConstGrp := `WITH v(sv) AS (VALUES (1), (2))
+			SELECT 99 AS tag, COUNT(*) AS cnt
+			FROM hits h
+			INNER JOIN v ON h.SilverlightVersion3 = v.sv
+			GROUP BY tag`
+		wantConstGrp := evalStd(qConstGrp)
+		gotConstGrp := cb1b6QueryRows(t, refDB, qConstGrp)
+		cb1b6AssertRowsEqual(t, "const_int_alias_groupby", gotConstGrp, wantConstGrp)
+
+		// 7. Derived CTE subquery with swapped ColumnAliases ((SELECT * FROM d) AS y(b, a))
+		// must preserve aliased column mapping in NOT EXISTS inner correlation evaluation.
+		qColAliasSwap := `WITH d(a, b) AS (VALUES (1, 10), (2, 20), (10, 99))
+			SELECT x.a, x.b
+			FROM d x
+			WHERE NOT EXISTS (
+				SELECT 1 FROM (SELECT * FROM d) AS y(b, a) WHERE y.a = x.a
+			)
+			ORDER BY x.a`
+		wantSwap := evalStd(qColAliasSwap)
+		gotSwap := cb1b6QueryRows(t, refDB, qColAliasSwap)
+		cb1b6AssertRowsEqual(t, "cte_derived_column_aliases_swap_not_exists", gotSwap, wantSwap)
 	})
 
 	spillDirsMu.Lock()

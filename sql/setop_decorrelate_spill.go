@@ -59,6 +59,12 @@ var (
 	cb1b10SelfCTEScalarAggStreamOps  atomic.Int64
 )
 
+func init() {
+	tryEvalSelfCTEScalarAggHook = func(ec *extendedExecCtx, stmt *SelectStmt, outer *outerScope) (*memTable, bool, error) {
+		return ec.cb1b10TryEvalSelfCTEScalarAgg(stmt, outer, false, nil)
+	}
+}
+
 // cb1b5OuterDomainInLimits returns the memory-budgeted maximum number of distinct
 // scalar IN-list keys and string payload bytes for outer-driven columnar semi/anti
 // filter pushdown (query/exec_columnar_filter.go colPredIntIn / colPredDictIn).

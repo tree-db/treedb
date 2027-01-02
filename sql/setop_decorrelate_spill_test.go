@@ -1333,44 +1333,18 @@ func TestCB1B10_BudgetedOuterInList_SelfCTEScalarAgg_AndScalarSubqueryPreFold(t 
 			t.Fatalf("q076 reference unexpected: %v", want)
 		}
 
-		// Execute cb1b10TryEvalSelfCTEScalarAgg under tight 512 KiB budget
-		// (where materializing 9,000+ rows of ur in RAM would exceed budget).
-		stmt := cb1b5ParseSelect(t, q076)
-		opts := query.QueryOptions{
-			NullSemantics:  query.NullSemanticsSQL,
-			MaxMemoryBytes: 512 << 10,
-		}
-		ec := &extendedExecCtx{
-			ctx:    context.Background(),
-			mgr:    mgr,
-			opts:   opts,
-			budget: newMemBudget(opts),
-			ctes:   make(map[string]*memTable),
-		}
+		// Execute q076 end-to-end through the public SQL path (evalSelectWithModeHint ->
+		// tryEvalSelfCTEScalarAggHook -> cb1b10TryEvalSelfCTEScalarAgg) under a tight
+		// 512 KiB budget where eager ec.ctes["ur"] materialization of 9,000+ rows would OOM.
+		tightDB := OpenDB(mgr, WithMaxMemoryBytes(512<<10))
+		defer func() { _ = tightDB.Close() }()
 		streamBefore := cb1b10SelfCTEScalarAggStreamOps.Load()
-		tbl, handled, err := ec.cb1b10TryEvalSelfCTEScalarAgg(stmt, nil, false, nil)
-		if err != nil {
-			t.Fatalf("cb1b10TryEvalSelfCTEScalarAgg err: %v", err)
-		}
-		if !handled {
-			t.Fatalf("expected cb1b10TryEvalSelfCTEScalarAgg handled=true for q076")
-		}
+		got := cb1b5ReadAllRows(t, tightDB, q076)
 		if cb1b10SelfCTEScalarAggStreamOps.Load() <= streamBefore {
-			t.Fatalf("expected cb1b10SelfCTEScalarAggStreamOps to increment")
-		}
-		got := make([][]string, len(tbl.rows))
-		for i, r := range tbl.rows {
-			got[i] = make([]string, len(r))
-			for j, v := range r {
-				if v.IsNullOrMissing() {
-					got[i][j] = "<NULL>"
-				} else {
-					got[i][j] = fmt.Sprintf("%v", v.I64)
-				}
-			}
+			t.Fatalf("expected cb1b10SelfCTEScalarAggStreamOps to increment via end-to-end SQL path")
 		}
 		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("q076 streamed mismatch: got %v, want %v", got, want)
+			t.Fatalf("q076 end-to-end streamed mismatch: got %v, want %v", got, want)
 		}
 	})
 

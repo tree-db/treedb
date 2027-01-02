@@ -947,6 +947,88 @@ func (ec *extendedExecCtx) allCTESchemas() map[string]*memTable {
 	return merged
 }
 
+func (ec *extendedExecCtx) totalSpillCacheBytes() int64 {
+	if ec == nil || len(ec.spilledCTEs) == 0 {
+		return 0
+	}
+	var sum int64
+	for _, rel := range ec.spilledCTEs {
+		if rel != nil && rel.cachedMatBytes > 0 {
+			sum += rel.cachedMatBytes
+		}
+	}
+	return sum
+}
+
+func (ec *extendedExecCtx) selectMayReferenceView(stmt *SelectStmt) bool {
+	if ec == nil || ec.mgr == nil || stmt == nil {
+		return false
+	}
+	var walk func(s *SelectStmt, localCTEs map[string]bool) bool
+	walk = func(s *SelectStmt, localCTEs map[string]bool) bool {
+		if s == nil {
+			return false
+		}
+		if len(s.With) > 0 {
+			nextLocal := make(map[string]bool, len(localCTEs)+len(s.With))
+			for k, v := range localCTEs {
+				nextLocal[k] = v
+			}
+			for _, cte := range s.With {
+				if walk(cte.Query, nextLocal) {
+					return true
+				}
+				nextLocal[cte.Name] = true
+			}
+			localCTEs = nextLocal
+		}
+		checkTable := func(name string) bool {
+			if name == "" || localCTEs[name] || ec.hasCTE(name) {
+				return false
+			}
+			_, found, err := LookupViewSelect(ec.ctx, ec.mgr, name)
+			return err != nil || found
+		}
+		if s.From.Subquery != nil {
+			if walk(s.From.Subquery, localCTEs) {
+				return true
+			}
+		} else if checkTable(s.From.Name) {
+			return true
+		}
+		if s.Join != nil {
+			if s.Join.Subquery != nil {
+				if walk(s.Join.Subquery, localCTEs) {
+					return true
+				}
+			} else if checkTable(s.Join.Table) {
+				return true
+			}
+		}
+		for _, ej := range s.ExtraJoins {
+			if ej.Subquery != nil {
+				if walk(ej.Subquery, localCTEs) {
+					return true
+				}
+			} else if checkTable(ej.Table) {
+				return true
+			}
+		}
+		if s.recursive != nil && walk(s.recursive.term, localCTEs) {
+			return true
+		}
+		if s.setOp != nil {
+			for _, br := range s.setOp.branches {
+				if walk(br.rhs, localCTEs) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(stmt, nil)
+}
+
 func (ec *extendedExecCtx) materializeSpilledCTE(rel *spilledCTERel, alias, tableName string) (*memTable, error) {
 	if rel == nil {
 		return nil, nil
@@ -2064,6 +2146,7 @@ func (ec *extendedExecCtx) tryEvalSpilledSetOpCTE(cte *CTEDef, partHint string) 
 	if ec.budget != nil {
 		savedBudget = ec.budget.used
 	}
+	savedSpillCache := ec.totalSpillCacheBytes()
 	lMem, lSpill, lCEs, outSchema, err := resolveBranch(q)
 	if err != nil {
 		return nil, nil, true, err
@@ -2077,7 +2160,7 @@ func (ec *extendedExecCtx) tryEvalSpilledSetOpCTE(cte *CTEDef, partHint string) 
 	for i := range outSchema.columns {
 		if outSchema.isDecodedJSON(i) || rSchema.isDecodedJSON(i) || outSchema.isJSONB(i) != rSchema.isJSONB(i) {
 			if ec.budget != nil {
-				ec.budget.used = savedBudget
+				ec.budget.used = savedBudget + (ec.totalSpillCacheBytes() - savedSpillCache)
 			}
 			return nil, nil, false, nil
 		}
@@ -4477,6 +4560,9 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 			addDeclaredPhysCol(f.Name)
 		}
 	}
+	for _, cn := range collectionDeclaredColumnNames(meta) {
+		addDeclaredPhysCol(cn)
+	}
 	// Include synthetic physical columns (_id, _doc) that the standard table
 	// loader exposes when requested, so an unqualified _id/_doc on a left
 	// physical table triggers fallback instead of silently binding to the right
@@ -4510,16 +4596,36 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 	if ec.budget != nil {
 		savedBudgetBeforeBuild = ec.budget.used
 	}
+	savedSpillCacheBeforeBuild := ec.totalSpillCacheBytes()
 	rollbackBuildBudget := func() {
 		if buildSubquery != nil && ec.budget != nil {
-			ec.budget.used = savedBudgetBeforeBuild
+			ec.budget.used = savedBudgetBeforeBuild + (ec.totalSpillCacheBytes() - savedSpillCacheBeforeBuild)
 		}
 	}
 	var buildMem *memTable
 	var buildSpill *spilledCTERel
 	var buildOwned bool
 	if buildSubquery != nil {
-		if selectHasAdvisoryLocks(buildSubquery) || selectHasVolatileExprs(buildSubquery) {
+		// Reject joins with no candidate column=column equality conjuncts BEFORE
+		// evaluating buildSubquery, and decline views (which may wrap volatile
+		// expressions like nextval()) so speculative evaluation never runs twice.
+		if j.OnExpr != nil {
+			hasEqCand := false
+			for _, conj := range splitJoinConjuncts(j.OnExpr, nil) {
+				if be, ok := conj.(*BinaryExpr); ok && be.Op == query.OpEq {
+					if _, lok := be.Left.(*IdentExpr); lok {
+						if _, rok := be.Right.(*IdentExpr); rok {
+							hasEqCand = true
+							break
+						}
+					}
+				}
+			}
+			if !hasEqCand {
+				return nil, false, nil
+			}
+		}
+		if selectHasAdvisoryLocks(buildSubquery) || selectHasVolatileExprs(buildSubquery) || ec.selectMayReferenceView(buildSubquery) {
 			return nil, false, nil
 		}
 		// Try streaming spillable native evaluation first for large derived subqueries (e.g., q079 p).

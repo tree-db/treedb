@@ -1742,4 +1742,18 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 		got := cb1b6QueryRows(t, tightDB, q)
 		cb1b6AssertRowsEqual(t, "projected_join_window_frame_offset", got, want)
 	})
+
+	// treedb-autoreview P1: speculative physical join must not evaluate a view
+	// containing nextval() twice when the outer join has no equijoin predicate.
+	t.Run("speculative_physical_join_view_nextval_no_double_eval", func(t *testing.T) {
+		cb1b6ExecMust(t, refDB, `CREATE VIEW cb1b6_v_vol_seq AS SELECT nextval('cb1b6_view_vol_seq') AS v`)
+		q := `SELECT COUNT(*) AS cnt
+			FROM hits h
+			INNER JOIN (SELECT v FROM cb1b6_v_vol_seq) d ON h.RegionID > d.v`
+		_ = cb1b6QueryRows(t, tightDB, q)
+		cur := cb1b6QueryRows(t, refDB, `SELECT nextval('cb1b6_view_vol_seq')`)
+		if len(cur) != 1 || cur[0][0] != int64(2) {
+			t.Fatalf("expected view nextval() to have executed once (next=2), got %v", cur)
+		}
+	})
 }

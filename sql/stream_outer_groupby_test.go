@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -196,9 +198,7 @@ func TestStreamOuterGroupBy_Q015_Q039_Q086_Q095_Q099_BoundedMemParity(t *testing
 	tightDB := OpenDB(mgr, WithMaxMemoryBytes(tightMem))
 	defer tightDB.Close()
 
-	// Note: q015 is tested directly through tryEvalStreamingOuterGroupBy until
-	// the 6-line hook move above `if stmt.setOp != nil` lands in sql/subquery.go
-	// (Option B). q039, q086, q095, and q099 run end-to-end through stdsql.DB.
+	// All 5 queries (including q015 UNION ALL) run end-to-end through stdsql.DB.
 	q015 := func(tbl string) string {
 		return fmt.Sprintf(`
 			WITH per_user AS (
@@ -298,7 +298,7 @@ func TestStreamOuterGroupBy_Q015_Q039_Q086_Q095_Q099_BoundedMemParity(t *testing
 		`, tbl)
 	}
 
-	// q015: populated + empty table parity via direct hook call.
+	// q015: populated + empty table parity end-to-end through stdsql.DB.
 	t.Run("q015_dual_branch_union_all", func(t *testing.T) {
 		sqlText := q015("hits")
 		if _, err := runWithoutHook(t, mgr, sqlText, tightMem); !errors.Is(err, query.ErrMemoryLimitExceeded) {
@@ -309,14 +309,11 @@ func TestStreamOuterGroupBy_Q015_Q039_Q086_Q095_Q099_BoundedMemParity(t *testing
 			t.Fatalf("reference q015 failed: %v", err)
 		}
 		beforeHits := streamOuterGroupByHits.Load()
-		gotTbl, handled, err := runHookDirectly(t, mgr, sqlText, tightMem)
-		if err != nil || !handled {
-			t.Fatalf("streaming q015 handled=%v err=%v", handled, err)
-		}
+		got := cb1b4QueryRows(t, tightDB, sqlText)
 		if streamOuterGroupByHits.Load() <= beforeHits {
-			t.Fatalf("expected streamOuterGroupByHits to increment for q015")
+			t.Fatalf("expected streamOuterGroupByHits to increment for q015 via stdsql.DB")
 		}
-		assertSQLRowsEqual(t, "q015_populated", memTableToAnyRows(gotTbl), memTableToAnyRows(refTbl))
+		assertSQLRowsEqual(t, "q015_populated", got, memTableToAnyRows(refTbl))
 
 		// 0-row empty table: branch 1 emits 0 rows, branch 2 emits [99, 0, NULL].
 		emptySQL := q015("hits_empty")
@@ -324,13 +321,10 @@ func TestStreamOuterGroupBy_Q015_Q039_Q086_Q095_Q099_BoundedMemParity(t *testing
 		if err != nil {
 			t.Fatalf("reference empty q015 failed: %v", err)
 		}
-		gotEmpty, handled, err := runHookDirectly(t, mgr, emptySQL, tightMem)
-		if err != nil || !handled {
-			t.Fatalf("streaming empty q015 handled=%v err=%v", handled, err)
-		}
-		assertSQLRowsEqual(t, "q015_empty", memTableToAnyRows(gotEmpty), memTableToAnyRows(refEmpty))
+		gotEmpty := cb1b4QueryRows(t, tightDB, emptySQL)
+		assertSQLRowsEqual(t, "q015_empty", gotEmpty, memTableToAnyRows(refEmpty))
 		wantEmpty := [][]any{{int64(99), int64(0), nil}}
-		assertSQLRowsEqual(t, "q015_empty_exact", memTableToAnyRows(gotEmpty), wantEmpty)
+		assertSQLRowsEqual(t, "q015_empty_exact", gotEmpty, wantEmpty)
 	})
 
 	// End-to-end SQL tests for q039, q086, q095, q099.
@@ -347,8 +341,18 @@ func TestStreamOuterGroupBy_Q015_Q039_Q086_Q095_Q099_BoundedMemParity(t *testing
 		t.Run(tc.name, func(t *testing.T) {
 			sqlText := tc.build("hits")
 			// Confirm unstreamed materialization blows the 2 MiB budget.
+			// Note: for q039, disabling tryEvalStreamingOuterGroupByHook alone still
+			// allows T2 CTE-pair streaming of uv->c inside the WITH loop, so verify
+			// uv materialization directly exceeds 2 MiB when q039 succeeds.
 			if _, err := runWithoutHook(t, mgr, sqlText, tightMem); !errors.Is(err, query.ErrMemoryLimitExceeded) {
-				t.Fatalf("%s: expected unstreamed execution under 2 MiB to fail with ErrMemoryLimitExceeded, got %v", tc.name, err)
+				if tc.name == "q039_3stage_uv_c_depth_class" && err == nil {
+					uvOnly := `SELECT CounterID, UserID, COUNT(*) AS views FROM hits GROUP BY CounterID, UserID`
+					if _, uvErr := runWithoutHook(t, mgr, uvOnly, tightMem); !errors.Is(uvErr, query.ErrMemoryLimitExceeded) {
+						t.Fatalf("%s: expected unstreamed uv under 2 MiB to fail with ErrMemoryLimitExceeded, got %v", tc.name, uvErr)
+					}
+				} else {
+					t.Fatalf("%s: expected unstreamed execution under 2 MiB to fail with ErrMemoryLimitExceeded, got %v", tc.name, err)
+				}
 			}
 			refTbl, err := runWithoutHook(t, mgr, sqlText, largeMem)
 			if err != nil {
@@ -876,4 +880,354 @@ func TestStreamOuterGroupBy_DeclinesAndSemantics(t *testing.T) {
 		}
 		assertSQLRowsEqual(t, "mixed_json_minmax_parity", gotMixed, refMixed)
 	})
+}
+
+func assertNoLeakedCB1B8SpillDirs(t *testing.T) {
+	t.Helper()
+	entries, err := os.ReadDir(os.TempDir())
+	if err != nil {
+		t.Fatalf("ReadDir(temp): %v", err)
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if strings.HasPrefix(name, "treedb-sog-") || strings.HasPrefix(name, "treedb-win-runsum-") {
+			t.Fatalf("leaked spill temp dir: %s", filepath.Join(os.TempDir(), name))
+		}
+	}
+}
+
+func TestQ015_SetOpMetadataReconciliationAndLimitZero(t *testing.T) {
+	_, db, cleanup := setupStreamOuterHitsDB(t, 120)
+	defer cleanup()
+	defer assertNoLeakedCB1B8SpillDirs(t)
+
+	prevHook := tryEvalStreamingOuterGroupByHook
+	defer func() { tryEvalStreamingOuterGroupByHook = prevHook }()
+
+	// Branch 1 emits decoded JSON string; branch 2 emits JSONB or plain text.
+	jsonUnionSQL := `
+		WITH u AS (
+			SELECT UserID, COUNT(*) AS cnt
+			FROM hits
+			GROUP BY UserID
+		)
+		SELECT JSON_EXTRACT('{"s":"hello"}', '$.s') AS v, COUNT(*) AS c
+		FROM u
+		GROUP BY JSON_EXTRACT('{"s":"hello"}', '$.s')
+		UNION ALL
+		SELECT CAST('{"k":1}' AS JSONB) AS v, COUNT(*) AS c
+		FROM u
+		ORDER BY c DESC
+	`
+	tryEvalStreamingOuterGroupByHook = nil
+	refJSON := cb1b4QueryRows(t, db, jsonUnionSQL)
+	tryEvalStreamingOuterGroupByHook = prevHook
+	beforeHits := streamOuterGroupByHits.Load()
+	gotJSON := cb1b4QueryRows(t, db, jsonUnionSQL)
+	if streamOuterGroupByHits.Load() <= beforeHits {
+		t.Fatalf("expected streaming path for UNION ALL JSON metadata reconciliation")
+	}
+	assertSQLRowsEqual(t, "q015_json_reconcile", gotJSON, refJSON)
+
+	// Branch 1 emits PGArray; branch 2 emits non-array scalar -> scalarTypes cleared safely.
+	scalarMixSQL := `
+		WITH u AS (
+			SELECT UserID, COUNT(*) AS cnt
+			FROM hits
+			GROUP BY UserID
+		)
+		SELECT CAST(COUNT(*) AS INT) AS v, 1 AS tag
+		FROM u
+		UNION ALL
+		SELECT CAST(COUNT(*) AS TEXT) AS v, 2 AS tag
+		FROM u
+		ORDER BY tag
+	`
+	tryEvalStreamingOuterGroupByHook = nil
+	refMix := cb1b4QueryRows(t, db, scalarMixSQL)
+	tryEvalStreamingOuterGroupByHook = prevHook
+	gotMix := cb1b4QueryRows(t, db, scalarMixSQL)
+	assertSQLRowsEqual(t, "q015_scalar_mix", gotMix, refMix)
+
+	// Trailing LIMIT 0 on UNION ALL must return 0 rows and skip streaming hook.
+	limitZeroSQL := `
+		WITH u AS (
+			SELECT UserID, COUNT(*) AS cnt
+			FROM hits
+			GROUP BY UserID
+		)
+		SELECT COUNT(*) AS c FROM u
+		UNION ALL
+		SELECT COUNT(*) AS c FROM u
+		LIMIT 0
+	`
+	beforeHits = streamOuterGroupByHits.Load()
+	gotZero := cb1b4QueryRows(t, db, limitZeroSQL)
+	if streamOuterGroupByHits.Load() != beforeHits {
+		t.Fatalf("expected LIMIT 0 UNION ALL to decline streaming hook")
+	}
+	if len(gotZero) != 0 {
+		t.Fatalf("expected 0 rows for LIMIT 0 UNION ALL, got %v", gotZero)
+	}
+}
+
+func TestQ010_SingleConsumerCTEPairStreaming(t *testing.T) {
+	// 12,000 rows with 12,000 distinct (ClientIP, UserID) pairs overflows a 1 MiB
+	// budget when materializing m into ec.ctes["m"], proving CTE-pair streaming.
+	mgr, db, cleanup := setupStreamOuterHitsDB(t, 12000)
+	defer cleanup()
+	defer assertNoLeakedCB1B8SpillDirs(t)
+
+	cb1b4ExecMust(t, db, `CREATE TABLE ip_info (ClientIP INT NOT NULL, label TEXT NOT NULL) ENGINE = column`)
+	for ip := 0; ip < 13; ip++ {
+		cb1b4ExecMust(t, db, fmt.Sprintf(`INSERT INTO ip_info VALUES (%d, 'ip_%02d')`, ip, ip))
+	}
+
+	const tightMem = int64(1 << 20)
+	const largeMem = int64(64 << 20)
+	tightDB := OpenDB(mgr, WithMaxMemoryBytes(tightMem))
+	defer tightDB.Close()
+
+	q010 := func(tbl string) string {
+		return fmt.Sprintf(`
+			WITH m AS (
+				SELECT ClientIP, UserID, COUNT(*) AS hits
+				FROM %s
+				GROUP BY ClientIP, UserID
+			),
+			p AS (
+				SELECT ClientIP, COUNT(*) AS users, SUM(hits) AS total_hits
+				FROM m
+				GROUP BY ClientIP
+				ORDER BY total_hits DESC, ClientIP ASC
+				LIMIT 10
+			),
+			info AS (
+				SELECT ClientIP, label FROM ip_info
+			)
+			SELECT p.ClientIP, p.users, p.total_hits, info.label
+			FROM p
+			JOIN info ON p.ClientIP = info.ClientIP
+			ORDER BY p.total_hits DESC, p.ClientIP ASC
+		`, tbl)
+	}
+
+	sqlText := q010("hits")
+	// Verify unstreamed execution fails under tight 1 MiB budget.
+	refTbl, err := runWithoutHook(t, mgr, sqlText, largeMem)
+	if err != nil {
+		t.Fatalf("q010 reference failed: %v", err)
+	}
+	if _, err := runWithoutHook(t, mgr, sqlText, tightMem); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		// Note: runWithoutHook still runs the WITH loop; prove tightMem is tight enough
+		// by verifying direct materialization of m alone exceeds tightMem.
+		mOnly := `SELECT ClientIP, UserID, COUNT(*) AS hits FROM hits GROUP BY ClientIP, UserID`
+		if _, mErr := runWithoutHook(t, mgr, mOnly, tightMem); !errors.Is(mErr, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected m materialization under 1 MiB to exceed memory limit, got %v (q010 err=%v)", mErr, err)
+		}
+	}
+
+	beforePair := streamCTEPairHits.Load()
+	got := cb1b4QueryRows(t, tightDB, sqlText)
+	if streamCTEPairHits.Load() <= beforePair {
+		t.Fatalf("expected streamCTEPairHits to increment for q010")
+	}
+	assertSQLRowsEqual(t, "q010_cte_pair_streaming", got, memTableToAnyRows(refTbl))
+
+	// Empty table parity.
+	emptySQL := q010("hits_empty")
+	refEmpty, err := runWithoutHook(t, mgr, emptySQL, largeMem)
+	if err != nil {
+		t.Fatalf("q010 empty reference failed: %v", err)
+	}
+	gotEmpty := cb1b4QueryRows(t, tightDB, emptySQL)
+	assertSQLRowsEqual(t, "q010_empty", gotEmpty, memTableToAnyRows(refEmpty))
+
+	// Exact-case guard: "M" must NOT bind to lowercase `m`.
+	cb1b4ExecMust(t, db, `CREATE TABLE m (ClientIP INT NOT NULL, hits INT NOT NULL) ENGINE = column`)
+	cb1b4ExecMust(t, db, `INSERT INTO m VALUES (1, 777), (2, 888)`)
+	caseSQL := `
+		WITH "M" AS (
+			SELECT ClientIP, UserID, COUNT(*) AS hits
+			FROM hits
+			GROUP BY ClientIP, UserID
+		),
+		p AS (
+			SELECT ClientIP, SUM(hits) AS total_hits
+			FROM m
+			GROUP BY ClientIP
+		)
+		SELECT p.ClientIP, p.total_hits FROM p ORDER BY p.ClientIP
+	`
+	refCase, err := runWithoutHook(t, mgr, caseSQL, largeMem)
+	if err != nil {
+		t.Fatalf("q010 exact-case ref failed: %v", err)
+	}
+	beforePair = streamCTEPairHits.Load()
+	gotCase := cb1b4QueryRows(t, db, caseSQL)
+	if streamCTEPairHits.Load() != beforePair {
+		t.Fatalf("expected exact-case M vs m NOT to trigger CTE-pair streaming")
+	}
+	assertSQLRowsEqual(t, "q010_exact_case_M_vs_m", gotCase, memTableToAnyRows(refCase))
+
+	// Multi-consumer CTE m (referenced twice) must NOT trigger CTE-pair streaming.
+	multiRefSQL := `
+		WITH m AS (
+			SELECT ClientIP, UserID, COUNT(*) AS hits
+			FROM hits
+			GROUP BY ClientIP, UserID
+		),
+		p AS (
+			SELECT ClientIP, SUM(hits) AS total_hits
+			FROM m
+			GROUP BY ClientIP
+		)
+		SELECT p.ClientIP, p.total_hits, (SELECT COUNT(*) FROM m) AS m_cnt
+		FROM p
+		ORDER BY p.ClientIP
+		LIMIT 5
+	`
+	beforePair = streamCTEPairHits.Load()
+	gotMulti := cb1b4QueryRows(t, db, multiRefSQL)
+	if streamCTEPairHits.Load() != beforePair {
+		t.Fatalf("expected multi-consumer CTE m NOT to trigger CTE-pair streaming")
+	}
+	refMulti, err := runWithoutHook(t, mgr, multiRefSQL, largeMem)
+	if err != nil {
+		t.Fatalf("q010 multi-ref ref failed: %v", err)
+	}
+	assertSQLRowsEqual(t, "q010_multi_ref", gotMulti, memTableToAnyRows(refMulti))
+}
+
+func TestQ039_MultiHopDerivedTableChain(t *testing.T) {
+	// 18,000 rows with 18,000 distinct (CounterID, UserID) pairs exceeds 2 MiB
+	// when materializing uv; multi-hop derived table chain streams uv -> c -> outer.
+	mgr, _, cleanup := setupStreamOuterHitsDB(t, 18000)
+	defer cleanup()
+	defer assertNoLeakedCB1B8SpillDirs(t)
+
+	const tightMem = int64(2 << 20)
+	const spillMem = int64(128 << 10)
+	const largeMem = int64(64 << 20)
+	tightDB := OpenDB(mgr, WithMaxMemoryBytes(tightMem))
+	defer tightDB.Close()
+	spillDB := OpenDB(mgr, WithMaxMemoryBytes(spillMem))
+	defer spillDB.Close()
+
+	q039Derived := func(tbl string) string {
+		return fmt.Sprintf(`
+			SELECT CASE
+				WHEN users <= 5 THEN 1
+				WHEN users <= 12 THEN 2
+				ELSE 3
+			END AS depth_class,
+			COUNT(*) AS sites,
+			SUM(total_views) AS all_views
+			FROM (
+				SELECT CounterID, COUNT(*) AS users, SUM(views) AS total_views
+				FROM (
+					SELECT CounterID, UserID, COUNT(*) AS views
+					FROM %s
+					GROUP BY CounterID, UserID
+				) uv
+				GROUP BY CounterID
+				HAVING COUNT(*) >= 1
+			) c
+			GROUP BY depth_class
+			ORDER BY depth_class
+		`, tbl)
+	}
+
+	sqlText := q039Derived("hits")
+	if _, err := runWithoutHook(t, mgr, sqlText, tightMem); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected unstreamed derived q039 under 2 MiB to fail with ErrMemoryLimitExceeded, got %v", err)
+	}
+	refTbl, err := runWithoutHook(t, mgr, sqlText, largeMem)
+	if err != nil {
+		t.Fatalf("derived q039 reference failed: %v", err)
+	}
+
+	beforeHits := streamOuterGroupByHits.Load()
+	got := cb1b4QueryRows(t, tightDB, sqlText)
+	if streamOuterGroupByHits.Load() <= beforeHits {
+		t.Fatalf("expected streamOuterGroupByHits to increment for derived q039")
+	}
+	assertSQLRowsEqual(t, "q039_derived_2hop", got, memTableToAnyRows(refTbl))
+
+	// Tight 128 KiB budget forces Stage 2 queryspill.Store spillover.
+	beforeSpills := streamOuterStage2SpillEvents.Load()
+	beforeChunks := streamOuterStage2SpillChunks.Load()
+	gotSpill := cb1b4QueryRows(t, spillDB, sqlText)
+	if streamOuterStage2SpillEvents.Load() <= beforeSpills || streamOuterStage2SpillChunks.Load() <= beforeChunks {
+		t.Fatalf("expected Stage 2 queryspill spillover on derived q039: events=%d chunks=%d",
+			streamOuterStage2SpillEvents.Load()-beforeSpills,
+			streamOuterStage2SpillChunks.Load()-beforeChunks)
+	}
+	assertSQLRowsEqual(t, "q039_derived_2hop_spilled", gotSpill, memTableToAnyRows(refTbl))
+
+	// 3-hop chain with projection derived table between c and outer: uv -> c -> d -> outer.
+	q039Proj := fmt.Sprintf(`
+		SELECT depth_class, COUNT(*) AS sites, SUM(total_views) AS all_views
+		FROM (
+			SELECT CASE WHEN users <= 5 THEN 1 WHEN users <= 12 THEN 2 ELSE 3 END AS depth_class,
+			       total_views
+			FROM (
+				SELECT CounterID, COUNT(*) AS users, SUM(views) AS total_views
+				FROM (
+					SELECT CounterID, UserID, COUNT(*) AS views
+					FROM hits
+					GROUP BY CounterID, UserID
+				) uv
+				GROUP BY CounterID
+			) c
+		) d
+		GROUP BY depth_class
+		ORDER BY depth_class
+	`)
+	beforeHits = streamOuterGroupByHits.Load()
+	gotProj := cb1b4QueryRows(t, tightDB, q039Proj)
+	if streamOuterGroupByHits.Load() <= beforeHits {
+		t.Fatalf("expected streamOuterGroupByHits to increment for 3-hop derived uv->c->d->outer")
+	}
+	assertSQLRowsEqual(t, "q039_derived_3hop_proj", gotProj, memTableToAnyRows(refTbl))
+
+	// Empty table parity.
+	emptySQL := q039Derived("hits_empty")
+	refEmpty, err := runWithoutHook(t, mgr, emptySQL, largeMem)
+	if err != nil {
+		t.Fatalf("derived q039 empty reference failed: %v", err)
+	}
+	gotEmpty := cb1b4QueryRows(t, tightDB, emptySQL)
+	assertSQLRowsEqual(t, "q039_derived_empty", gotEmpty, memTableToAnyRows(refEmpty))
+
+	// Inner derived table with column aliases must decline streaming cleanly.
+	aliasDerivedSQL := `
+		SELECT depth_class, COUNT(*) AS sites
+		FROM (
+			SELECT CASE WHEN users <= 5 THEN 1 ELSE 2 END AS depth_class, users
+			FROM (
+				SELECT cid, COUNT(*) AS users
+				FROM (
+					SELECT CounterID, UserID, COUNT(*) AS views
+					FROM hits
+					GROUP BY CounterID, UserID
+				) AS uv(cid, uid, views)
+				GROUP BY cid
+			) c
+		) d
+		GROUP BY depth_class
+		ORDER BY depth_class
+	`
+	sel := parseSelectStmtForTest(t, mgr, aliasDerivedSQL)
+	opts := query.QueryOptions{MaxMemoryBytes: largeMem, NullSemantics: query.NullSemanticsSQL}
+	ec := &extendedExecCtx{
+		ctx:    context.Background(),
+		mgr:    mgr,
+		opts:   opts,
+		budget: newMemBudget(opts),
+		ctes:   make(map[string]*memTable),
+	}
+	if _, handled, err := tryEvalStreamingOuterGroupBy(ec, sel, nil, false, nil); err != nil || handled {
+		t.Fatalf("nested derived table with ColumnAliases should decline: handled=%v err=%v", handled, err)
+	}
 }

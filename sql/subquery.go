@@ -2641,6 +2641,13 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 		return ec.evalRecursiveCTE(stmt, outer)
 	}
 	if stmt.setOp != nil {
+		if !zeroRow && outer == nil && tryEvalStreamingOuterGroupByHook != nil {
+			if streamed, handled, sErr := tryEvalStreamingOuterGroupByHook(ec, stmt, outer, zeroRow, rnHint); sErr != nil {
+				return nil, sErr
+			} else if handled {
+				return streamed, nil
+			}
+		}
 		return ec.evalValuesSetOp(stmt, outer)
 	}
 	if stmt.Values != nil {
@@ -2677,6 +2684,13 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 			return streamed, nil
 		}
 	}
+	if !zeroRowMode && outer == nil && tryEvalSelfCTEScalarAggHook != nil {
+		if tbl, handled, sErr := tryEvalSelfCTEScalarAggHook(ec, stmt, outer); sErr != nil {
+			return nil, sErr
+		} else if handled {
+			return tbl, nil
+		}
+	}
 
 	// 1. Materialize CTEs sequentially in definition order.
 	var prevCTEs map[string]*memTable
@@ -2687,11 +2701,83 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 		}
 		defer func() { ec.ctes = prevCTEs }()
 
+		var deferredCTEs map[string]*CTEDef
+		var streamDeferred map[string]*CTEDef
 		for cteIdx, cte := range stmt.With {
+			if !zeroRowMode && outer == nil && tryDeferGroupByCTEForWindowTopKHook != nil {
+				if deferredCTEs == nil {
+					deferredCTEs = make(map[string]*CTEDef)
+				}
+				deferCTE, dErr := tryDeferGroupByCTEForWindowTopKHook(ec, stmt, cteIdx, deferredCTEs)
+				if dErr != nil {
+					return nil, dErr
+				}
+				if deferCTE {
+					deferredCTEs[cte.Name] = cte
+					continue
+				}
+			}
+			if tryDeferStreamCTE(ec, stmt, outer, zeroRowMode, cteIdx, streamDeferred) {
+				if streamDeferred == nil {
+					streamDeferred = make(map[string]*CTEDef)
+				}
+				streamDeferred[cte.Name] = cte
+				continue
+			}
 			var cteHint *rowNumberTopKHint
 			if !zeroRowMode {
 				if h, ok := matchSingleRowNumberCTE(stmt, cteIdx, ec.params); ok {
 					cteHint = h
+				}
+			}
+			if !zeroRowMode && outer == nil && tryEvalDeferredWindowTopKCTEHook != nil && len(deferredCTEs) > 0 {
+				mat, handled, dErr := tryEvalDeferredWindowTopKCTEHook(ec, stmt, cteIdx, cteHint, deferredCTEs)
+				if dErr != nil {
+					return nil, dErr
+				}
+				if handled {
+					if len(cte.Columns) > 0 {
+						if len(cte.Columns) != len(mat.columns) {
+							return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
+						}
+						renamed := newMemTable(cte.Columns)
+						renamed.inheritColumnMetadata(mat)
+						renamed.rows = mat.rows
+						mat = renamed
+					} else {
+						mat = normalizeDerivedMemTable(mat, cte.Query)
+					}
+					ec.ctes[cte.Name] = mat
+					continue
+				}
+			}
+			if len(streamDeferred) > 0 {
+				mat, handled, sErr := tryEvalDeferredStreamCTE(ec, stmt, outer, zeroRowMode, cteIdx, streamDeferred)
+				if sErr != nil {
+					return nil, sErr
+				}
+				if handled {
+					if len(cte.Columns) > 0 {
+						if len(cte.Columns) != len(mat.columns) {
+							return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
+						}
+						renamed := newMemTable(cte.Columns)
+						renamed.inheritColumnMetadata(mat)
+						renamed.rows = mat.rows
+						mat = renamed
+					} else {
+						mat = normalizeDerivedMemTable(mat, cte.Query)
+					}
+					ec.ctes[cte.Name] = mat
+					continue
+				}
+				if err := materializeDeferredCTEsForQuery(ec, stmt, outer, zeroRowMode, cte.Query, streamDeferred); err != nil {
+					return nil, err
+				}
+			}
+			if len(deferredCTEs) > 0 {
+				if err := materializeDeferredCTEsForQuery(ec, stmt, outer, zeroRowMode, cte.Query, deferredCTEs); err != nil {
+					return nil, err
 				}
 			}
 			mat, err := ec.evalSelectWithModeHint(cte.Query, outer, zeroRowMode, cteHint)
@@ -2710,6 +2796,21 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 				mat = normalizeDerivedMemTable(mat, cte.Query)
 			}
 			ec.ctes[cte.Name] = mat
+		}
+		if len(streamDeferred) > 0 {
+			if tbl, handled, sErr := tryEvalDeferredStreamCTEsForMain(ec, stmt, outer, zeroRowMode, streamDeferred); sErr != nil {
+				return nil, sErr
+			} else if handled {
+				return tbl, nil
+			}
+			if err := materializeRemainingDeferredCTEs(ec, stmt, outer, zeroRowMode, streamDeferred); err != nil {
+				return nil, err
+			}
+		}
+		if len(deferredCTEs) > 0 {
+			if err := materializeRemainingDeferredCTEs(ec, stmt, outer, zeroRowMode, deferredCTEs); err != nil {
+				return nil, err
+			}
 		}
 	}
 

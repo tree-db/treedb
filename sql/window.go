@@ -1,19 +1,23 @@
 package sql
 
 import (
+	"container/heap"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"math/big"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
+	"treedb.dev/collections"
 	"treedb.dev/internal/queryspill"
 	"treedb.dev/query"
 )
@@ -2194,4 +2198,1361 @@ func addClampedMonths(t time.Time, years, months int) time.Time {
 		day = maxDay
 	}
 	return time.Date(targetYear, targetMonth, day, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+}
+
+// ============================================================================
+// T4 (q011): Unpartitioned global running-sum / total-sum window via
+// query.GroupRowSink + internal/queryspill.Store sorted runs & k-way merge
+// ============================================================================
+
+var (
+	runningSumWindowHits        atomic.Int64
+	runningSumWindowSpillEvents atomic.Int64
+	runningSumWindowSpillRuns   atomic.Int64
+)
+
+const (
+	runningWinRunsPerStore = 32
+	runningWinMaxMergeFan  = 8
+	runningWinMaxInCTERows = 4096
+)
+
+var errRunningWinStopIter = errors.New("running window iterator stop")
+
+type runningWinAggDef struct {
+	fn        *FuncExpr
+	synName   string
+	isRunning bool
+	op        string
+	star      bool
+	argExpr   Expr
+}
+
+type runningSumWindowPlan struct {
+	winStmt     *SelectStmt
+	orderBy     []OrderByItem
+	wins        []runningWinAggDef
+	runningIdxs []int
+	totalIdxs   []int
+	rewritItems []SelectItem
+}
+
+func matchRunningSumWindowPlan(winStmt *SelectStmt, allowWith bool) (*runningSumWindowPlan, bool) {
+	if winStmt == nil || winStmt.From.Name == "" {
+		return nil, false
+	}
+	if winStmt.setOp != nil || winStmt.recursive != nil || winStmt.Values != nil || (!allowWith && len(winStmt.With) > 0) {
+		return nil, false
+	}
+	if winStmt.Join != nil || len(winStmt.ExtraJoins) > 0 || winStmt.Unnest != nil {
+		return nil, false
+	}
+	if winStmt.From.Subquery != nil || winStmt.From.TableFunc != nil || winStmt.From.Lateral || len(winStmt.From.ColumnAliases) > 0 {
+		return nil, false
+	}
+	if winStmt.Distinct || winStmt.Limit != nil || winStmt.Offset != nil || len(winStmt.OrderBy) > 0 {
+		return nil, false
+	}
+	if len(winStmt.GroupBy) > 0 || winStmt.Having != nil {
+		return nil, false
+	}
+	if exprDisallowedForStreamOuter(winStmt.Where) {
+		return nil, false
+	}
+
+	var plan runningSumWindowPlan
+	plan.winStmt = winStmt
+	winIdx := 0
+
+	var rewriteAndCollect func(e Expr) (Expr, bool)
+	rewriteAndCollect = func(e Expr) (Expr, bool) {
+		if e == nil {
+			return nil, true
+		}
+		switch n := e.(type) {
+		case *WindowExpr:
+			if n.Func == nil || n.Over == nil {
+				return nil, false
+			}
+			if len(n.Over.PartitionBy) > 0 {
+				return nil, false
+			}
+			fn := n.Func
+			if fn.Distinct || len(fn.OrderBy) > 0 || len(fn.WithinGroup) > 0 {
+				return nil, false
+			}
+			switch fn.Name {
+			case "COUNT":
+				if !fn.Star && len(fn.Args) != 1 {
+					return nil, false
+				}
+			case "SUM", "AVG", "MIN", "MAX":
+				if fn.Star || len(fn.Args) != 1 {
+					return nil, false
+				}
+			default:
+				return nil, false
+			}
+			var argExpr Expr
+			if !fn.Star {
+				argExpr = fn.Args[0]
+				if exprDisallowedForStreamOuter(argExpr) || containsNonWindowAggregate(argExpr) {
+					return nil, false
+				}
+			}
+
+			frame := n.Over.Frame
+			if frame != nil && frame.Exclude != FrameExcludeNoOthers {
+				return nil, false
+			}
+			isTotal := (len(n.Over.OrderBy) == 0 && (frame == nil || (frame.Start.Kind == FrameBoundUnboundedPreceding && frame.End.Kind == FrameBoundUnboundedFollowing))) ||
+				(frame != nil && frame.Start.Kind == FrameBoundUnboundedPreceding && frame.End.Kind == FrameBoundUnboundedFollowing)
+			isRunning := len(n.Over.OrderBy) > 0 &&
+				frame != nil &&
+				frame.Mode == FrameModeRows &&
+				frame.Start.Kind == FrameBoundUnboundedPreceding &&
+				frame.End.Kind == FrameBoundCurrentRow
+
+			if !isTotal && !isRunning {
+				return nil, false
+			}
+			if isRunning {
+				for _, ob := range n.Over.OrderBy {
+					if exprDisallowedForStreamOuter(ob.Expr) || containsNonWindowAggregate(ob.Expr) {
+						return nil, false
+					}
+				}
+				if len(plan.orderBy) == 0 {
+					plan.orderBy = n.Over.OrderBy
+				} else {
+					if len(plan.orderBy) != len(n.Over.OrderBy) {
+						return nil, false
+					}
+					for i := range plan.orderBy {
+						a, b := plan.orderBy[i], n.Over.OrderBy[i]
+						aNL := a.NullsLast
+						if !a.HasNullsOrder {
+							aNL = !a.Desc
+						}
+						bNL := b.NullsLast
+						if !b.HasNullsOrder {
+							bNL = !b.Desc
+						}
+						if a.Desc != b.Desc || aNL != bNL || !reflect.DeepEqual(a.Expr, b.Expr) {
+							return nil, false
+						}
+					}
+				}
+			}
+			synName := fmt.Sprintf("__rswin_%d", winIdx)
+			winIdx++
+			def := runningWinAggDef{
+				fn:        fn,
+				synName:   synName,
+				isRunning: isRunning,
+				op:        fn.Name,
+				star:      fn.Star,
+				argExpr:   argExpr,
+			}
+			pos := len(plan.wins)
+			plan.wins = append(plan.wins, def)
+			if isRunning {
+				plan.runningIdxs = append(plan.runningIdxs, pos)
+			} else {
+				plan.totalIdxs = append(plan.totalIdxs, pos)
+			}
+			return &IdentExpr{Parts: []string{synName}}, true
+		case *BinaryExpr:
+			l, ok1 := rewriteAndCollect(n.Left)
+			r, ok2 := rewriteAndCollect(n.Right)
+			if !ok1 || !ok2 {
+				return nil, false
+			}
+			cp := *n
+			cp.Left, cp.Right = l, r
+			return &cp, true
+		case *UnaryExpr:
+			ch, ok := rewriteAndCollect(n.Child)
+			if !ok {
+				return nil, false
+			}
+			cp := *n
+			cp.Child = ch
+			return &cp, true
+		case *CastExpr:
+			ch, ok := rewriteAndCollect(n.Expr)
+			if !ok {
+				return nil, false
+			}
+			cp := *n
+			cp.Expr = ch
+			return &cp, true
+		case *CaseExpr:
+			cp := *n
+			if n.Operand != nil {
+				op, ok := rewriteAndCollect(n.Operand)
+				if !ok {
+					return nil, false
+				}
+				cp.Operand = op
+			}
+			if len(n.Whens) > 0 {
+				cp.Whens = make([]CaseWhen, len(n.Whens))
+				for i, w := range n.Whens {
+					wc, ok1 := rewriteAndCollect(w.Cond)
+					wr, ok2 := rewriteAndCollect(w.Result)
+					if !ok1 || !ok2 {
+						return nil, false
+					}
+					cp.Whens[i] = CaseWhen{Cond: wc, Result: wr}
+				}
+			}
+			if n.Else != nil {
+				el, ok := rewriteAndCollect(n.Else)
+				if !ok {
+					return nil, false
+				}
+				cp.Else = el
+			}
+			return &cp, true
+		case *FuncExpr:
+			if containsNonWindowAggregate(n) || exprHasSubquery(n) || exprHasAdvisoryLockFunc(n) || exprIsVolatileForDecorrelate(n) {
+				return nil, false
+			}
+			args := make([]Expr, len(n.Args))
+			for i, a := range n.Args {
+				ra, ok := rewriteAndCollect(a)
+				if !ok {
+					return nil, false
+				}
+				args[i] = ra
+			}
+			cp := *n
+			cp.Args = args
+			return &cp, true
+		case *BetweenExpr:
+			ch, ok1 := rewriteAndCollect(n.Child)
+			lo, ok2 := rewriteAndCollect(n.Low)
+			hi, ok3 := rewriteAndCollect(n.High)
+			if !ok1 || !ok2 || !ok3 {
+				return nil, false
+			}
+			cp := *n
+			cp.Child, cp.Low, cp.High = ch, lo, hi
+			return &cp, true
+		case *InExpr:
+			ch, ok := rewriteAndCollect(n.Child)
+			if !ok {
+				return nil, false
+			}
+			list := make([]Expr, len(n.List))
+			for i, it := range n.List {
+				ri, ok := rewriteAndCollect(it)
+				if !ok {
+					return nil, false
+				}
+				list[i] = ri
+			}
+			cp := *n
+			cp.Child = ch
+			cp.List = list
+			return &cp, true
+		case *LikeExpr:
+			ch, ok1 := rewriteAndCollect(n.Child)
+			pat, ok2 := rewriteAndCollect(n.Pattern)
+			if !ok1 || !ok2 {
+				return nil, false
+			}
+			cp := *n
+			cp.Child, cp.Pattern = ch, pat
+			return &cp, true
+		case *SubscriptExpr:
+			t, ok1 := rewriteAndCollect(n.Target)
+			idx, ok2 := rewriteAndCollect(n.Index)
+			if !ok1 || !ok2 {
+				return nil, false
+			}
+			cp := *n
+			cp.Target, cp.Index = t, idx
+			return &cp, true
+		case *JSONPathExpr:
+			t, ok := rewriteAndCollect(n.Target)
+			if !ok {
+				return nil, false
+			}
+			cp := *n
+			cp.Target = t
+			return &cp, true
+		case *LiteralExpr, *ParamExpr, *IdentExpr:
+			return n, true
+		default:
+			return nil, false
+		}
+	}
+
+	plan.rewritItems = make([]SelectItem, len(winStmt.Select))
+	for i, item := range winStmt.Select {
+		if item.Star || containsNonWindowAggregate(item.Expr) {
+			return nil, false
+		}
+		re, ok := rewriteAndCollect(item.Expr)
+		if !ok {
+			return nil, false
+		}
+		plan.rewritItems[i] = SelectItem{Expr: re, Alias: item.Alias}
+	}
+	if len(plan.runningIdxs) == 0 {
+		return nil, false
+	}
+	return &plan, true
+}
+
+func selectDisallowedForSmallCTEIn(s *SelectStmt) bool {
+	if s == nil {
+		return true
+	}
+	if len(s.With) > 0 || s.setOp != nil || s.recursive != nil || s.Values != nil {
+		return true
+	}
+	if s.Join != nil || len(s.ExtraJoins) > 0 || s.Unnest != nil {
+		return true
+	}
+	if s.From.Subquery != nil || s.From.TableFunc != nil || s.From.Lateral {
+		return true
+	}
+	if exprDisallowedForStreamOuter(s.Where) || exprDisallowedForStreamOuter(s.Having) ||
+		exprDisallowedForStreamOuter(s.Limit) || exprDisallowedForStreamOuter(s.Offset) {
+		return true
+	}
+	for _, item := range s.Select {
+		if exprDisallowedForStreamOuter(item.Expr) {
+			return true
+		}
+	}
+	for _, g := range s.GroupBy {
+		if exprDisallowedForStreamOuter(g) {
+			return true
+		}
+	}
+	for _, ob := range s.OrderBy {
+		if exprDisallowedForStreamOuter(ob.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func whereHasPositiveSmallCTEInSubquery(ec *extendedExecCtx, where Expr) bool {
+	if ec == nil || where == nil {
+		return false
+	}
+	switch n := where.(type) {
+	case *BinaryExpr:
+		if n.Op == query.OpAnd {
+			return whereHasPositiveSmallCTEInSubquery(ec, n.Left) || whereHasPositiveSmallCTEInSubquery(ec, n.Right)
+		}
+		return false
+	case *InSubqueryExpr:
+		if n.Negated || n.Query == nil || n.Query.From.Name == "" {
+			return false
+		}
+		if exprDisallowedForStreamOuter(n.Child) || selectDisallowedForSmallCTEIn(n.Query) {
+			return false
+		}
+		src, ok := ec.ctes[n.Query.From.Name]
+		if !ok || src == nil || len(src.rows) == 0 || len(src.rows) > runningWinMaxInCTERows {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func rewritePositiveSmallCTEInSubqueries(ec *extendedExecCtx, where Expr) (Expr, bool, error) {
+	if where == nil {
+		return nil, true, nil
+	}
+	switch n := where.(type) {
+	case *BinaryExpr:
+		if n.Op != query.OpAnd {
+			if exprHasAnySubquery(n) {
+				return nil, false, nil
+			}
+			return n, true, nil
+		}
+		l, okl, err := rewritePositiveSmallCTEInSubqueries(ec, n.Left)
+		if err != nil || !okl {
+			return nil, false, err
+		}
+		r, okr, err := rewritePositiveSmallCTEInSubqueries(ec, n.Right)
+		if err != nil || !okr {
+			return nil, false, err
+		}
+		if l == n.Left && r == n.Right {
+			return n, true, nil
+		}
+		cp := *n
+		cp.Left, cp.Right = l, r
+		return &cp, true, nil
+	case *InSubqueryExpr:
+		if n.Negated || n.Query == nil || n.Query.From.Name == "" {
+			return nil, false, nil
+		}
+		if exprDisallowedForStreamOuter(n.Child) || selectDisallowedForSmallCTEIn(n.Query) {
+			return nil, false, nil
+		}
+		src, ok := ec.ctes[n.Query.From.Name]
+		if !ok || src == nil || len(src.rows) == 0 || len(src.rows) > runningWinMaxInCTERows {
+			return nil, false, nil
+		}
+		res, err := ec.evalSelect(n.Query, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		if res == nil || len(res.columns) != 1 || len(res.rows) == 0 || len(res.rows) > runningWinMaxInCTERows {
+			return nil, false, nil
+		}
+		list := make([]Expr, len(res.rows))
+		for i, r := range res.rows {
+			if len(r) == 0 || r[0].IsNullOrMissing() {
+				list[i] = &LiteralExpr{Val: query.NullValue()}
+			} else {
+				list[i] = &LiteralExpr{Val: query.CloneValueOwned(r[0])}
+			}
+		}
+		return &InExpr{Child: n.Child, List: list, Negated: false}, true, nil
+	default:
+		if exprHasAnySubquery(where) {
+			return nil, false, nil
+		}
+		return where, true, nil
+	}
+}
+
+func isEligiblePagesGroupByForRunningWin(ec *extendedExecCtx, pagesQuery *SelectStmt) bool {
+	if ec == nil || pagesQuery == nil || ec.mgr == nil {
+		return false
+	}
+	if !exprHasAnySubquery(pagesQuery.Where) {
+		return isEligibleInnerGroupBy(ec, pagesQuery, nil)
+	}
+	if !whereHasPositiveSmallCTEInSubquery(ec, pagesQuery.Where) {
+		return false
+	}
+	// Validate eligibility on a shallow copy with WHERE cleared (we already
+	// checked the WHERE conjuncts only contain safe positive IN-subqueries).
+	cp := *pagesQuery
+	cp.Where = nil
+	cp.HasExtended = false
+	return isEligibleInnerGroupBy(ec, &cp, nil)
+}
+
+func isEligibleRunningSumWindowCTE(ec *extendedExecCtx, pagesQuery, rankedQuery, mainStmt *SelectStmt) bool {
+	if ec == nil || pagesQuery == nil || rankedQuery == nil || mainStmt == nil {
+		return false
+	}
+	if !selectIsAggregateLike(mainStmt) || !selectEligibleForOuterStream(mainStmt) {
+		return false
+	}
+	if _, ok := matchRunningSumWindowPlan(rankedQuery, false); !ok {
+		return false
+	}
+	return isEligiblePagesGroupByForRunningWin(ec, pagesQuery)
+}
+
+func isEligibleRunningSumWindowMain(ec *extendedExecCtx, pagesQuery, mainStmt *SelectStmt) bool {
+	if ec == nil || pagesQuery == nil || mainStmt == nil {
+		return false
+	}
+	if _, ok := matchRunningSumWindowPlan(mainStmt, true); !ok {
+		return false
+	}
+	return isEligiblePagesGroupByForRunningWin(ec, pagesQuery)
+}
+
+type runningWinSortRow struct {
+	orderKeys []query.Value
+	runArgs   []query.Value
+	payload   []query.Value
+}
+
+type runningWinRunRef struct {
+	store   *queryspill.Store
+	partIdx int
+}
+
+type runningWinIterItem struct {
+	row runningWinSortRow
+}
+
+type runningWinMergeEntry struct {
+	item   runningWinSortRow
+	runIdx int
+	seq    uint64
+	ch     <-chan runningWinIterItem
+}
+
+type runningWinMergeHeap struct {
+	entries []runningWinMergeEntry
+	orderBy []OrderByItem
+}
+
+func (h *runningWinMergeHeap) Len() int { return len(h.entries) }
+func (h *runningWinMergeHeap) Less(i, j int) bool {
+	c := compareRunningWinOrderKeys(h.entries[i].item.orderKeys, h.entries[j].item.orderKeys, h.orderBy)
+	if c != 0 {
+		return c < 0
+	}
+	if h.entries[i].runIdx != h.entries[j].runIdx {
+		return h.entries[i].runIdx < h.entries[j].runIdx
+	}
+	return h.entries[i].seq < h.entries[j].seq
+}
+func (h *runningWinMergeHeap) Swap(i, j int) { h.entries[i], h.entries[j] = h.entries[j], h.entries[i] }
+func (h *runningWinMergeHeap) Push(x any)    { h.entries = append(h.entries, x.(runningWinMergeEntry)) }
+func (h *runningWinMergeHeap) Pop() any {
+	n := len(h.entries)
+	it := h.entries[n-1]
+	h.entries = h.entries[:n-1]
+	return it
+}
+
+func compareRunningWinOrderKeys(a, b []query.Value, orderBy []OrderByItem) int {
+	for k, ob := range orderBy {
+		nullsLast := ob.NullsLast
+		if !ob.HasNullsOrder {
+			nullsLast = !ob.Desc
+		}
+		if cmp := query.CompareForSort(a[k], b[k], query.NullSemanticsSQL, ob.Desc, nullsLast); cmp != 0 {
+			return cmp
+		}
+	}
+	return 0
+}
+
+func estimateRunningWinRowBytes(row *runningWinSortRow) int64 {
+	b := int64(unsafe.Sizeof(runningWinSortRow{})) + 48
+	for _, v := range row.orderKeys {
+		b += estimateValueBytes(v)
+	}
+	for _, v := range row.runArgs {
+		b += estimateValueBytes(v)
+	}
+	for _, v := range row.payload {
+		b += estimateValueBytes(v)
+	}
+	return b
+}
+
+func appendRunningWinRecord(dst []byte, row *runningWinSortRow) ([]byte, error) {
+	var err error
+	for i := range row.orderKeys {
+		dst, err = query.EncodeStage2Value(dst, row.orderKeys[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+	for i := range row.runArgs {
+		dst, err = query.EncodeStage2Value(dst, row.runArgs[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+	for i := range row.payload {
+		dst, err = query.EncodeStage2Value(dst, row.payload[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return dst, nil
+}
+
+func decodeRunningWinRecord(src []byte, nOrder, nRunArgs, nPayload int) (runningWinSortRow, int, error) {
+	pos := 0
+	orderKeys := make([]query.Value, nOrder)
+	for i := 0; i < nOrder; i++ {
+		v, used, err := query.DecodeStage2Value(src[pos:])
+		if err != nil {
+			return runningWinSortRow{}, 0, err
+		}
+		orderKeys[i] = v
+		pos += used
+	}
+	runArgs := make([]query.Value, nRunArgs)
+	for i := 0; i < nRunArgs; i++ {
+		v, used, err := query.DecodeStage2Value(src[pos:])
+		if err != nil {
+			return runningWinSortRow{}, 0, err
+		}
+		runArgs[i] = v
+		pos += used
+	}
+	payload := make([]query.Value, nPayload)
+	for i := 0; i < nPayload; i++ {
+		v, used, err := query.DecodeStage2Value(src[pos:])
+		if err != nil {
+			return runningWinSortRow{}, 0, err
+		}
+		payload[i] = v
+		pos += used
+	}
+	return runningWinSortRow{orderKeys: orderKeys, runArgs: runArgs, payload: payload}, pos, nil
+}
+
+func writeSortedRunningWinRun(
+	store *queryspill.Store,
+	partIdx int,
+	rows []runningWinSortRow,
+	chunkCap int,
+) error {
+	var buf []byte
+	var recBuf []byte
+	recs := 0
+	for i := range rows {
+		recBuf = recBuf[:0]
+		var err error
+		recBuf, err = appendRunningWinRecord(recBuf, &rows[i])
+		if err != nil {
+			return err
+		}
+		if recs > 0 && len(buf)+len(recBuf) > chunkCap {
+			if err := store.AppendChunk(partIdx, buf, recs); err != nil {
+				return err
+			}
+			buf = buf[:0]
+			recs = 0
+		}
+		if len(recBuf) > chunkCap {
+			if err := store.AppendChunk(partIdx, recBuf, 1); err != nil {
+				return err
+			}
+			continue
+		}
+		buf = append(buf, recBuf...)
+		recs++
+	}
+	if recs > 0 {
+		if err := store.AppendChunk(partIdx, buf, recs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func mergeRunningWinRuns(
+	ctx context.Context,
+	runs []runningWinRunRef,
+	orderBy []OrderByItem,
+	nOrder, nRunArgs, nPayload int,
+	emit func(runningWinSortRow) error,
+) error {
+	if len(runs) == 0 {
+		return nil
+	}
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	errChs := make([]chan error, len(runs))
+	itemChs := make([]chan runningWinIterItem, len(runs))
+
+	for i, ref := range runs {
+		itemCh := make(chan runningWinIterItem)
+		errCh := make(chan error, 1)
+		itemChs[i] = itemCh
+		errChs[i] = errCh
+		wg.Add(1)
+		go func(r runningWinRunRef, out chan<- runningWinIterItem, errOut chan<- error) {
+			defer wg.Done()
+			defer close(out)
+			var scratch []byte
+			err := r.store.ForEachChunk(ctx, r.partIdx, &scratch, func(chunk []byte, recs int) error {
+				pos := 0
+				for k := 0; k < recs; k++ {
+					row, used, decErr := decodeRunningWinRecord(chunk[pos:], nOrder, nRunArgs, nPayload)
+					if decErr != nil {
+						return decErr
+					}
+					pos += used
+					select {
+					case out <- runningWinIterItem{row: row}:
+					case <-stopCh:
+						return errRunningWinStopIter
+					}
+				}
+				return nil
+			})
+			if errors.Is(err, errRunningWinStopIter) {
+				err = nil
+			}
+			errOut <- err
+		}(ref, itemCh, errCh)
+	}
+	defer func() {
+		close(stopCh)
+		wg.Wait()
+	}()
+
+	h := &runningWinMergeHeap{orderBy: orderBy}
+	seqs := make([]uint64, len(runs))
+	for i := range runs {
+		it, ok := <-itemChs[i]
+		if !ok {
+			if err := <-errChs[i]; err != nil {
+				return err
+			}
+			continue
+		}
+		heap.Push(h, runningWinMergeEntry{item: it.row, runIdx: i, seq: seqs[i], ch: itemChs[i]})
+		seqs[i]++
+	}
+	for h.Len() > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		top := heap.Pop(h).(runningWinMergeEntry)
+		if err := emit(top.item); err != nil {
+			return err
+		}
+		if next, ok := <-top.ch; ok {
+			heap.Push(h, runningWinMergeEntry{item: next.row, runIdx: top.runIdx, seq: seqs[top.runIdx], ch: top.ch})
+			seqs[top.runIdx]++
+		}
+	}
+	for i := range errChs {
+		if err := <-errChs[i]; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func tryEvalRunningSumWindowSpill(
+	ec *extendedExecCtx,
+	mainStmt *SelectStmt,
+	pagesCTE *CTEDef,
+	rankedCTE *CTEDef,
+) (*memTable, bool, error) {
+	if ec == nil || mainStmt == nil || pagesCTE == nil || pagesCTE.Query == nil {
+		return nil, false, nil
+	}
+	if ec.mgr == nil || ec.loadTable != nil || ec.opts.MaxResultBytes > 0 {
+		return nil, false, nil
+	}
+	if err := ec.ctx.Err(); err != nil {
+		return nil, true, err
+	}
+
+	isShapeA := rankedCTE != nil
+	winStmt := mainStmt
+	if isShapeA {
+		winStmt = rankedCTE.Query
+		if !selectIsAggregateLike(mainStmt) || !selectEligibleForOuterStream(mainStmt) {
+			return nil, false, nil
+		}
+	}
+	winPlan, ok := matchRunningSumWindowPlan(winStmt, !isShapeA)
+	if !ok {
+		return nil, false, nil
+	}
+
+	// Copy pages query and optionally resolve positive small-CTE IN subqueries.
+	pagesQuery := *pagesCTE.Query
+	if exprHasAnySubquery(pagesQuery.Where) {
+		rewritten, okRew, rewErr := rewritePositiveSmallCTEInSubqueries(ec, pagesQuery.Where)
+		if rewErr != nil {
+			return nil, true, rewErr
+		}
+		if !okRew || exprHasAnySubquery(rewritten) {
+			return nil, false, nil
+		}
+		pagesQuery.Where = rewritten
+		pagesQuery.HasExtended = false
+	}
+	if !isEligibleInnerGroupBy(ec, &pagesQuery, nil) {
+		return nil, false, nil
+	}
+
+	selIsPart, pErr := selectInvolvesPartitionedParent(ec.mgr, &pagesQuery)
+	if pErr != nil {
+		return nil, true, pErr
+	}
+	if selIsPart {
+		return nil, false, nil
+	}
+
+	col, err := ec.mgr.OpenCollection(pagesQuery.From.Name)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	meta := col.Meta()
+	if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled || meta.Options.DocumentFormat == collections.DocumentFormatBSON {
+		return nil, false, nil
+	}
+
+	probeOpts := ec.opts
+	if !selectStmtReferencesIDOrDoc(&pagesQuery) {
+		probeOpts.OmitRowID = true
+		probeOpts.SkipOrderByDocIDTieBreak = true
+	}
+	var sinkRows atomic.Int64
+	var sinkErr error
+	var feedRow func([]query.Value) error
+	probeOpts.GroupRowSink = func(r query.Row) error {
+		if sinkErr != nil {
+			return sinkErr
+		}
+		if err := ec.ctx.Err(); err != nil {
+			sinkErr = err
+			return err
+		}
+		sinkRows.Add(1)
+		row := make([]query.Value, len(r.Values))
+		copy(row, r.Values)
+		if err := feedRow(row); err != nil {
+			sinkErr = err
+			return err
+		}
+		return nil
+	}
+
+	cs, err := compileSelectWithContext(ec.ctx, col, ec.mgr, &pagesQuery, ec.params, probeOpts, DatabaseNameFromContext(ec.ctx))
+	if err != nil {
+		if errors.Is(err, ErrUnsupportedSQL) || errors.Is(err, query.ErrUnsupportedPlan) {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	if cs.LimitZero {
+		return nil, false, nil
+	}
+
+	innerCols := cs.Columns
+	if len(innerCols) == 0 {
+		innerCols = cs.Plan.OutputColumns()
+	}
+	pagesSchema := newMemTable(innerCols)
+	pagesSchema.asPGArrayCols = cs.AsPGArrayCols
+	pagesSchema.asJSONBCols = cs.AsJSONBCols
+	pagesSchema.decodedJSONCols = cs.DecodedJSONCols
+	if len(cs.DocBackedCols) > 0 {
+		pagesSchema.docBackedCols = cs.DocBackedCols
+	} else {
+		pagesSchema.markNativeProjectionDocBackedCols(&pagesQuery)
+	}
+	pagesSchema.markNativeProjectionScalarTypes(&pagesQuery, meta.Options.RowSchema)
+	if len(pagesCTE.Columns) > 0 {
+		if len(pagesCTE.Columns) != len(pagesSchema.columns) {
+			return nil, false, nil
+		}
+		renamed := newMemTable(pagesCTE.Columns)
+		renamed.inheritColumnMetadata(pagesSchema)
+		pagesSchema = renamed
+	} else {
+		pagesSchema = normalizeDerivedMemTable(pagesSchema, &pagesQuery)
+	}
+	pagesSchema.databaseName = DatabaseNameFromContext(ec.ctx)
+	pagesSchema.catalogCtx = ec.ctx
+	pagesSchema.sessionLookup = SessionParamLookupFromContext(ec.ctx)
+
+	winSrc := pagesSchema.cloneWithAlias(winStmt.From.Alias, winStmt.From.Name)
+	var filterCE *compiledMemExpr
+	if winStmt.Where != nil {
+		filterCE, err = compileMemExpr(winStmt.Where, winSrc, ec.params)
+		if err != nil {
+			return nil, false, nil
+		}
+	}
+	orderCEs := make([]*compiledMemExpr, len(winPlan.orderBy))
+	for i, ob := range winPlan.orderBy {
+		orderCEs[i], err = compileMemExpr(ob.Expr, winSrc, ec.params)
+		if err != nil {
+			return nil, false, nil
+		}
+	}
+	runArgCEs := make([]*compiledMemExpr, len(winPlan.runningIdxs))
+	for i, wi := range winPlan.runningIdxs {
+		w := winPlan.wins[wi]
+		if w.star {
+			continue
+		}
+		runArgCEs[i], err = compileMemExpr(w.argExpr, winSrc, ec.params)
+		if err != nil {
+			return nil, false, nil
+		}
+	}
+	totArgCEs := make([]*compiledMemExpr, len(winPlan.totalIdxs))
+	for i, wi := range winPlan.totalIdxs {
+		w := winPlan.wins[wi]
+		if w.star {
+			continue
+		}
+		totArgCEs[i], err = compileMemExpr(w.argExpr, winSrc, ec.params)
+		if err != nil {
+			return nil, false, nil
+		}
+	}
+
+	// Build ranked evaluation schema = [pages cols..., __rswin_0..].
+	rankedEvalCols := make([]string, 0, len(winSrc.columns)+len(winPlan.wins))
+	rankedEvalCols = append(rankedEvalCols, winSrc.columns...)
+	for _, w := range winPlan.wins {
+		rankedEvalCols = append(rankedEvalCols, w.synName)
+	}
+	rankedEvalSchema := newMemTable(rankedEvalCols)
+	rankedEvalSchema.inheritColumnMetadata(winSrc)
+	rankedEvalSchema.databaseName = winSrc.databaseName
+	rankedEvalSchema.catalogCtx = winSrc.catalogCtx
+	rankedEvalSchema.sessionLookup = winSrc.sessionLookup
+	rankedEvalSchema = rankedEvalSchema.cloneWithAlias(winStmt.From.Alias, winStmt.From.Name)
+	// Preserve scalar types for window outputs.
+	winSrcScope := winSrc.exprTypeScope()
+	for wi, w := range winPlan.wins {
+		colIdx := len(winSrc.columns) + wi
+		t := InferExprType(w.fn, winSrcScope)
+		setMemScalarType(&rankedEvalSchema.scalarTypes, colIdx, sqlTypeToMemScalarString(t))
+	}
+
+	projCEs := make([]*compiledMemExpr, len(winPlan.rewritItems))
+	rankedOutCols := make([]string, len(winPlan.rewritItems))
+	nameTbl := newMemTable(nil)
+	for i, item := range winPlan.rewritItems {
+		projCEs[i], err = compileMemExpr(item.Expr, rankedEvalSchema, ec.params)
+		if err != nil {
+			return nil, false, nil
+		}
+		if isShapeA && len(rankedCTE.Columns) > 0 {
+			if len(rankedCTE.Columns) != len(winPlan.rewritItems) {
+				return nil, false, nil
+			}
+			rankedOutCols[i] = rankedCTE.Columns[i]
+		} else if item.Alias != "" {
+			rankedOutCols[i] = item.Alias
+		} else {
+			rankedOutCols[i] = nameTbl.defaultProjectionName(winStmt.Select[i].Expr, fmt.Sprintf("col%d", i))
+		}
+	}
+	rankedOutSchema := newMemTable(rankedOutCols)
+	rankedOutSchema.databaseName = winSrc.databaseName
+	rankedOutSchema.catalogCtx = winSrc.catalogCtx
+	rankedOutSchema.sessionLookup = winSrc.sessionLookup
+	for i, item := range winPlan.rewritItems {
+		applyStreamExprColumnMeta(rankedOutSchema, i, item.Expr, projCEs[i], rankedEvalSchema)
+	}
+	if !isShapeA || len(rankedCTE.Columns) == 0 {
+		rankedOutSchema = normalizeDerivedMemTable(rankedOutSchema, winStmt)
+	}
+
+	var outerAcc *streamGroupAccumulator
+	var outTbl *memTable
+	if isShapeA {
+		outerSpec, ok2 := compileStreamGroupStage(&streamGroupStageSpec{stmt: mainStmt}, rankedOutSchema, ec.params)
+		if !ok2 {
+			return nil, false, nil
+		}
+		outerAcc = newStreamGroupAccumulator(outerSpec, ec.budget, 0)
+	} else {
+		outTbl = newMemTable(rankedOutSchema.columns)
+		outTbl.inheritColumnMetadata(rankedOutSchema)
+		outTbl.databaseName = rankedOutSchema.databaseName
+		outTbl.catalogCtx = rankedOutSchema.catalogCtx
+		outTbl.sessionLookup = rankedOutSchema.sessionLookup
+	}
+
+	// Budget planning for sorted runs + k-way merge.
+	var (
+		spillMaxMem int64
+		runBudget   int64
+		spillCur    atomic.Int64
+		spillPk     atomic.Int64
+		fanIn       = runningWinMaxMergeFan
+		chunkCap    = 16 << 10
+	)
+	if ec.budget != nil && ec.budget.limit > 0 {
+		rem := ec.budget.limit - ec.budget.used
+		if rem <= 0 {
+			return nil, true, query.ErrMemoryLimitExceeded
+		}
+		spillMaxMem = rem
+		runBudget = rem / 2
+		if runBudget < 16<<10 && rem >= 16<<10 {
+			runBudget = 16 << 10
+		} else if runBudget == 0 {
+			runBudget = rem
+		}
+		if spillMaxMem < 128<<10 {
+			fanIn = 2
+		} else if spillMaxMem < 512<<10 {
+			fanIn = 4
+		}
+		if c := int(spillMaxMem / (int64(fanIn) * 4)); c < chunkCap {
+			if c < 1024 {
+				c = 1024
+			}
+			chunkCap = c
+		}
+	}
+
+	var (
+		allStores []*queryspill.Store
+		curStore  *queryspill.Store
+		curPart   int
+		runs      []runningWinRunRef
+		run       []runningWinSortRow
+		runMem    int64
+	)
+	defer func() {
+		if runMem > 0 && ec.budget != nil {
+			ec.budget.releaseBytes(runMem)
+			runMem = 0
+		}
+		for _, st := range allStores {
+			st.Close()
+		}
+	}()
+
+	ensureCurStore := func() error {
+		if curStore != nil && curPart < runningWinRunsPerStore {
+			return nil
+		}
+		if curStore != nil {
+			if err := curStore.SealForRead(); err != nil {
+				return err
+			}
+			curStore = nil
+		}
+		st := queryspill.NewWithMaxOpen(
+			runningWinRunsPerStore,
+			1,
+			spillMaxMem,
+			&spillCur,
+			&spillPk,
+			"",
+			queryspill.WithTempDirPrefix("treedb-win-runsum-*"),
+			queryspill.WithErrMemoryLimit(query.ErrMemoryLimitExceeded),
+		)
+		allStores = append(allStores, st)
+		curStore = st
+		curPart = 0
+		return nil
+	}
+
+	flushRun := func() error {
+		if len(run) == 0 {
+			return nil
+		}
+		sort.SliceStable(run, func(i, j int) bool {
+			return compareRunningWinOrderKeys(run[i].orderKeys, run[j].orderKeys, winPlan.orderBy) < 0
+		})
+		if err := ensureCurStore(); err != nil {
+			return err
+		}
+		if err := writeSortedRunningWinRun(curStore, curPart, run, chunkCap); err != nil {
+			return err
+		}
+		if len(runs) == 0 {
+			runningSumWindowSpillEvents.Add(1)
+		}
+		runningSumWindowSpillRuns.Add(1)
+		runs = append(runs, runningWinRunRef{store: curStore, partIdx: curPart})
+		curPart++
+		run = run[:0]
+		if runMem > 0 && ec.budget != nil {
+			ec.budget.releaseBytes(runMem)
+			runMem = 0
+		}
+		return nil
+	}
+
+	totAccs := make([]windowAggAcc, len(winPlan.totalIdxs))
+	for i, wi := range winPlan.totalIdxs {
+		w := winPlan.wins[wi]
+		totAccs[i] = windowAggAcc{op: w.op, star: w.star}
+	}
+
+	feedRow = func(raw []query.Value) error {
+		row := raw
+		if len(cs.JoinExtracts) > 0 {
+			extracted := make([]query.Value, len(innerCols))
+			for _, je := range cs.JoinExtracts {
+				if je.OutColIdx >= len(extracted) {
+					continue
+				}
+				var v query.Value
+				if je.SourceColIdx >= 0 && je.SourceColIdx < len(raw) {
+					v = raw[je.SourceColIdx]
+				}
+				if je.Field != "" {
+					v = lookupObjectPath(v, je.Field)
+				}
+				extracted[je.OutColIdx] = v
+			}
+			row = extracted
+		} else if len(row) != len(innerCols) {
+			padded := make([]query.Value, len(innerCols))
+			for i := range padded {
+				if i < len(row) {
+					padded[i] = row[i]
+				} else {
+					padded[i] = query.NullValue()
+				}
+			}
+			row = padded
+		}
+		if filterCE != nil {
+			keep, fErr := filterCE.evalBool(row)
+			if fErr != nil {
+				return fErr
+			}
+			if !keep {
+				return nil
+			}
+		}
+		orderKeys := make([]query.Value, len(orderCEs))
+		for i, ce := range orderCEs {
+			v, oErr := ce.eval(row)
+			if oErr != nil {
+				return oErr
+			}
+			orderKeys[i] = query.CloneValueOwned(v)
+		}
+		runArgs := make([]query.Value, len(runArgCEs))
+		for i, ce := range runArgCEs {
+			if ce == nil {
+				runArgs[i] = query.Int64Value(1)
+				continue
+			}
+			v, aErr := ce.eval(row)
+			if aErr != nil {
+				return aErr
+			}
+			runArgs[i] = query.CloneValueOwned(v)
+		}
+		for i, ce := range totArgCEs {
+			if ce == nil {
+				totAccs[i].add(query.Int64Value(1))
+				continue
+			}
+			v, tErr := ce.eval(row)
+			if tErr != nil {
+				return tErr
+			}
+			totAccs[i].add(v)
+		}
+		payload := make([]query.Value, len(row))
+		for i := range row {
+			payload[i] = query.CloneValueOwned(row[i])
+		}
+		sr := runningWinSortRow{
+			orderKeys: orderKeys,
+			runArgs:   runArgs,
+			payload:   payload,
+		}
+		est := estimateRunningWinRowBytes(&sr)
+		if runBudget > 0 && runMem+est > runBudget && len(run) > 0 {
+			if err := flushRun(); err != nil {
+				return err
+			}
+		}
+		if runBudget > 0 && runMem+est > runBudget {
+			return query.ErrMemoryLimitExceeded
+		}
+		if err := ec.budget.addBytes(est); err != nil {
+			return err
+		}
+		runMem += est
+		run = append(run, sr)
+		return nil
+	}
+
+	// Execute inner native GROUP BY streaming into feedRow.
+	res, err := cs.Plan.Execute(ec.ctx)
+	if sinkErr != nil {
+		return nil, true, sinkErr
+	}
+	if err != nil {
+		if sinkRows.Load() > 0 {
+			return nil, true, err
+		}
+		if errors.Is(err, ErrUnsupportedSQL) || errors.Is(err, query.ErrUnsupportedPlan) {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	if sinkRows.Load() == 0 && res != nil && len(res.Rows) > 0 {
+		for _, r := range res.Rows {
+			if err := ec.ctx.Err(); err != nil {
+				return nil, true, err
+			}
+			sinkRows.Add(1)
+			row := make([]query.Value, len(r.Values))
+			copy(row, r.Values)
+			if err := feedRow(row); err != nil {
+				return nil, true, err
+			}
+		}
+	}
+
+	// Compute finalized global total-window values.
+	totVals := make([]query.Value, len(winPlan.totalIdxs))
+	for i := range totAccs {
+		totVals[i] = totAccs[i].result()
+	}
+
+	// Prepare running window accumulators and row emitter.
+	runAccs := make([]windowAggAcc, len(winPlan.runningIdxs))
+	for i, wi := range winPlan.runningIdxs {
+		w := winPlan.wins[wi]
+		runAccs[i] = windowAggAcc{op: w.op, star: w.star}
+	}
+	evalRowBuf := make([]query.Value, len(winSrc.columns)+len(winPlan.wins))
+	emitSortedRow := func(sr runningWinSortRow) error {
+		copy(evalRowBuf, sr.payload)
+		for i, wi := range winPlan.runningIdxs {
+			runAccs[i].add(sr.runArgs[i])
+			evalRowBuf[len(winSrc.columns)+wi] = runAccs[i].result()
+		}
+		for i, wi := range winPlan.totalIdxs {
+			evalRowBuf[len(winSrc.columns)+wi] = totVals[i]
+		}
+		outRow := make([]query.Value, len(projCEs))
+		for i, ce := range projCEs {
+			v, pErr := ce.eval(evalRowBuf)
+			if pErr != nil {
+				return pErr
+			}
+			outRow[i] = v
+		}
+		if isShapeA {
+			return outerAcc.add(outRow)
+		}
+		if err := ec.budget.addValues(outRow); err != nil {
+			return err
+		}
+		outTbl.rows = append(outTbl.rows, outRow)
+		return nil
+	}
+
+	nOrder := len(orderCEs)
+	nRunArgs := len(runArgCEs)
+	nPayload := len(winSrc.columns)
+
+	if len(runs) == 0 {
+		sort.SliceStable(run, func(i, j int) bool {
+			return compareRunningWinOrderKeys(run[i].orderKeys, run[j].orderKeys, winPlan.orderBy) < 0
+		})
+		for i := range run {
+			if i&1023 == 0 {
+				if err := ec.ctx.Err(); err != nil {
+					return nil, true, err
+				}
+			}
+			if err := emitSortedRow(run[i]); err != nil {
+				return nil, true, err
+			}
+		}
+		if runMem > 0 && ec.budget != nil {
+			ec.budget.releaseBytes(runMem)
+			runMem = 0
+		}
+		run = nil
+	} else {
+		if len(run) > 0 {
+			if err := flushRun(); err != nil {
+				return nil, true, err
+			}
+		}
+		if curStore != nil {
+			if err := curStore.SealForRead(); err != nil {
+				return nil, true, err
+			}
+			curStore = nil
+		}
+		for len(runs) > fanIn {
+			partsForPass := (len(runs) + fanIn - 1) / fanIn
+			nextStore := queryspill.NewWithMaxOpen(
+				partsForPass,
+				1,
+				spillMaxMem,
+				&spillCur,
+				&spillPk,
+				"",
+				queryspill.WithTempDirPrefix("treedb-win-runsum-m-*"),
+				queryspill.WithErrMemoryLimit(query.ErrMemoryLimitExceeded),
+			)
+			allStores = append(allStores, nextStore)
+			var nextRuns []runningWinRunRef
+			for idx := 0; idx < len(runs); idx += fanIn {
+				end := idx + fanIn
+				if end > len(runs) {
+					end = len(runs)
+				}
+				batch := runs[idx:end]
+				if len(batch) == 1 {
+					nextRuns = append(nextRuns, batch[0])
+					continue
+				}
+				outPart := len(nextRuns)
+				var buf []byte
+				var recBuf []byte
+				recs := 0
+				mErr := mergeRunningWinRuns(ec.ctx, batch, winPlan.orderBy, nOrder, nRunArgs, nPayload, func(sr runningWinSortRow) error {
+					recBuf = recBuf[:0]
+					var eErr error
+					recBuf, eErr = appendRunningWinRecord(recBuf, &sr)
+					if eErr != nil {
+						return eErr
+					}
+					if recs > 0 && len(buf)+len(recBuf) > chunkCap {
+						if err := nextStore.AppendChunk(outPart, buf, recs); err != nil {
+							return err
+						}
+						buf = buf[:0]
+						recs = 0
+					}
+					if len(recBuf) > chunkCap {
+						return nextStore.AppendChunk(outPart, recBuf, 1)
+					}
+					buf = append(buf, recBuf...)
+					recs++
+					return nil
+				})
+				if mErr == nil && recs > 0 {
+					mErr = nextStore.AppendChunk(outPart, buf, recs)
+				}
+				for _, r := range batch {
+					r.store.ReleasePartition(r.partIdx)
+				}
+				if mErr != nil {
+					return nil, true, mErr
+				}
+				nextRuns = append(nextRuns, runningWinRunRef{store: nextStore, partIdx: outPart})
+			}
+			if err := nextStore.SealForRead(); err != nil {
+				return nil, true, err
+			}
+			runs = nextRuns
+		}
+		if err := mergeRunningWinRuns(ec.ctx, runs, winPlan.orderBy, nOrder, nRunArgs, nPayload, emitSortedRow); err != nil {
+			for _, r := range runs {
+				r.store.ReleasePartition(r.partIdx)
+			}
+			return nil, true, err
+		}
+		for _, r := range runs {
+			r.store.ReleasePartition(r.partIdx)
+		}
+	}
+
+	runningSumWindowHits.Add(1)
+	if isShapeA {
+		finalTbl, err := outerAcc.finalize(ec)
+		if err != nil {
+			return nil, true, err
+		}
+		return finalTbl, true, nil
+	}
+	return outTbl, true, nil
 }

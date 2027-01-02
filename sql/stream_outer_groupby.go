@@ -51,26 +51,27 @@ type streamAggSpec struct {
 }
 
 type streamGroupStageSpec struct {
-	stmt           *SelectStmt
-	srcSchema      *memTable
-	filterExpr     Expr
-	groupKeyExprs  []Expr
-	groupKeyAlias  []string
-	aggs           []streamAggSpec
-	hasDistinct    bool
-	havingRewrit   Expr
-	selectItems    []SelectItem
-	orderByItems   []OrderByItem
-	hiddenOrder    []SelectItem
-	distinct       bool
-	limitExpr      Expr
-	offsetExpr     Expr
-	outCols        []string
-	grpTblCols     []string
-	grpTblSchema   *memTable
-	compiledFilter *compiledMemExpr
-	compiledKeys   []*compiledMemExpr
-	compiledArgs   []*compiledMemExpr
+	stmt               *SelectStmt
+	srcSchema          *memTable
+	filterExpr         Expr
+	groupKeyExprs      []Expr
+	groupKeyAlias      []string
+	aggs               []streamAggSpec
+	hasDistinct        bool
+	havingRewrit       Expr
+	selectItems        []SelectItem
+	orderByItems       []OrderByItem
+	hiddenOrder        []SelectItem
+	distinct           bool
+	limitExpr          Expr
+	offsetExpr         Expr
+	outCols            []string
+	hasExplicitCTECols bool
+	grpTblCols         []string
+	grpTblSchema       *memTable
+	compiledFilter     *compiledMemExpr
+	compiledKeys       []*compiledMemExpr
+	compiledArgs       []*compiledMemExpr
 }
 
 type streamOuterPlan struct {
@@ -687,6 +688,7 @@ func matchStreamOuterPlan(ec *extendedExecCtx, stmt *SelectStmt) (*streamOuterPl
 			spec := &streamGroupStageSpec{stmt: s}
 			if node.cte != nil && len(node.cte.Columns) > 0 {
 				spec.outCols = append([]string(nil), node.cte.Columns...)
+				spec.hasExplicitCTECols = true
 			}
 			plan.stage2 = spec
 			continue
@@ -1064,6 +1066,19 @@ func compileStreamGroupStage(spec *streamGroupStageSpec, src *memTable, params [
 				})
 				return &IdentExpr{Parts: []string{alias}}, true
 			}
+			// Reject recognized aggregate functions not supported by the
+			// streaming accumulator (e.g. STRING_AGG, ARRAY_AGG, JSONB_AGG,
+			// PERCENTILE_CONT) before falling through to scalar rewriting.
+			if isAggregateFuncName(n.Name) ||
+				containsNonWindowAggregate(&FuncExpr{
+					Name:        n.Name,
+					Star:        n.Star,
+					Distinct:    n.Distinct,
+					OrderBy:     n.OrderBy,
+					WithinGroup: n.WithinGroup,
+				}) {
+				return nil, false
+			}
 			newArgs := make([]Expr, len(n.Args))
 			for i, a := range n.Args {
 				ra, ok := rewrite(a, allowAlias)
@@ -1219,9 +1234,20 @@ func compileStreamGroupStage(spec *streamGroupStageSpec, src *memTable, params [
 	out.outCols = declaredCols
 
 	out.orderByItems = make([]OrderByItem, len(stmt.OrderBy))
+	usedOutNames := make(map[string]bool, len(out.outCols)+len(exactAliasCounts)+len(stmt.OrderBy))
+	for _, c := range out.outCols {
+		usedOutNames[c] = true
+	}
+	for a := range exactAliasCounts {
+		usedOutNames[a] = true
+	}
+	hiddenIdx := 0
 	for i, ob := range stmt.OrderBy {
 		out.orderByItems[i] = ob
 		if lit, ok := ob.Expr.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
+			if lit.Val.I64 < 1 || lit.Val.I64 > int64(len(stmt.Select)) {
+				return nil, false
+			}
 			continue
 		}
 		if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 {
@@ -1253,7 +1279,16 @@ func compileStreamGroupStage(spec *streamGroupStageSpec, src *memTable, params [
 			out.orderByItems[i].Expr = ro
 			continue
 		}
-		hiddenAlias := fmt.Sprintf("__sog_ob_%d", len(out.hiddenOrder))
+		var hiddenAlias string
+		for {
+			cand := fmt.Sprintf("__sog_ob_%d", hiddenIdx)
+			hiddenIdx++
+			if !usedOutNames[cand] {
+				hiddenAlias = cand
+				usedOutNames[cand] = true
+				break
+			}
+		}
 		out.hiddenOrder = append(out.hiddenOrder, SelectItem{Expr: ro, Alias: hiddenAlias})
 		out.orderByItems[i].Expr = &IdentExpr{Parts: []string{hiddenAlias}}
 	}
@@ -1319,6 +1354,9 @@ func (s *streamGroupStageSpec) outSchema() *memTable {
 	for i, si := range s.selectItems {
 		t := InferExprType(si.Expr, scope)
 		setMemScalarType(&out.scalarTypes, i, sqlTypeToMemScalarString(t))
+	}
+	if !s.hasExplicitCTECols && s.stmt != nil {
+		out = normalizeDerivedMemTable(out, s.stmt)
 	}
 	return out
 }

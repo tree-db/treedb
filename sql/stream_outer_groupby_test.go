@@ -653,4 +653,72 @@ func TestStreamOuterGroupBy_DeclinesAndSemantics(t *testing.T) {
 		gotGBCase := cb1b4QueryRows(t, db, gbCaseSQL)
 		assertSQLRowsEqual(t, "exact_case_groupby_having_X_x", gotGBCase, memTableToAnyRows(refGBCase))
 	})
+
+	t.Run("orderby_ordinal_bounds_hidden_alias_collision_unsupported_agg_and_stage2_norm", func(t *testing.T) {
+		opts := query.QueryOptions{MaxMemoryBytes: 16 << 20, NullSemantics: query.NullSemanticsSQL}
+		newEC := func() *extendedExecCtx {
+			return &extendedExecCtx{
+				ctx:    context.Background(),
+				mgr:    mgr,
+				opts:   opts,
+				budget: newMemBudget(opts),
+				ctes:   make(map[string]*memTable),
+			}
+		}
+
+		// 1. Out-of-range ORDER BY ordinal must decline fast path.
+		oorSQL := `
+			WITH u AS (SELECT UserID, COUNT(*) AS cnt FROM hits GROUP BY UserID)
+			SELECT COUNT(*) AS c FROM u ORDER BY 99
+		`
+		if _, handled, err := tryEvalStreamingOuterGroupBy(newEC(), parseSelectStmtForTest(t, mgr, oorSQL), nil, false, nil); err != nil || handled {
+			t.Fatalf("out-of-range ORDER BY ordinal should decline: handled=%v err=%v", handled, err)
+		}
+
+		// 2. User alias __sog_ob_0 must NOT collide with synthesized hidden sort alias.
+		collideSQL := `
+			WITH u AS (SELECT CounterID, COUNT(*) AS cnt FROM hits GROUP BY CounterID)
+			SELECT CounterID AS __sog_ob_0, COUNT(*) AS c
+			FROM u
+			GROUP BY CounterID
+			ORDER BY CounterID DESC, COUNT(*) ASC
+			LIMIT 5
+		`
+		refCollide, err := runWithoutHook(t, mgr, collideSQL, 16<<20)
+		if err != nil {
+			t.Fatalf("collide ref failed: %v", err)
+		}
+		beforeHits := streamOuterGroupByHits.Load()
+		gotCollide := cb1b4QueryRows(t, db, collideSQL)
+		if streamOuterGroupByHits.Load() <= beforeHits {
+			t.Fatalf("expected streaming path for __sog_ob_0 collision test")
+		}
+		assertSQLRowsEqual(t, "hidden_alias_collision", gotCollide, memTableToAnyRows(refCollide))
+
+		// 3. Unsupported aggregate (STRING_AGG) must decline cleanly.
+		strAggSQL := `
+			WITH u AS (SELECT UserID, COUNT(*) AS cnt FROM hits GROUP BY UserID)
+			SELECT STRING_AGG('x', ',') AS s FROM u
+		`
+		if _, handled, err := tryEvalStreamingOuterGroupBy(newEC(), parseSelectStmtForTest(t, mgr, strAggSQL), nil, false, nil); err != nil || handled {
+			t.Fatalf("STRING_AGG should decline: handled=%v err=%v", handled, err)
+		}
+
+		// 4. Intermediate aggregate CTE normalizes qualified output name (u.UserID -> UserID).
+		stage2NormSQL := `
+			WITH u AS (SELECT UserID, COUNT(*) AS cnt FROM hits GROUP BY UserID),
+			c AS (SELECT u.UserID, SUM(cnt) AS n FROM u GROUP BY u.UserID)
+			SELECT SUM(UserID) AS sum_uid FROM c
+		`
+		refStage2Norm, err := runWithoutHook(t, mgr, stage2NormSQL, 16<<20)
+		if err != nil {
+			t.Fatalf("stage2Norm ref failed: %v", err)
+		}
+		beforeHits = streamOuterGroupByHits.Load()
+		gotStage2Norm := cb1b4QueryRows(t, db, stage2NormSQL)
+		if streamOuterGroupByHits.Load() <= beforeHits {
+			t.Fatalf("expected streaming path for normalized stage2 CTE output")
+		}
+		assertSQLRowsEqual(t, "stage2_norm_qualified_col", gotStage2Norm, memTableToAnyRows(refStage2Norm))
+	})
 }

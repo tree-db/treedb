@@ -1157,13 +1157,7 @@ type cb1b4TopKReducer struct {
 
 func newCB1B4TopKReducer(kind windowTopKKind, maxRN int, orderBy []OrderByItem, hasPart bool, clonePayload bool) *cb1b4TopKReducer {
 	valSlotSz := int64(unsafe.Sizeof(query.Value{}))
-	entryBase := int64(8) + int64(len(orderBy))*valSlotSz
-	if len(orderBy) > 0 {
-		entryBase += 24
-	}
-	if clonePayload {
-		entryBase += 24
-	}
+	entryBase := int64(unsafe.Sizeof(cb1b4TopKEntry{})) + int64(len(orderBy))*valSlotSz
 	r := &cb1b4TopKReducer{
 		kind:       kind,
 		maxRN:      maxRN,

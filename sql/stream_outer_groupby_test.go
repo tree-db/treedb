@@ -1418,12 +1418,12 @@ func TestCB1B12_Q010_TerminalBranchSpill(t *testing.T) {
 	cb1b4ExecMust(t, db, `CREATE TABLE q10_hits (ClientIP INT NOT NULL, UserID INT NOT NULL) ENGINE = column`)
 	cb1b4ExecMust(t, db, `CREATE TABLE q10_info (ClientIP INT NOT NULL, label TEXT NOT NULL) ENGINE = column`)
 
-	// 4,500 distinct ClientIPs in terminal branch `p` under 256 KiB budget forces
-	// terminal-branch queryspill.Store spillover + Top-K batch reduction.
+	// 7,000 distinct ClientIPs in terminal branch `p` under 512 KiB budget
+	// (256 KiB termBudget) forces typed int64 queryspill.Store spillover + Top-K.
 	var vals []string
-	for ip := 1; ip <= 4500; ip++ {
+	for ip := 1; ip <= 7000; ip++ {
 		vals = append(vals, fmt.Sprintf("(%d, %d)", ip, ip*10))
-		if ip%1500 == 0 {
+		if ip%2000 == 0 {
 			vals = append(vals, fmt.Sprintf("(%d, %d)", ip, ip*10+1))
 		}
 	}
@@ -1434,7 +1434,7 @@ func TestCB1B12_Q010_TerminalBranchSpill(t *testing.T) {
 		}
 		cb1b4ExecMust(t, db, `INSERT INTO q10_hits VALUES `+strings.Join(vals[i:end], ", "))
 	}
-	cb1b4ExecMust(t, db, `INSERT INTO q10_info VALUES (1500, 'top1'), (3000, 'top2'), (4500, 'top3'), (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four'), (5, 'five'), (6, 'six'), (7, 'seven')`)
+	cb1b4ExecMust(t, db, `INSERT INTO q10_info VALUES (2000, 'top1'), (4000, 'top2'), (6000, 'top3'), (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four'), (5, 'five'), (6, 'six'), (7, 'seven')`)
 
 	const tightMem = int64(512 << 10)
 	const largeMem = int64(64 << 20)
@@ -1468,9 +1468,13 @@ func TestCB1B12_Q010_TerminalBranchSpill(t *testing.T) {
 	}
 	beforePair := streamCTEPairHits.Load()
 	beforeSpills := streamOuterStage2SpillEvents.Load()
+	beforeTyped := streamOuterTypedInt64Hits.Load()
 	got := cb1b4QueryRows(t, tightDB, sqlText)
 	if streamCTEPairHits.Load() <= beforePair {
 		t.Fatalf("expected streamCTEPairHits to increment for q010 terminal spill")
+	}
+	if streamOuterTypedInt64Hits.Load() <= beforeTyped {
+		t.Fatalf("expected end-to-end q010 to activate typed int64 fast path (INT64 planner metadata)")
 	}
 	if streamOuterStage2SpillEvents.Load() <= beforeSpills {
 		t.Fatalf("expected terminal-branch queryspill.Store spillover for q010 under 256 KiB")
@@ -1693,6 +1697,70 @@ func TestCB1B15_TypedInt64Stage2_ParitySpillAndFallback(t *testing.T) {
 		if g, ok := parOut[k]; !ok || !valueTuplesEqual(g, w) {
 			t.Fatalf("parallel key %d mismatch: got %v, want %v", k, g, w)
 		}
+	}
+
+	// 4. Regression (Codex P1 PRRT_kwDOWSOVKs7LTN3n): equivalent numeric keys
+	//    Int64Value(1), Float64Value(1), Uint64Value(1) must route to the same
+	//    spill partition after spill and merge into a single group.
+	numAgg, ok := newStreamStage2Aggregator(context.Background(), spec, nil, 64<<10, nil, nil)
+	if !ok {
+		t.Fatal("newStreamStage2Aggregator failed")
+	}
+	defer numAgg.close()
+	numOut := make(map[int64][]query.Value)
+	numAgg.emit = func(r []query.Value) error {
+		cp := make([]query.Value, len(r))
+		copy(cp, r)
+		numOut[cp[0].I64] = cp
+		return nil
+	}
+	if err := numAgg.spillToDiskLocked(); err != nil {
+		t.Fatalf("numAgg spillToDiskLocked failed: %v", err)
+	}
+	for _, r := range [][]query.Value{
+		{query.Int64Value(1), query.Int64Value(10)},
+		{query.Float64Value(1.0), query.Int64Value(20)},
+		{query.Uint64Value(1), query.Int64Value(30)},
+	} {
+		if err := numAgg.add(r); err != nil {
+			t.Fatalf("numAgg.add failed: %v", err)
+		}
+	}
+	if err := numAgg.finish(); err != nil {
+		t.Fatalf("numAgg.finish failed: %v", err)
+	}
+	if len(numOut) != 1 || numOut[1][1].I64 != 3 || numOut[1][2].I64 != 60 {
+		t.Fatalf("equivalent numeric key merge failed: got %v (want 1 group with cnt=3 sum=60)", numOut)
+	}
+
+	// 5. Regression (treedb-autoreview PRRT_kwDOWSOVKs7LTP6X): planner emits INT64
+	//    for BIGINT columns via sqlTypeToMemScalarString; verify isInt64ScalarTypeName
+	//    accepts it AND end-to-end q010 activates streamOuterTypedInt64Hits.
+	if !isInt64ScalarTypeName("INT64") || !isInt64ScalarTypeName("INT32") || !isInt64ScalarTypeName("INT16") {
+		t.Fatal("expected isInt64ScalarTypeName to accept planner-emitted INT64/INT32/INT16")
+	}
+
+	// 6. Regression (treedb-autoreview PRRT_kwDOWSOVKs7LTP6d): MicroTimestampValue tags
+	//    must route through the lossless generic path (both key and MIN/MAX args).
+	microAgg, ok := newStreamStage2Aggregator(context.Background(), spec, nil, 64<<20, nil, nil)
+	if !ok {
+		t.Fatal("newStreamStage2Aggregator failed")
+	}
+	defer microAgg.close()
+	var microGot []query.Value
+	microAgg.emit = func(r []query.Value) error {
+		microGot = append([]query.Value(nil), r...)
+		return nil
+	}
+	tsVal := query.MicroTimestampValue(1700000000123456)
+	if err := microAgg.add([]query.Value{tsVal, tsVal}); err != nil {
+		t.Fatalf("microAgg.add failed: %v", err)
+	}
+	if err := microAgg.finish(); err != nil {
+		t.Fatalf("microAgg.finish failed: %v", err)
+	}
+	if len(microGot) == 0 || !microGot[0].IsMicroTimestamp() || !microGot[4].IsMicroTimestamp() {
+		t.Fatalf("MicroTimestampValue tag lost in typed fast path: got %+v", microGot)
 	}
 }
 

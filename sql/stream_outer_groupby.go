@@ -2106,10 +2106,17 @@ func typedInt64Hash(k int64) uint64 {
 
 func isInt64ScalarTypeName(s string) bool {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "int", "integer", "bigint", "smallint", "tinyint", "int2", "int4", "int8", "serial", "bigserial", "smallserial":
+	case "int", "integer", "bigint", "smallint", "tinyint", "int2", "int4", "int8", "int16", "int32", "int64", "serial", "bigserial", "smallserial":
 		return true
 	}
 	return false
+}
+
+func isEligibleTypedInt64ScalarType(s string) bool {
+	if strings.TrimSpace(s) == "" {
+		return true
+	}
+	return isInt64ScalarTypeName(s)
 }
 
 func canUseTypedInt64Stage2(spec *streamGroupStageSpec) (keySlot int, ops []typedInt64AggOp, argSlots []int, ok bool) {
@@ -2123,10 +2130,13 @@ func canUseTypedInt64Stage2(spec *streamGroupStageSpec) (keySlot int, ops []type
 		return 0, nil, nil, false
 	}
 	ks := spec.compiledKeys[0].slotIdx
-	if spec.srcSchema == nil || ks < 0 || ks >= len(spec.srcSchema.scalarTypes) {
+	if spec.srcSchema == nil || ks < 0 || ks >= len(spec.srcSchema.columns) {
 		return 0, nil, nil, false
 	}
-	if !isInt64ScalarTypeName(spec.srcSchema.scalarTypes[ks]) {
+	if spec.srcSchema.isJSONB(ks) || spec.srcSchema.isDecodedJSON(ks) || spec.srcSchema.isPGArray(ks) {
+		return 0, nil, nil, false
+	}
+	if ks < len(spec.srcSchema.scalarTypes) && !isEligibleTypedInt64ScalarType(spec.srcSchema.scalarTypes[ks]) {
 		return 0, nil, nil, false
 	}
 	ops = make([]typedInt64AggOp, len(spec.aggs))
@@ -2141,7 +2151,13 @@ func canUseTypedInt64Stage2(spec *streamGroupStageSpec) (keySlot int, ops []type
 			return 0, nil, nil, false
 		}
 		as := spec.compiledArgs[i].slotIdx
-		if as < 0 || as >= len(spec.srcSchema.scalarTypes) || !isInt64ScalarTypeName(spec.srcSchema.scalarTypes[as]) {
+		if as < 0 || as >= len(spec.srcSchema.columns) {
+			return 0, nil, nil, false
+		}
+		if spec.srcSchema.isJSONB(as) || spec.srcSchema.isDecodedJSON(as) || spec.srcSchema.isPGArray(as) {
+			return 0, nil, nil, false
+		}
+		if as < len(spec.srcSchema.scalarTypes) && !isEligibleTypedInt64ScalarType(spec.srcSchema.scalarTypes[as]) {
 			return 0, nil, nil, false
 		}
 		argSlots[i] = as
@@ -2525,14 +2541,54 @@ func (s *streamStage2Aggregator) appendSpillRecord(p int, rec []byte) error {
 	return nil
 }
 
+func canonicalTypedKeyPart(kv query.Value, depth, numParts int) int {
+	if kv.IsNullOrMissing() {
+		return 0
+	}
+	switch kv.Kind {
+	case query.KindInt64:
+		return int(mixStage2Hash(typedInt64Hash(kv.I64), depth) % uint64(numParts))
+	case query.KindUint64:
+		if kv.U64 <= math.MaxInt64 {
+			return int(mixStage2Hash(typedInt64Hash(int64(kv.U64)), depth) % uint64(numParts))
+		}
+	case query.KindFloat64:
+		f := kv.F64
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f) &&
+			f >= float64(math.MinInt64) && f < 9223372036854775808.0 {
+			return int(mixStage2Hash(typedInt64Hash(int64(f)), depth) % uint64(numParts))
+		}
+	}
+	return int(mixStage2Hash(query.HashValue(kv), depth) % uint64(numParts))
+}
+
+func (s *streamStage2Aggregator) promoteOrSpillLocked(row []query.Value) (bool, error) {
+	if len(s.typedKeys) > 0 {
+		expanded := int64(len(s.typedKeys)) * (int64(unsafe.Sizeof(streamStage2Entry{})) +
+			int64(len(s.typedOps))*int64(unsafe.Sizeof(windowAggAcc{})) + 32 + 24)
+		extra := expanded - s.curMem
+		if extra > 0 && !s.canFitMem(s.curMem, extra) {
+			if s.budget > 0 {
+				if err := s.spillToDiskLocked(); err != nil {
+					return true, err
+				}
+				return s.addTypedInt64(row)
+			}
+			return true, query.ErrMemoryLimitExceeded
+		}
+	}
+	s.promoteTypedToGenericLocked()
+	return false, nil
+}
+
 func (s *streamStage2Aggregator) addTypedInt64(row []query.Value) (bool, error) {
 	kv := row[s.typedKeySlot]
-	if kv.Kind != query.KindInt64 {
+	if kv.Kind != query.KindInt64 || kv.IsMicroTimestamp() {
 		if s.inMem {
-			s.promoteTypedToGenericLocked()
-			return false, nil
+			return s.promoteOrSpillLocked(row)
 		}
-		// Null/non-int64 keys always route deterministically to partition 0 as generic tag=0.
+		// Route equivalent numeric keys (e.g. Float64(1), Uint64(1)) to the
+		// exact same partition as Int64(1); preserve MicroTimestamp tags via tag=0.
 		s.keyBuf[0] = kv
 		for i, ag := range s.spec.aggs {
 			if ag.star {
@@ -2541,12 +2597,13 @@ func (s *streamStage2Aggregator) addTypedInt64(row []query.Value) (bool, error) 
 				s.argBuf[i] = row[s.typedArgSlots[i]]
 			}
 		}
+		p := canonicalTypedKeyPart(kv, 0, s.numParts)
 		var err error
 		s.spillScratch, err = appendStage2RawRecord(s.spillScratch[:0], s.keyBuf, s.argBuf)
 		if err != nil {
 			return true, err
 		}
-		return true, s.appendSpillRecord(0, s.spillScratch)
+		return true, s.appendSpillRecord(p, s.spillScratch)
 	}
 	key := kv.I64
 	nAggs := len(s.typedOps)
@@ -2555,10 +2612,9 @@ func (s *streamStage2Aggregator) addTypedInt64(row []query.Value) (bool, error) 
 			continue
 		}
 		av := row[s.typedArgSlots[i]]
-		if !av.IsNullOrMissing() && av.Kind != query.KindInt64 {
+		if !av.IsNullOrMissing() && (av.Kind != query.KindInt64 || av.IsMicroTimestamp()) {
 			if s.inMem {
-				s.promoteTypedToGenericLocked()
-				return false, nil
+				return s.promoteOrSpillLocked(row)
 			}
 			// Route generic tag=0 fallback record to the SAME typedInt64Hash partition.
 			s.keyBuf[0] = kv
@@ -2610,7 +2666,7 @@ func (s *streamStage2Aggregator) addTypedInt64(row []query.Value) (bool, error) 
 	}
 	base := int(gi) * nAggs
 	// Pre-check int64 SUM/AVG overflow BEFORE mutating any typed agg so
-	// promoting to the generic big.Int path never double-applies earlier aggs.
+	// promoting or spilling to the generic big.Int path never double-applies earlier aggs.
 	for i, op := range s.typedOps {
 		if op != typedAggSum && op != typedAggAvg {
 			continue
@@ -2622,8 +2678,7 @@ func (s *streamStage2Aggregator) addTypedInt64(row []query.Value) (bool, error) 
 		cur := s.typedAggs[base+i].val
 		v := av.I64
 		if (v > 0 && cur > math.MaxInt64-v) || (v < 0 && cur < math.MinInt64-v) {
-			s.promoteTypedToGenericLocked()
-			return false, nil
+			return s.promoteOrSpillLocked(row)
 		}
 	}
 	for i, op := range s.typedOps {
@@ -3240,42 +3295,65 @@ func (s *streamStage2Aggregator) finish() error {
 		}
 		if workers > 1 && s.budget/int64(workers) >= 1<<20 {
 			workerBudget := s.budget / int64(workers)
-			results := make([]typedPartRes, len(nonEmpty))
-			sem := make(chan struct{}, workers)
-			done := make(chan struct{}, len(nonEmpty))
-			for idx, p := range nonEmpty {
-				sem <- struct{}{}
-				go func(i, partIdx int) {
-					defer func() { <-sem; done <- struct{}{} }()
-					ks, ag, fb, err := s.replayTypedPartitionOnly(s.spill, partIdx, workerBudget)
-					results[i] = typedPartRes{keys: ks, aggs: ag, fallback: fb, err: err}
-				}(idx, p)
-			}
-			for range nonEmpty {
-				<-done
-			}
 			nAggs := len(s.typedOps)
-			for i, p := range nonEmpty {
-				r := results[i]
-				if r.err != nil {
-					return r.err
+			// Process partitions in bounded waves of size <= workers so retained
+			// replay results never exceed s.budget across all partitions, and
+			// reserve waveBudget against sharedBudget while each wave is live.
+			for waveStart := 0; waveStart < len(nonEmpty); waveStart += workers {
+				waveEnd := waveStart + workers
+				if waveEnd > len(nonEmpty) {
+					waveEnd = len(nonEmpty)
 				}
-				if r.fallback {
-					if err := s.replayPartition(s.spill, p, 0); err != nil {
-						return err
+				wave := nonEmpty[waveStart:waveEnd]
+				waveReserve := int64(len(wave)) * workerBudget
+				s.chargeShared(waveReserve)
+				results := make([]typedPartRes, len(wave))
+				done := make(chan struct{}, len(wave))
+				for idx, p := range wave {
+					go func(i, partIdx int) {
+						defer func() { done <- struct{}{} }()
+						ks, ag, _, fb, err := s.replayTypedPartitionOnly(s.spill, partIdx, workerBudget, false)
+						results[i] = typedPartRes{keys: ks, aggs: ag, fallback: fb, err: err}
+					}(idx, p)
+				}
+				for range wave {
+					<-done
+				}
+				for i, p := range wave {
+					r := results[i]
+					if r.err != nil {
+						s.releaseShared(waveReserve)
+						return r.err
 					}
-					continue
-				}
-				s.spill.ReleasePartition(p)
-				for gi, k := range r.keys {
-					if gi&1023 == 0 {
-						if err := s.ctx.Err(); err != nil {
+					if r.fallback {
+						// Release this worker's reservation slot before running recursive fallback replay.
+						s.releaseShared(workerBudget)
+						waveReserve -= workerBudget
+						if err := s.replayPartition(s.spill, p, 0); err != nil {
+							s.releaseShared(waveReserve)
+							return err
+						}
+						continue
+					}
+					s.spill.ReleasePartition(p)
+					for gi, k := range r.keys {
+						if gi&1023 == 0 {
+							if err := s.ctx.Err(); err != nil {
+								s.releaseShared(waveReserve)
+								return err
+							}
+						}
+						if err := s.emitTypedEntry(k, r.aggs[gi*nAggs:(gi+1)*nAggs]); err != nil {
+							s.releaseShared(waveReserve)
 							return err
 						}
 					}
-					if err := s.emitTypedEntry(k, r.aggs[gi*nAggs:(gi+1)*nAggs]); err != nil {
-						return err
-					}
+					results[i] = typedPartRes{}
+					s.releaseShared(workerBudget)
+					waveReserve -= workerBudget
+				}
+				if waveReserve > 0 {
+					s.releaseShared(waveReserve)
 				}
 			}
 			return nil
@@ -3283,8 +3361,11 @@ func (s *streamStage2Aggregator) finish() error {
 	}
 	for _, p := range nonEmpty {
 		if s.typedActive {
-			ks, ag, fb, err := s.replayTypedPartitionOnly(s.spill, p, s.budget)
+			ks, ag, memUsed, fb, err := s.replayTypedPartitionOnly(s.spill, p, s.budget, true)
 			if err != nil {
+				if memUsed > 0 {
+					s.releaseShared(memUsed)
+				}
 				return err
 			}
 			if !fb {
@@ -3293,14 +3374,26 @@ func (s *streamStage2Aggregator) finish() error {
 				for gi, k := range ks {
 					if gi&1023 == 0 {
 						if err := s.ctx.Err(); err != nil {
+							if memUsed > 0 {
+								s.releaseShared(memUsed)
+							}
 							return err
 						}
 					}
 					if err := s.emitTypedEntry(k, ag[gi*nAggs:(gi+1)*nAggs]); err != nil {
+						if memUsed > 0 {
+							s.releaseShared(memUsed)
+						}
 						return err
 					}
 				}
+				if memUsed > 0 {
+					s.releaseShared(memUsed)
+				}
 				continue
+			}
+			if memUsed > 0 {
+				s.releaseShared(memUsed)
 			}
 		}
 		if err := s.replayPartition(s.spill, p, 0); err != nil {
@@ -3310,6 +3403,8 @@ func (s *streamStage2Aggregator) finish() error {
 	return nil
 }
 
+var errTypedReplayFallback = errors.New("typed replay fallback")
+
 // replayTypedPartitionOnly decodes fixed-width typed int64 spill records (tag 2/3)
 // with zero per-row heap allocations. Returns fallback=true if a generic tag (0/1),
 // int64 overflow, or budget ceiling is encountered so the caller replays via the
@@ -3318,9 +3413,10 @@ func (s *streamStage2Aggregator) replayTypedPartitionOnly(
 	store *queryspill.Store,
 	partIdx int,
 	memCap int64,
-) ([]int64, []typedInt64AggState, bool, error) {
+	trackShared bool,
+) ([]int64, []typedInt64AggState, int64, bool, error) {
 	if err := s.ctx.Err(); err != nil {
-		return nil, nil, false, err
+		return nil, nil, 0, false, err
 	}
 	nAggs := len(s.typedOps)
 	entryBytes := s.typedEntryBytes()
@@ -3328,12 +3424,8 @@ func (s *streamStage2Aggregator) replayTypedPartitionOnly(
 	var tKeys []int64
 	var tAggs []typedInt64AggState
 	var memUsed int64
-	fallback := false
 	var readScratch []byte
 	err := store.ForEachChunk(s.ctx, partIdx, &readScratch, func(chunk []byte, recs int) error {
-		if fallback {
-			return nil
-		}
 		if err := s.ctx.Err(); err != nil {
 			return err
 		}
@@ -3345,8 +3437,7 @@ func (s *streamStage2Aggregator) replayTypedPartitionOnly(
 			tag := chunk[pos]
 			pos++
 			if tag != streamOuterSpillRecTypedRaw && tag != streamOuterSpillRecTypedPart {
-				fallback = true
-				return nil
+				return errTypedReplayFallback
 			}
 			if pos+8 > len(chunk) {
 				return fmt.Errorf("queryspill: truncated typed stage2 key")
@@ -3355,9 +3446,12 @@ func (s *streamStage2Aggregator) replayTypedPartitionOnly(
 			pos += 8
 			gi, exists := tIdx[key]
 			if !exists {
-				if memCap > 0 && memUsed+entryBytes > memCap {
-					fallback = true
-					return nil
+				fits := memCap <= 0 || memUsed+entryBytes <= memCap
+				if fits && trackShared {
+					fits = s.canFitMem(memUsed, entryBytes)
+				}
+				if !fits {
+					return errTypedReplayFallback
 				}
 				gi = int32(len(tKeys))
 				tIdx[key] = gi
@@ -3366,6 +3460,9 @@ func (s *streamStage2Aggregator) replayTypedPartitionOnly(
 					tAggs = append(tAggs, typedInt64AggState{})
 				}
 				memUsed += entryBytes
+				if trackShared {
+					s.chargeShared(entryBytes)
+				}
 			}
 			base := int(gi) * nAggs
 			if tag == streamOuterSpillRecTypedRaw {
@@ -3388,8 +3485,7 @@ func (s *streamStage2Aggregator) replayTypedPartitionOnly(
 					v := int64(binary.LittleEndian.Uint64(chunk[pos : pos+8]))
 					pos += 8
 					if tAggs[base+ai].add(op, v) {
-						fallback = true
-						return nil
+						return errTypedReplayFallback
 					}
 				}
 			} else {
@@ -3403,21 +3499,20 @@ func (s *streamStage2Aggregator) replayTypedPartitionOnly(
 					}
 					pos += 16
 					if tAggs[base+ai].merge(op, st) {
-						fallback = true
-						return nil
+						return errTypedReplayFallback
 					}
 				}
 			}
 		}
 		return nil
 	})
+	if errors.Is(err, errTypedReplayFallback) {
+		return nil, nil, memUsed, true, nil
+	}
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, memUsed, false, err
 	}
-	if fallback {
-		return nil, nil, true, nil
-	}
-	return tKeys, tAggs, false, nil
+	return tKeys, tAggs, memUsed, false, nil
 }
 
 func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partIdx int, depth int) error {
@@ -3481,10 +3576,7 @@ func (s *streamStage2Aggregator) replayPartition(store *queryspill.Store, partId
 
 	splitPartForKeys := func(ks []query.Value) int {
 		if s.typedActive && nKeys == 1 {
-			if ks[0].Kind != query.KindInt64 {
-				return 0
-			}
-			return int(mixStage2Hash(typedInt64Hash(ks[0].I64), depth+1) % uint64(subParts))
+			return canonicalTypedKeyPart(ks[0], depth+1, subParts)
 		}
 		return int(mixStage2Hash(query.HashValueTuple(ks), depth+1) % uint64(subParts))
 	}

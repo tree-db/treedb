@@ -2258,4 +2258,53 @@ func TestPGWire_ProcessSharedQueryBudget_ScalesUnder4ParallelWorkers(t *testing.
 	if rem != 0 {
 		t.Fatalf("reservedBytes after releasing all = %d, want 0", rem)
 	}
+
+	// Exhausted pool waits for release (or ctx cancellation) instead of granting 1 byte.
+	tightPool := newQueryAdmissionGateWithPool(2, 4*GiB)
+	tightSrv := &Server{
+		cfg:       Config{MaxMemoryBytes: 5 * GiB, MaxConcurrentQueries: 2, SharedQueryMemoryPoolBytes: 4 * GiB},
+		admission: tightPool,
+	}
+	t1 := &connHandler{srv: tightSrv, session: make(map[string]string)}
+	t2 := &connHandler{srv: tightSrv, session: map[string]string{"max_memory_bytes": "DEFAULT"}}
+	tRel1, _, _ := t1.acquireQueryAdmission(context.Background(), "SELECT * FROM hits")
+	if tRel1 == nil {
+		t.Fatal("expected tRel1")
+	}
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	t2Done := make(chan int64, 1)
+	go func() {
+		r, aErr, _ := t2.acquireQueryAdmission(waitCtx, "SELECT * FROM hits")
+		if aErr != nil || r == nil {
+			t2Done <- -1
+			return
+		}
+		v, ok := t2.lookupSessionParam("max_memory_bytes")
+		if !ok {
+			t2Done <- 5 * GiB
+		} else {
+			n, _ := strconv.ParseInt(v, 10, 64)
+			t2Done <- n
+		}
+		r()
+	}()
+	// Must NOT complete while t1 holds the entire 4 GiB pool.
+	select {
+	case got := <-t2Done:
+		cancelWait()
+		tRel1()
+		t.Fatalf("t2 unexpectedly proceeded while pool exhausted (budget=%d)", got)
+	case <-time.After(40 * time.Millisecond):
+	}
+	// Release t1 -> t2 wakes and receives the full 4 GiB pool (ignoring DEFAULT override).
+	tRel1()
+	cancelWait()
+	select {
+	case got := <-t2Done:
+		if got != 4*GiB {
+			t.Fatalf("t2 budget after wait = %d, want %d (DEFAULT ignored)", got, 4*GiB)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("t2 did not wake after t1 released pool")
+	}
 }

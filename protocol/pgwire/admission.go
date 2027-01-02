@@ -372,14 +372,16 @@ func newQueryAdmissionGateWithPool(limit int, sharedPoolBytes int64) *queryAdmis
 	}
 }
 
-// reserveQueryBudget reserves a per-query memory budget from sharedPoolBytes
+// tryReserveQueryBudget reserves a per-query memory budget from sharedPoolBytes
 // under poolMu so the sum of ALL concurrently admitted queries' granted budgets
 // stays <= sharedPoolBytes even under staggered or racing arrivals. A solo
 // admitted query (reservedCount == 0) keeps min(baseMaxMem, sharedPoolBytes).
-// Returns (grant, charged), where (0, 0) means no shared pool scaling applies.
-func (g *queryAdmissionGate) reserveQueryBudget(baseMaxMem int64) (grant int64, charged int64) {
+// Returns (0, 0, true) when no shared pool scaling applies, and (0, 0, false)
+// when the shared pool is currently exhausted so the caller waits instead of
+// running with an unsatisfiable 1-byte budget.
+func (g *queryAdmissionGate) tryReserveQueryBudget(baseMaxMem int64) (grant int64, charged int64, ok bool) {
 	if g == nil || g.sharedPoolBytes <= 0 || baseMaxMem <= 0 {
-		return 0, 0
+		return 0, 0, true
 	}
 	g.poolMu.Lock()
 	defer g.poolMu.Unlock()
@@ -390,12 +392,11 @@ func (g *queryAdmissionGate) reserveQueryBudget(baseMaxMem int64) (grant int64, 
 		}
 		g.reservedBytes = grant
 		g.reservedCount = 1
-		return grant, grant
+		return grant, grant, true
 	}
 	remaining := g.sharedPoolBytes - g.reservedBytes
 	if remaining <= 0 {
-		g.reservedCount++
-		return 1, 0
+		return 0, 0, false
 	}
 	remainingSlots := int64(cap(g.sem)) - g.reservedCount
 	if remainingSlots < 1 {
@@ -403,7 +404,7 @@ func (g *queryAdmissionGate) reserveQueryBudget(baseMaxMem int64) (grant int64, 
 	}
 	fair := remaining / remainingSlots
 	if fair < 1 {
-		fair = 1
+		return 0, 0, false
 	}
 	grant = fair
 	if baseMaxMem < grant {
@@ -411,7 +412,7 @@ func (g *queryAdmissionGate) reserveQueryBudget(baseMaxMem int64) (grant int64, 
 	}
 	g.reservedBytes += grant
 	g.reservedCount++
-	return grant, grant
+	return grant, grant, true
 }
 
 func (g *queryAdmissionGate) releaseQueryBudget(charged int64) {
@@ -433,6 +434,7 @@ func (g *queryAdmissionGate) releaseQueryBudget(charged int64) {
 		g.reservedBytes = 0
 	}
 	g.poolMu.Unlock()
+	g.notifyPressureChange()
 }
 
 // effectiveMaxMemoryBytes reports the budget a newly admitted query would

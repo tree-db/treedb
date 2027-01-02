@@ -1705,18 +1705,49 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 		return nil, nil, nil
 	}
 	var (
-		rel func()
-		err error
-		ok  bool
+		rel           func()
+		err           error
+		ok            bool
+		grantedMaxMem int64
+		chargedMaxMem int64
+		flushed       bool
 	)
-	if rel, err, ok = c.srv.admission.tryAcquire(ctx); !ok && err == nil {
-		if wErr := c.flushBufferedReplies(); wErr != nil {
-			return nil, nil, wErr
+	for {
+		if rel, err, ok = c.srv.admission.tryAcquire(ctx); !ok && err == nil {
+			if !flushed {
+				if wErr := c.flushBufferedReplies(); wErr != nil {
+					return nil, nil, wErr
+				}
+				flushed = true
+			}
+			rel, err = c.srv.admission.acquireBlocking(ctx)
 		}
-		rel, err = c.srv.admission.acquireBlocking(ctx)
-	}
-	if err != nil || rel == nil {
-		return rel, err, nil
+		if err != nil || rel == nil {
+			return rel, err, nil
+		}
+		waitCh := c.srv.admission.pressureWaitCh()
+		grantedMaxMem, chargedMaxMem, ok = c.srv.admission.tryReserveQueryBudget(c.srv.cfg.MaxMemoryBytes)
+		if ok {
+			break
+		}
+		// Shared query memory pool is currently exhausted; release the permit
+		// and wait until another query releases its reservation (or ctx cancels).
+		rel()
+		if !flushed {
+			if wErr := c.flushBufferedReplies(); wErr != nil {
+				return nil, nil, wErr
+			}
+			flushed = true
+		}
+		var done <-chan struct{}
+		if ctx != nil {
+			done = ctx.Done()
+		}
+		select {
+		case <-waitCh:
+		case <-done:
+			return nil, ctx.Err(), nil
+		}
 	}
 	// Proactively shed cold block-cache entries across all host sizes and
 	// admission capacities whenever runtime memory exceeds 65% of GOMEMLIMIT,
@@ -1730,7 +1761,6 @@ func (c *connHandler) acquireQueryAdmission(ctx context.Context, sql string) (re
 	}
 	origRel := rel
 	var released atomic.Bool
-	grantedMaxMem, chargedMaxMem := c.srv.admission.reserveQueryBudget(c.srv.cfg.MaxMemoryBytes)
 	c.admittedQueryMaxMem.Store(grantedMaxMem)
 	rel = func() {
 		if released.CompareAndSwap(false, true) {
@@ -4225,7 +4255,7 @@ func (c *connHandler) lookupSessionParam(param string) (string, bool) {
 		}
 		return "off", true
 	case "max_memory_bytes":
-		if v, ok := c.session[param]; ok {
+		if v, ok := c.session[param]; ok && !strings.EqualFold(strings.TrimSpace(v), "default") {
 			return v, true
 		}
 		if granted := c.admittedQueryMaxMem.Load(); granted > 0 && c.srv != nil && granted < c.srv.cfg.MaxMemoryBytes {

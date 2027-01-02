@@ -151,6 +151,21 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 		return nil, false, nil
 	}
 
+	// Collect lowercased identifier heads referenced in HAVING so synthetic
+	// __wg_N projection aliases can never capture a HAVING name reference.
+	havingIdents := make(map[string]bool)
+	if havingExpr != nil {
+		_, _, _ = transformExpr(havingExpr, func(cur Expr) (Expr, bool, bool, error) {
+			if id, ok := cur.(*IdentExpr); ok && len(id.Parts) > 0 {
+				havingIdents[strings.ToLower(id.Parts[0])] = true
+			}
+			return cur, false, true, nil
+		})
+	}
+	isInputColFold := func(low string) bool {
+		return schemaColSet[low] || low == "_id" || low == "_doc"
+	}
+
 	// Build native GROUP BY SELECT list with collision-free synthetic aliases.
 	type nativeSlot struct {
 		expr  Expr
@@ -160,8 +175,15 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 	var nativeSelect []SelectItem
 	nextSlot := 0
 	allocNativeSlot := func(e Expr) string {
-		alias := fmt.Sprintf("__wg_%d", nextSlot)
-		nextSlot++
+		var alias string
+		for {
+			alias = fmt.Sprintf("__wg_%d", nextSlot)
+			nextSlot++
+			low := strings.ToLower(alias)
+			if !havingIdents[low] && !isInputColFold(low) {
+				break
+			}
+		}
 		nativeSlots = append(nativeSlots, nativeSlot{expr: e, alias: alias})
 		nativeSelect = append(nativeSelect, SelectItem{Expr: e, Alias: alias})
 		return alias
@@ -273,8 +295,8 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 					aliasName = allocNativeSlot(resolved)
 				}
 				// Only expose SELECT alias for bare lookup when it does not
-				// shadow a real table column; never put aliases into grpByColExact.
-				if !schemaColSet[strings.ToLower(target.Alias)] {
+				// shadow a real or implicit table column; never put aliases into grpByColExact.
+				if !isInputColFold(strings.ToLower(target.Alias)) {
 					recordAlias(target.Alias, aliasName)
 				}
 				grpSlots = append(grpSlots, nativeSlot{expr: resolved, alias: aliasName})
@@ -288,7 +310,7 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 			}
 		} else if id, ok := ge.(*IdentExpr); ok && len(id.Parts) == 1 {
 			lower := strings.ToLower(id.Parts[0])
-			if !schemaColSet[lower] {
+			if !isInputColFold(lower) {
 				matchIdx := -1
 				matchCount := 0
 				for si, item := range stmt.Select {
@@ -391,7 +413,7 @@ func (ec *extendedExecCtx) tryEvalWindowOverNativeGroupBy(
 				if sl, ok := lookupCol(n.Parts[0], isPartQuoted(n, 0)); ok {
 					return &IdentExpr{Parts: []string{sl}}, true
 				}
-				if !schemaColSet[strings.ToLower(n.Parts[0])] {
+				if !isInputColFold(strings.ToLower(n.Parts[0])) {
 					if grpByAliasExactAmbig[n.Parts[0]] {
 						return nil, false
 					}

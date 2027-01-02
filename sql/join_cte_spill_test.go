@@ -1756,4 +1756,19 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 			t.Fatalf("expected view nextval() to have executed once (next=2), got %v", cur)
 		}
 	})
+
+	// treedb-autoreview P1: expression subquery referencing a volatile view inside
+	// a derived build input must not be evaluated twice when ON has only a
+	// probe-side equality and pushdown declines.
+	t.Run("speculative_physical_join_expr_subquery_view_no_double_eval", func(t *testing.T) {
+		cb1b6ExecMust(t, refDB, `CREATE VIEW cb1b6_v_expr_vol_seq AS SELECT nextval('cb1b6_expr_view_vol_seq') AS v`)
+		q := `SELECT COUNT(*) AS cnt
+			FROM hits h
+			INNER JOIN (SELECT (SELECT v FROM cb1b6_v_expr_vol_seq) AS k) d ON h.RegionID = h.RegionID AND h.RegionID > d.k`
+		_ = cb1b6QueryRows(t, tightDB, q)
+		cur := cb1b6QueryRows(t, refDB, `SELECT nextval('cb1b6_expr_view_vol_seq')`)
+		if len(cur) != 1 || cur[0][0] != int64(2) {
+			t.Fatalf("expected expression-subquery view nextval() to have executed once (next=2), got %v", cur)
+		}
+	})
 }

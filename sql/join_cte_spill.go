@@ -1408,6 +1408,42 @@ func selectHasSubqueryExprs(stmt *SelectStmt) bool {
 	return false
 }
 
+func selectTreeHasSubqueryExprs(stmt *SelectStmt) bool {
+	if stmt == nil {
+		return false
+	}
+	if selectHasSubqueryExprs(stmt) {
+		return true
+	}
+	for _, cte := range stmt.With {
+		if selectTreeHasSubqueryExprs(cte.Query) {
+			return true
+		}
+	}
+	if stmt.From.Subquery != nil && selectTreeHasSubqueryExprs(stmt.From.Subquery) {
+		return true
+	}
+	if stmt.Join != nil && stmt.Join.Subquery != nil && selectTreeHasSubqueryExprs(stmt.Join.Subquery) {
+		return true
+	}
+	for _, ej := range stmt.ExtraJoins {
+		if ej.Subquery != nil && selectTreeHasSubqueryExprs(ej.Subquery) {
+			return true
+		}
+	}
+	if stmt.recursive != nil && selectTreeHasSubqueryExprs(stmt.recursive.term) {
+		return true
+	}
+	if stmt.setOp != nil {
+		for _, br := range stmt.setOp.branches {
+			if selectTreeHasSubqueryExprs(br.rhs) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func selectHasAdvisoryLocks(stmt *SelectStmt) bool {
 	if stmt == nil {
 		return false
@@ -4621,7 +4657,7 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 				return nil, false, nil
 			}
 		}
-		if selectHasAdvisoryLocks(buildSubquery) || selectHasVolatileExprs(buildSubquery) || ec.selectMayReferenceView(buildSubquery) {
+		if selectHasAdvisoryLocks(buildSubquery) || selectHasVolatileExprs(buildSubquery) || selectTreeHasSubqueryExprs(buildSubquery) || ec.selectMayReferenceView(buildSubquery) {
 			return nil, false, nil
 		}
 		// Try streaming spillable native evaluation first for large derived subqueries (e.g., q079 p).

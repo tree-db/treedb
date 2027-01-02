@@ -4756,7 +4756,9 @@ func (cp *CompiledPlan) streamGroupedEntriesToSink(
 			}
 			distinctSeen[h] = append(distinctSeen[h], vals)
 			sinkVals := make([]Value, len(vals))
-			copy(sinkVals, vals)
+			for vi := range vals {
+				sinkVals[vi] = CloneValueOwned(vals[vi])
+			}
 			if err := cp.opts.GroupRowSink(Row{Columns: cp.outputCols, Values: sinkVals}); err != nil {
 				return nil, err
 			}
@@ -4777,7 +4779,7 @@ func (cp *CompiledPlan) streamGroupedEntriesToSink(
 func (cp *CompiledPlan) finalizeGroupedTable(ctx context.Context, tbl *arenaGroupTable, stats *ExecutionStats) ([]Row, error) {
 	n := len(tbl.entries)
 	if n == 0 {
-		return nil, nil
+		return cp.finalizeGroupedTuples(ctx, tbl.Finalize(), stats)
 	}
 	if cp.canStreamGroupRows() {
 		return cp.streamGroupedEntriesToSink(
@@ -5102,7 +5104,9 @@ func (cp *CompiledPlan) emitGroupedRows(ctx context.Context, filtered [][]Value,
 			distinctSeen[h] = append(distinctSeen[h], vals)
 			if useSink {
 				sinkVals := make([]Value, len(vals))
-				copy(sinkVals, vals)
+				for vi := range vals {
+					sinkVals[vi] = CloneValueOwned(vals[vi])
+				}
 				if err := cp.opts.GroupRowSink(Row{Columns: cp.outputCols, Values: sinkVals}); err != nil {
 					return nil, err
 				}

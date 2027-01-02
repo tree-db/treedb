@@ -515,3 +515,79 @@ func TestStage2ValueCodec_RoundTripAndErrors(t *testing.T) {
 		t.Fatalf("expected error decoding unknown ValueKind")
 	}
 }
+
+func TestGroupRowSink_DistinctDeepCopyProtectsDedup(t *testing.T) {
+	// Duplicate rows containing string and array payloads: mutating the first
+	// delivered Row's Bytes/Elems buffers inside GroupRowSink must NOT corrupt
+	// distinctSeen (so the duplicate row must still be suppressed!).
+	run := func(name string, emitFn func(cp *CompiledPlan) ([]Row, error)) {
+		t.Run(name, func(t *testing.T) {
+			var delivered []string
+			cp := &CompiledPlan{
+				outputCols: []string{"s", "arr"},
+				plan:       QueryPlan{Distinct: true},
+				opts: QueryOptions{
+					MaxMemoryBytes: 64 << 10,
+					NullSemantics:  NullSemanticsSQL,
+					GroupRowSink: func(r Row) error {
+						// Capture value before mutating backing buffers in place.
+						s := string(r.Values[0].Bytes)
+						a0 := r.Values[1].Elems[0].I64
+						delivered = append(delivered, fmt.Sprintf("%s:%d", s, a0))
+						// Corrupt backing buffers to verify deep copy protects distinctSeen.
+						if len(r.Values[0].Bytes) > 0 {
+							r.Values[0].Bytes[0] = 'Z'
+						}
+						if len(r.Values[1].Elems) > 0 {
+							r.Values[1].Elems[0] = Int64Value(-999)
+						}
+						return nil
+					},
+				},
+			}
+			rows, err := emitFn(cp)
+			if err != nil {
+				t.Fatalf("%s failed: %v", name, err)
+			}
+			if len(rows) != 0 {
+				t.Fatalf("%s: expected 0 retained rows, got %d", name, len(rows))
+			}
+			want := []string{"alpha:1", "beta:2"}
+			if !reflect.DeepEqual(delivered, want) {
+				t.Fatalf("%s: delivered=%v, want %v", name, delivered, want)
+			}
+		})
+	}
+
+	makeTuples := func() [][]Value {
+		return [][]Value{
+			{StringValue("alpha"), ArrayValue([]Value{Int64Value(1)})},
+			{StringValue("alpha"), ArrayValue([]Value{Int64Value(1)})},
+			{StringValue("beta"), ArrayValue([]Value{Int64Value(2)})},
+			{StringValue("alpha"), ArrayValue([]Value{Int64Value(1)})},
+		}
+	}
+
+	run("emitGroupedRows", func(cp *CompiledPlan) ([]Row, error) {
+		return cp.emitGroupedRows(context.Background(), makeTuples(), &ExecutionStats{})
+	})
+
+	run("streamGroupedEntriesToSink", func(cp *CompiledPlan) ([]Row, error) {
+		tups := makeTuples()
+		return cp.streamGroupedEntriesToSink(
+			context.Background(),
+			len(tups),
+			2,
+			func(idx int, dst []Value) { copy(dst, tups[idx]) },
+			func(idx int) []Value {
+				out := make([]Value, len(tups[idx]))
+				for i := range out {
+					out[i] = CloneValueOwned(tups[idx][i])
+				}
+				return out
+			},
+			64<<10,
+			&ExecutionStats{},
+		)
+	})
+}

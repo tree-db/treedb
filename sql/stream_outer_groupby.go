@@ -33,10 +33,12 @@ var (
 )
 
 type streamProjStage struct {
-	filter Expr
-	items  []SelectItem
-	outCol []string
-	schema *memTable
+	fromAlias string
+	fromName  string
+	filter    Expr
+	items     []SelectItem
+	outCol    []string
+	schema    *memTable
 }
 
 type streamAggSpec struct {
@@ -701,9 +703,11 @@ func matchStreamOuterPlan(ec *extendedExecCtx, stmt *SelectStmt) (*streamOuterPl
 			outCols = append([]string(nil), node.cte.Columns...)
 		}
 		ps := streamProjStage{
-			filter: s.Where,
-			items:  s.Select,
-			outCol: outCols,
+			fromAlias: s.From.Alias,
+			fromName:  s.From.Name,
+			filter:    s.Where,
+			items:     s.Select,
+			outCol:    outCols,
 		}
 		if plan.stage2 == nil {
 			plan.preProj = append(plan.preProj, ps)
@@ -858,9 +862,10 @@ func compileStreamProjStages(stages []streamProjStage, inSchema *memTable, param
 	cur := inSchema
 	out := make([]compiledStreamProjStage, len(stages))
 	for i, st := range stages {
+		stageSrc := cur.cloneWithAlias(st.fromAlias, st.fromName)
 		var cs compiledStreamProjStage
 		if st.filter != nil {
-			cf, err := compileMemExpr(st.filter, cur, params)
+			cf, err := compileMemExpr(st.filter, stageSrc, params)
 			if err != nil {
 				return nil, nil, false
 			}
@@ -869,11 +874,10 @@ func compileStreamProjStages(stages []streamProjStage, inSchema *memTable, param
 		cols := make([]string, len(st.items))
 		cs.exprs = make([]*compiledMemExpr, len(st.items))
 		nameTbl := newMemTable(nil)
-		scope := cur.exprTypeScope()
-		next := newMemTable(cols)
-		next.databaseName = cur.databaseName
+		scope := stageSrc.exprTypeScope()
+		var scalarTypes []string
 		for j, item := range st.items {
-			ce, err := compileMemExpr(item.Expr, cur, params)
+			ce, err := compileMemExpr(item.Expr, stageSrc, params)
 			if err != nil {
 				return nil, nil, false
 			}
@@ -886,9 +890,13 @@ func compileStreamProjStages(stages []streamProjStage, inSchema *memTable, param
 				cols[j] = nameTbl.defaultProjectionName(item.Expr, fmt.Sprintf("col%d", j))
 			}
 			t := InferExprType(item.Expr, scope)
-			setMemScalarType(&next.scalarTypes, j, sqlTypeToMemScalarString(t))
+			setMemScalarType(&scalarTypes, j, sqlTypeToMemScalarString(t))
 		}
-		next.columns = cols
+		next := newMemTable(cols)
+		next.databaseName = cur.databaseName
+		next.catalogCtx = cur.catalogCtx
+		next.sessionLookup = cur.sessionLookup
+		next.scalarTypes = scalarTypes
 		out[i] = cs
 		cur = next
 	}
@@ -901,6 +909,7 @@ func compileStreamProjStages(stages []streamProjStage, inSchema *memTable, param
 
 func compileStreamGroupStage(spec *streamGroupStageSpec, src *memTable, params []ParamValue) (*streamGroupStageSpec, bool) {
 	stmt := spec.stmt
+	src = src.cloneWithAlias(stmt.From.Alias, stmt.From.Name)
 	out := *spec
 	out.srcSchema = src
 	out.filterExpr = stmt.Where
@@ -914,12 +923,12 @@ func compileStreamGroupStage(spec *streamGroupStageSpec, src *memTable, params [
 		srcColSet[strings.ToLower(cn)] = true
 	}
 	explicitAliasExpr := make(map[string]Expr, len(stmt.Select))
-	explicitAliasExact := make(map[string]string, len(stmt.Select))
+	exactAliasCounts := make(map[string]int, len(stmt.Select))
 	for _, item := range stmt.Select {
 		if item.Alias != "" {
 			low := strings.ToLower(item.Alias)
 			explicitAliasExpr[low] = item.Expr
-			explicitAliasExact[low] = item.Alias
+			exactAliasCounts[item.Alias]++
 		}
 	}
 
@@ -1202,9 +1211,13 @@ func compileStreamGroupStage(spec *streamGroupStageSpec, src *memTable, params [
 			continue
 		}
 		if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 {
-			if exact, found := explicitAliasExact[strings.ToLower(id.Parts[0])]; found {
-				out.orderByItems[i].Expr = &IdentExpr{Parts: []string{exact}}
+			if cnt := exactAliasCounts[id.Parts[0]]; cnt == 1 {
+				// Preserve unambiguous exact explicit SELECT aliases without
+				// case-folding collisions (e.g. "X" vs "x").
+				out.orderByItems[i].Expr = &IdentExpr{Parts: []string{id.Parts[0]}}
 				continue
+			} else if cnt > 1 {
+				return nil, false
 			}
 		}
 		ro, ok := rewrite(ob.Expr, true)

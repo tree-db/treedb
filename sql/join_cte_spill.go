@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"unsafe"
@@ -1426,14 +1427,22 @@ func (ec *extendedExecCtx) tryEvalNativeSpillableQuery(
 	if remBudget <= 0 {
 		return nil, nil, true, fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, ec.budget.used, ec.budget.limit)
 	}
-	numParts, maxOpen := chooseJoinSpillLayout(remBudget)
+	// Partition remBudget into disjoint reservations for the native aggregate
+	// plan and its streaming GroupRowSink collector so their overlapping
+	// allocations during sink emission cannot exceed ec.budget.limit.
+	nativeBudget := remBudget / 2
+	collectorBudget := remBudget - nativeBudget
+	if nativeBudget < 1 {
+		nativeBudget = 1
+	}
+	numParts, maxOpen := chooseJoinSpillLayout(collectorBudget)
 	if wantParts > 0 {
 		numParts = wantParts
 		if maxOpen > numParts {
 			maxOpen = numParts
 		}
 	}
-	spillTrigger := chooseJoinSpillTrigger(remBudget)
+	spillTrigger := chooseJoinSpillTrigger(collectorBudget)
 
 	// Build a preliminary compiler call without GroupRowSink to discover output columns,
 	// or wire GroupRowSink lazily via a closure capturing cs.
@@ -1491,7 +1500,7 @@ func (ec *extendedExecCtx) tryEvalNativeSpillableQuery(
 		if partSlot < 0 && len(schema.columns) > 0 {
 			partSlot = 0
 		}
-		collector = newSpillRowCollector(ec.ctx, schema, ec.budget, partSlot, numParts, maxOpen, remBudget, spillTrigger, "treedb-cte-spill-*")
+		collector = newSpillRowCollector(ec.ctx, schema, ec.budget, partSlot, numParts, maxOpen, collectorBudget, spillTrigger, "treedb-cte-spill-*")
 		return nil
 	}
 
@@ -1525,7 +1534,7 @@ func (ec *extendedExecCtx) tryEvalNativeSpillableQuery(
 
 	opts := ec.opts
 	opts.NullSemantics = query.NullSemanticsSQL
-	opts.MaxMemoryBytes = remBudget
+	opts.MaxMemoryBytes = nativeBudget
 	opts.MaxResultBytes = 0 // allow GroupRowSink streaming inside internal CTEs
 	if !selectStmtReferencesIDOrDoc(nativeStmt) {
 		opts.OmitRowID = true
@@ -1573,6 +1582,22 @@ func (ec *extendedExecCtx) tryEvalNativeSpillableQuery(
 		return tbl, nil, true, nil
 	}
 
+	var nativeReserved int64
+	releaseNativeReserve := func() {
+		if nativeReserved > 0 {
+			ec.budget.releaseBytes(nativeReserved)
+			nativeReserved = 0
+		}
+	}
+	if nativeBudget > 0 && ec.budget != nil && ec.budget.limit > 0 {
+		if rErr := ec.budget.addBytes(nativeBudget); rErr != nil {
+			ec.budget.releaseBytes(nativeBudget)
+			return nil, nil, true, rErr
+		}
+		nativeReserved = nativeBudget
+	}
+	defer releaseNativeReserve()
+
 	res, err := cs.Plan.Execute(ec.ctx)
 	if err != nil {
 		if collector != nil {
@@ -1597,7 +1622,11 @@ func (ec *extendedExecCtx) tryEvalNativeSpillableQuery(
 				return nil, nil, true, err
 			}
 		}
+		res.Rows = nil
 	}
+	// Native plan execution and row draining are done; release its disjoint
+	// reservation before finalizing the collector output.
+	releaseNativeReserve()
 
 	tbl, spilledRel, err := collector.finish(ec.budget)
 	if err != nil {
@@ -2465,6 +2494,38 @@ func (ec *extendedExecCtx) newStreamingJoinGroupAcc(
 		return encodeCanonicalIdentSegments(id.Parts)
 	}
 
+	// Pick synthetic group/aggregate column prefixes guaranteed not to collide
+	// with any explicit or default SELECT output name (so post-GROUP BY ORDER BY
+	// identifiers rewritten to internal group/agg slots cannot bind to an output
+	// alias like `COUNT(*) AS "__grp_0"`).
+	usedOutNamesLower := make(map[string]bool, len(selItems)*2)
+	for i, item := range selItems {
+		if item.Alias != "" {
+			usedOutNamesLower[strings.ToLower(item.Alias)] = true
+		}
+		if i < len(origColNames) && origColNames[i] != "" {
+			usedOutNamesLower[strings.ToLower(origColNames[i])] = true
+		}
+	}
+	pickUniquePrefix := func(base string) string {
+		prefix := base
+		for {
+			clash := false
+			for name := range usedOutNamesLower {
+				if strings.HasPrefix(name, prefix) {
+					clash = true
+					break
+				}
+			}
+			if !clash {
+				return prefix
+			}
+			prefix += "_"
+		}
+	}
+	grpPrefix := pickUniquePrefix("__grp_")
+	aggPrefix := pickUniquePrefix("__agg_")
+
 	grpKeys := make([]streamingGroupKey, len(stmt.GroupBy))
 	grpCanon := make(map[string]string, len(stmt.GroupBy))
 	grpSlotToName := make(map[int]string, len(stmt.GroupBy))
@@ -2489,7 +2550,7 @@ func (ec *extendedExecCtx) newStreamingJoinGroupAcc(
 				}
 			}
 		}
-		kName := fmt.Sprintf("__grp_%d", i)
+		kName := fmt.Sprintf("%s%d", grpPrefix, i)
 		grpKeys[i] = streamingGroupKey{name: kName, expr: ge}
 		grpCanon[exprCanonicalKeyWith(ge, normGroupIdent)] = kName
 		if id, ok := ge.(*IdentExpr); ok {
@@ -2624,7 +2685,7 @@ func (ec *extendedExecCtx) newStreamingJoinGroupAcc(
 						partKeyMatch = true
 					}
 				}
-				aName := fmt.Sprintf("__agg_%d", len(aggs))
+				aName := fmt.Sprintf("%s%d", aggPrefix, len(aggs))
 				aggs = append(aggs, memAggSpec{
 					name:     aName,
 					fn:       n,
@@ -3815,23 +3876,119 @@ func (ec *extendedExecCtx) tryExecSpillOrPushdownJoinSelect(
 	return nil, false, nil
 }
 
-// --- Path 1: NOT EXISTS / EXISTS Anti/Semi-Join over Spilled CTEs (q098) ---
+// --- Path 1: NOT EXISTS / EXISTS Anti/Semi-Join over Spilled CTEs (q027, q098) ---
+
+func combineJoinConjuncts(conjs []Expr) Expr {
+	if len(conjs) == 0 {
+		return nil
+	}
+	out := conjs[0]
+	for i := 1; i < len(conjs); i++ {
+		out = &BinaryExpr{Op: query.OpAnd, Left: out, Right: conjs[i]}
+	}
+	return out
+}
+
+// exprOnlyRefsRightInfallible returns true iff e is infallible/side-effect-free
+// and every identifier inside e unambiguously resolves to rightSchema (never
+// referencing the outer left side or nested field paths).
+func exprOnlyRefsRightInfallible(
+	e Expr,
+	isL, isR func(*IdentExpr) bool,
+	rightSchema *memTable,
+) bool {
+	if !exprIsInfallibleNoSideEffects(e) {
+		return false
+	}
+	var walk func(Expr) bool
+	walk = func(cur Expr) bool {
+		if cur == nil {
+			return true
+		}
+		switch n := cur.(type) {
+		case *LiteralExpr, *ParamExpr:
+			return true
+		case *IdentExpr:
+			if len(n.Parts) == 0 {
+				return false
+			}
+			if len(n.Parts) == 1 {
+				_, subCol, ok := rightSchema.resolveIdent(n)
+				return ok && subCol == ""
+			}
+			if !isR(n) || isL(n) {
+				return false
+			}
+			_, subCol, ok := rightSchema.resolveIdent(n)
+			return ok && subCol == ""
+		case *UnaryExpr:
+			return walk(n.Child)
+		case *BinaryExpr:
+			return walk(n.Left) && walk(n.Right)
+		case *BetweenExpr:
+			return walk(n.Child) && walk(n.Low) && walk(n.High)
+		case *InExpr:
+			if !walk(n.Child) {
+				return false
+			}
+			for _, item := range n.List {
+				if !walk(item) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	return walk(e)
+}
 
 func (ec *extendedExecCtx) tryExecSpilledCTENotExists(stmt *SelectStmt, rnHint *rowNumberTopKHint) (*memTable, bool, error) {
 	leftRel := ec.activeSpilledCTE(stmt.From.Name)
 	if leftRel == nil {
 		return nil, false, nil
 	}
-	ex, ok := stmt.Where.(*ExistsExpr)
-	if !ok || ex.Query == nil {
+	if stmt.From.Lateral || len(stmt.From.ColumnAliases) > 0 || ec.opts.MaxScanDocs > 0 {
 		return nil, false, nil
 	}
+
+	// Split top-level outer WHERE AND-conjuncts into preOuter + single *ExistsExpr + postOuter.
+	outerConjs := splitJoinConjuncts(stmt.Where, nil)
+	var ex *ExistsExpr
+	exIdx := -1
+	for i, c := range outerConjs {
+		if e, ok := c.(*ExistsExpr); ok {
+			if ex != nil || e.Query == nil {
+				return nil, false, nil
+			}
+			ex = e
+			exIdx = i
+		}
+	}
+	if ex == nil {
+		return nil, false, nil
+	}
+	preOuterConjs := outerConjs[:exIdx]
+	postOuterConjs := outerConjs[exIdx+1:]
+	for _, c := range preOuterConjs {
+		if exprHasAnySubquery(c) || exprHasAdvisoryLockFunc(c) || exprHasWindow(c) || containsNonWindowAggregate(c) || selectHasVolatileExprs(&SelectStmt{Where: c}) {
+			return nil, false, nil
+		}
+	}
+	for _, c := range postOuterConjs {
+		if exprHasAnySubquery(c) || exprHasAdvisoryLockFunc(c) || exprHasWindow(c) || containsNonWindowAggregate(c) || selectHasVolatileExprs(&SelectStmt{Where: c}) {
+			return nil, false, nil
+		}
+	}
+
 	sub := ex.Query
-	if sub.From.Subquery != nil || sub.From.TableFunc != nil || sub.Join != nil || len(sub.ExtraJoins) > 0 ||
+	if sub.From.Subquery != nil || sub.From.TableFunc != nil || sub.From.Lateral || len(sub.From.ColumnAliases) > 0 ||
+		sub.Join != nil || len(sub.ExtraJoins) > 0 ||
 		len(sub.GroupBy) > 0 || sub.Having != nil || sub.Where == nil ||
 		sub.Limit != nil || sub.Offset != nil || sub.setOp != nil || sub.recursive != nil ||
 		sub.Values != nil || sub.Unnest != nil || len(sub.With) > 0 || sub.Locking != nil ||
-		selectHasSubqueryExprs(sub) || selectHasAdvisoryLocks(sub) || selectHasWindowExprs(sub) {
+		selectHasSubqueryExprs(sub) || selectHasAdvisoryLocks(sub) || selectHasWindowExprs(sub) || selectHasVolatileExprs(sub) {
 		return nil, false, nil
 	}
 	for _, item := range sub.Select {
@@ -3845,7 +4002,10 @@ func (ec *extendedExecCtx) tryExecSpilledCTENotExists(stmt *SelectStmt, rnHint *
 		}
 	}
 	rightSpill := ec.activeSpilledCTE(sub.From.Name)
-	rightMem := ec.ctes[sub.From.Name]
+	var rightMem *memTable
+	if rightSpill == nil {
+		rightMem = ec.ctes[sub.From.Name]
+	}
 	if rightSpill == nil && rightMem == nil {
 		return nil, false, nil
 	}
@@ -3858,57 +4018,130 @@ func (ec *extendedExecCtx) tryExecSpilledCTENotExists(stmt *SelectStmt, rnHint *
 	if rightAlias == "" {
 		rightAlias = sub.From.Name
 	}
-	// Require simple single equality conjunct (r.col = l.col).
-	be, ok := sub.Where.(*BinaryExpr)
-	if !ok || be.Op != query.OpEq {
-		return nil, false, nil
-	}
-	li, lok := be.Left.(*IdentExpr)
-	ri, rok := be.Right.(*IdentExpr)
-	if !lok || !rok {
-		return nil, false, nil
-	}
 	leftSchema := leftRel.schema.cloneWithAlias(stmt.From.Alias, stmt.From.Name)
+	leftSchema.databaseName = DatabaseNameFromContext(ec.ctx)
+	leftSchema.catalogCtx = ec.ctx
+	leftSchema.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 	var rightSchema *memTable
 	if rightSpill != nil {
 		rightSchema = rightSpill.schema.cloneWithAlias(sub.From.Alias, sub.From.Name)
 	} else {
 		rightSchema = rightMem.cloneWithAlias(sub.From.Alias, sub.From.Name)
 	}
+	rightSchema.databaseName = DatabaseNameFromContext(ec.ctx)
+	rightSchema.catalogCtx = ec.ctx
+	rightSchema.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 
 	isL := func(id *IdentExpr) bool { return joinMatchesIdentPref(id, leftAlias, stmt.From.Name) }
 	isR := func(id *IdentExpr) bool { return joinMatchesIdentPref(id, rightAlias, sub.From.Name) }
-	if (isL(li) && isR(li)) || (isL(ri) && isR(ri)) {
-		return nil, false, nil
+
+	// Partition inner sub.Where conjuncts into exactly ONE correlated equality
+	// (r.col = l.col) plus zero or more pure right-side infallible local filters
+	// (e.g., q027: d2.searchphrase = d1.searchphrase AND d2.dy = '2013-07-08').
+	innerConjs := splitJoinConjuncts(sub.Where, nil)
+	lSlot, rSlot := -1, -1
+	corrCount := 0
+	var rightLocalConjs []Expr
+	for _, c := range innerConjs {
+		if be, ok := c.(*BinaryExpr); ok && be.Op == query.OpEq {
+			li, lok := be.Left.(*IdentExpr)
+			ri, rok := be.Right.(*IdentExpr)
+			if lok && rok && !(isL(li) && isR(li)) && !(isL(ri) && isR(ri)) {
+				var lID, rID *IdentExpr
+				switch {
+				case isL(li) && isR(ri):
+					lID, rID = li, ri
+				case isR(li) && isL(ri):
+					lID, rID = ri, li
+				}
+				if lID != nil && rID != nil {
+					ls, lSub, lFound := leftSchema.resolveIdent(lID)
+					rs, rSub, rFound := rightSchema.resolveIdent(rID)
+					if !lFound || lSub != "" || !rFound || rSub != "" {
+						return nil, false, nil
+					}
+					corrCount++
+					if corrCount > 1 {
+						return nil, false, nil
+					}
+					lSlot, rSlot = ls, rs
+					continue
+				}
+			}
+		}
+		if !exprOnlyRefsRightInfallible(c, isL, isR, rightSchema) {
+			return nil, false, nil
+		}
+		rightLocalConjs = append(rightLocalConjs, c)
 	}
-	var lID, rID *IdentExpr
-	switch {
-	case isL(li) && isR(ri):
-		lID, rID = li, ri
-	case isR(li) && isL(ri):
-		lID, rID = ri, li
-	default:
-		return nil, false, nil
-	}
-	lSlot, lSub, lFound := leftSchema.resolveIdent(lID)
-	rSlot, rSub, rFound := rightSchema.resolveIdent(rID)
-	if !lFound || lSub != "" || !rFound || rSub != "" {
+	if corrCount != 1 || lSlot < 0 || rSlot < 0 {
 		return nil, false, nil
 	}
 
-	// Build streaming post-filter GROUP BY accumulator if aggregate query.
-	// Clear Where on the shallow copy because the top-level *ExistsExpr in
-	// stmt.Where is already handled by this anti/semi-join operator; subqueries
-	// in SELECT/GROUP BY/HAVING/ORDER BY remain fail-closed inside newStreamingJoinGroupAcc.
+	var preOuterCE, postOuterCE, rightWhereCE *compiledMemExpr
+	var err error
+	if len(preOuterConjs) > 0 {
+		preOuterCE, err = compileMemExpr(combineJoinConjuncts(preOuterConjs), leftSchema, ec.params)
+		if err != nil {
+			return nil, false, nil
+		}
+	}
+	if len(postOuterConjs) > 0 {
+		postOuterCE, err = compileMemExpr(combineJoinConjuncts(postOuterConjs), leftSchema, ec.params)
+		if err != nil {
+			return nil, false, nil
+		}
+	}
+	if len(rightLocalConjs) > 0 {
+		rightWhereCE, err = compileMemExpr(combineJoinConjuncts(rightLocalConjs), rightSchema, ec.params)
+		if err != nil {
+			return nil, false, nil
+		}
+	}
+
+	// Build streaming post-filter GROUP BY accumulator if aggregate query, or
+	// collect surviving rows for finalizeNonAggJoinedRows if non-aggregate query.
+	// Clear Where on the shallow copy because ALL top-level outer WHERE conjuncts
+	// (preOuter, EXISTS/NOT EXISTS, postOuter) are evaluated directly here.
 	stmtNoWhere := *stmt
 	stmtNoWhere.Where = nil
+	if selectHasSubqueryExprs(&stmtNoWhere) || selectHasAdvisoryLocks(&stmtNoWhere) {
+		return nil, false, nil
+	}
 	partKeySlots := map[int]bool{lSlot: true}
 	acc, hasAgg, err := ec.newStreamingJoinGroupAcc(leftSchema, &stmtNoWhere, rnHint, partKeySlots)
 	if err != nil {
 		return nil, false, err
 	}
-	if !hasAgg {
+	queryNeedsAgg := len(stmt.GroupBy) > 0 || stmt.Having != nil
+	if !queryNeedsAgg {
+		for _, item := range stmt.Select {
+			if !item.Star && containsNonWindowAggregate(item.Expr) {
+				queryNeedsAgg = true
+				break
+			}
+		}
+	}
+	if !queryNeedsAgg {
+		for _, ob := range stmt.OrderBy {
+			if containsNonWindowAggregate(ob.Expr) {
+				queryNeedsAgg = true
+				break
+			}
+		}
+	}
+	if queryNeedsAgg && !hasAgg {
 		return nil, false, nil
+	}
+	if !hasAgg {
+		if selectHasWindowExprs(&stmtNoWhere) || selectHasQualifiedStar(&stmtNoWhere) {
+			return nil, false, nil
+		}
+		for _, item := range stmt.Select {
+			if item.Star {
+				return nil, false, nil
+			}
+		}
 	}
 	if hk := testJoinCTESpillHooks.Load(); hk != nil && hk.onSpilledAntiJoin != nil {
 		hk.onSpilledAntiJoin(stmt.From.Name, sub.From.Name, ex.Negated)
@@ -3935,14 +4168,38 @@ func (ec *extendedExecCtx) tryExecSpilledCTENotExists(stmt *SelectStmt, rnHint *
 	}
 
 	var lScratch, rScratch []byte
+	var outRows [][]query.Value
+	var outRowsCharged int64
+	releaseOutRows := func() {
+		if outRowsCharged > 0 {
+			ec.budget.releaseBytes(outRowsCharged)
+			outRowsCharged = 0
+		}
+	}
+	cleanupAcc := func() {
+		if hasAgg {
+			acc.reset()
+		}
+		releaseOutRows()
+	}
+
 	for p := 0; p < numParts; p++ {
 		if err := ec.ctx.Err(); err != nil {
-			acc.reset()
+			cleanupAcc()
 			return nil, true, err
 		}
 		rKeys := make(map[uint64][]query.Value)
 		var rKeysCharged int64
 		if err := rPart.forEachPartitionRow(ec.ctx, p, &rScratch, func(row []query.Value) error {
+			if rightWhereCE != nil {
+				okR, rErr := rightWhereCE.evalBool(row)
+				if rErr != nil {
+					return rErr
+				}
+				if !okR {
+					return nil
+				}
+			}
 			kv := row[rSlot]
 			if kv.IsNullOrMissing() {
 				return nil
@@ -3956,6 +4213,7 @@ func (ec *extendedExecCtx) tryExecSpilledCTENotExists(stmt *SelectStmt, rnHint *
 			vOwned := joinSpillCloneValue(kv)
 			inc := estimateValueBytes(vOwned) + 32
 			if err := ec.budget.addBytes(inc); err != nil {
+				ec.budget.releaseBytes(inc)
 				return err
 			}
 			rKeysCharged += inc
@@ -3965,10 +4223,19 @@ func (ec *extendedExecCtx) tryExecSpilledCTENotExists(stmt *SelectStmt, rnHint *
 			if rKeysCharged > 0 {
 				ec.budget.releaseBytes(rKeysCharged)
 			}
-			acc.reset()
+			cleanupAcc()
 			return nil, true, err
 		}
 		if err := lPart.forEachPartitionRow(ec.ctx, p, &lScratch, func(row []query.Value) error {
+			if preOuterCE != nil {
+				okPre, pErr := preOuterCE.evalBool(row)
+				if pErr != nil {
+					return pErr
+				}
+				if !okPre {
+					return nil
+				}
+			}
 			kv := row[lSlot]
 			found := false
 			if !kv.IsNullOrMissing() {
@@ -3987,18 +4254,40 @@ func (ec *extendedExecCtx) tryExecSpilledCTENotExists(stmt *SelectStmt, rnHint *
 			if !keep {
 				return nil
 			}
-			return acc.addRow(row)
+			if postOuterCE != nil {
+				okPost, pErr := postOuterCE.evalBool(row)
+				if pErr != nil {
+					return pErr
+				}
+				if !okPost {
+					return nil
+				}
+			}
+			if hasAgg {
+				return acc.addRow(row)
+			}
+			cp := joinSpillCloneRow(row)
+			inc := estimateRowBytes(cp)
+			if err := ec.budget.addBytes(inc); err != nil {
+				ec.budget.releaseBytes(inc)
+				return err
+			}
+			outRowsCharged += inc
+			outRows = append(outRows, cp)
+			return nil
 		}); err != nil {
 			if rKeysCharged > 0 {
 				ec.budget.releaseBytes(rKeysCharged)
 			}
-			acc.reset()
+			cleanupAcc()
 			return nil, true, err
 		}
 		if rKeysCharged > 0 {
 			ec.budget.releaseBytes(rKeysCharged)
 		}
-		acc.flushPartitionDistinctKeys()
+		if hasAgg {
+			acc.flushPartitionDistinctKeys()
+		}
 		if lOwned {
 			lPart.store.ReleasePartition(p)
 		}
@@ -4006,7 +4295,12 @@ func (ec *extendedExecCtx) tryExecSpilledCTENotExists(stmt *SelectStmt, rnHint *
 			rPart.store.ReleasePartition(p)
 		}
 	}
-	res, err := acc.finalize()
+	if hasAgg {
+		res, err := acc.finalize()
+		return res, true, err
+	}
+	res, err := ec.finalizeNonAggJoinedRows(&stmtNoWhere, rnHint, leftSchema, outRows)
+	releaseOutRows()
 	return res, true, err
 }
 
@@ -4110,8 +4404,17 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 	colByExact := make(map[string]collections.ColumnStoreColumn, len(meta.Options.ColumnStore.Columns))
 	colByLower := make(map[string]collections.ColumnStoreColumn, len(meta.Options.ColumnStore.Columns))
 	ambigLower := make(map[string]bool)
-	allPhysColNames := make([]string, 0, len(meta.Options.ColumnStore.Columns))
+	declaredSeen := make(map[string]bool, len(meta.Options.ColumnStore.Columns))
+	allDeclaredPhysColNames := make([]string, 0, len(meta.Options.ColumnStore.Columns))
+	addDeclaredPhysCol := func(name string) {
+		if name == "" || declaredSeen[name] {
+			return
+		}
+		declaredSeen[name] = true
+		allDeclaredPhysColNames = append(allDeclaredPhysColNames, name)
+	}
 	for _, f := range meta.Options.ColumnStore.Columns {
+		addDeclaredPhysCol(f.Name)
 		if !collections.ColumnarProjectedScanSupportsType(f.ValueType) {
 			continue
 		}
@@ -4125,7 +4428,11 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 		} else {
 			colByLower[low] = f
 		}
-		allPhysColNames = append(allPhysColNames, f.Name)
+	}
+	if meta.Options.RowSchema != nil {
+		for _, f := range meta.Options.RowSchema.Columns {
+			addDeclaredPhysCol(f.Name)
+		}
 	}
 	if len(colByExact) == 0 {
 		return nil, false, nil
@@ -4142,8 +4449,10 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 		return f, ok
 	}
 
-	// Quick equijoin check BEFORE evaluating build subquery so non-equijoin queries bail cheaply.
-	fullPhysSchema := newMemTable(allPhysColNames)
+	// Build full physical schema (including declared non-projectable columns such
+	// as BYTEA[]) so unqualified name resolution preserves exact left-precedence
+	// and falls back rather than silently binding to the build side.
+	fullPhysSchema := newMemTable(allDeclaredPhysColNames)
 	applyCollectionMemTableTypes(fullPhysSchema, meta)
 	fullPhysSchema = fullPhysSchema.cloneWithAlias(physAlias, physTable)
 
@@ -4345,17 +4654,19 @@ func (ec *extendedExecCtx) tryExecPhysicalColumnarJoinSelect(stmt *SelectStmt, r
 				collectOk = false
 				return
 			}
-			// Unqualified identifier: may refer to build side, SELECT alias, or physical table.
-			if _, sub, ok := buildSchema.resolveIdent(n); ok && sub == "" {
-				// If it also exists in physical table and physOnLeft, left takes precedence!
-				if physOnLeft {
-					if f, okPhys := lookupPhysCol(n.Parts[0]); okPhys {
-						addPhysCol(f.Name)
-					}
+			// Unqualified identifier: resolve against full declared physical schema
+			// vs build schema using standard left-precedence rules BEFORE checking
+			// projection support, so a non-projectable left physical column (e.g.
+			// BYTEA[]) triggers fallback instead of binding to the build side.
+			_, pSub, inPhys := fullPhysSchema.resolveIdent(n)
+			_, bSub, inBuild := buildSchema.resolveIdent(n)
+			if inPhys && pSub == "" && (physOnLeft || !inBuild || bSub != "") {
+				if !addPhysCol(n.Parts[0]) {
+					collectOk = false
 				}
 				return
 			}
-			if addPhysCol(n.Parts[0]) {
+			if inBuild && bSub == "" {
 				return
 			}
 			if selAliases[strings.ToLower(n.Parts[0])] {
@@ -6816,6 +7127,7 @@ func (ec *extendedExecCtx) tryEvalJoinWindowTopKOverSpilledCTE(
 				pKeyCopy := joinSpillCloneRow(pk)
 				inc := estimateRowBytes(pKeyCopy) + 64
 				if err := ec.budget.addBytes(inc); err != nil {
+					ec.budget.releaseBytes(inc)
 					return err
 				}
 				topKCharged += inc
@@ -6823,23 +7135,32 @@ func (ec *extendedExecCtx) tryEvalJoinWindowTopKOverSpilledCTE(
 				groups[h] = append(groups[h], pg)
 				groupList = append(groupList, pg)
 			}
-			// Keep at most maxRN smallest items (simple sorted insert; maxRN is typically 1..10).
+			// Maintain at most maxRN smallest items using a binary max-heap rooted at
+			// pg.items[0] (largest retained item) for O(N log K) even on large K.
 			if len(pg.items) < rnHint.maxRN {
 				inc := estimateRowBytes(item.ordKeys) + estimateRowBytes(item.outRow) + 48
 				if err := ec.budget.addBytes(inc); err != nil {
+					ec.budget.releaseBytes(inc)
 					return err
 				}
 				topKCharged += inc
 				pg.items = append(pg.items, item)
-				for k := len(pg.items) - 1; k > 0 && compareItems(pg.items[k], pg.items[k-1]) < 0; k-- {
-					pg.items[k], pg.items[k-1] = pg.items[k-1], pg.items[k]
+				idx := len(pg.items) - 1
+				for idx > 0 {
+					parent := (idx - 1) >> 1
+					if compareItems(pg.items[idx], pg.items[parent]) <= 0 {
+						break
+					}
+					pg.items[idx], pg.items[parent] = pg.items[parent], pg.items[idx]
+					idx = parent
 				}
-			} else if compareItems(item, pg.items[len(pg.items)-1]) < 0 {
-				oldItem := pg.items[len(pg.items)-1]
+			} else if compareItems(item, pg.items[0]) < 0 {
+				oldItem := pg.items[0]
 				oldBytes := estimateRowBytes(oldItem.ordKeys) + estimateRowBytes(oldItem.outRow)
 				newBytes := estimateRowBytes(item.ordKeys) + estimateRowBytes(item.outRow)
 				if delta := newBytes - oldBytes; delta > 0 {
 					if err := ec.budget.addBytes(delta); err != nil {
+						ec.budget.releaseBytes(delta)
 						return err
 					}
 					topKCharged += delta
@@ -6847,9 +7168,23 @@ func (ec *extendedExecCtx) tryEvalJoinWindowTopKOverSpilledCTE(
 					ec.budget.releaseBytes(-delta)
 					topKCharged += delta
 				}
-				pg.items[len(pg.items)-1] = item
-				for k := len(pg.items) - 1; k > 0 && compareItems(pg.items[k], pg.items[k-1]) < 0; k-- {
-					pg.items[k], pg.items[k-1] = pg.items[k-1], pg.items[k]
+				pg.items[0] = item
+				idx := 0
+				n := len(pg.items)
+				for {
+					left := (idx << 1) + 1
+					if left >= n {
+						break
+					}
+					largest := left
+					if right := left + 1; right < n && compareItems(pg.items[right], pg.items[left]) > 0 {
+						largest = right
+					}
+					if compareItems(pg.items[largest], pg.items[idx]) <= 0 {
+						break
+					}
+					pg.items[idx], pg.items[largest] = pg.items[largest], pg.items[idx]
+					idx = largest
 				}
 			}
 			return nil
@@ -6861,6 +7196,7 @@ func (ec *extendedExecCtx) tryEvalJoinWindowTopKOverSpilledCTE(
 			return nil, nil, true, err
 		}
 		for _, pg := range groupList {
+			slices.SortFunc(pg.items, compareItems)
 			for rankIdx, it := range pg.items {
 				it.outRow[rnIdx] = query.Int64Value(int64(rankIdx + 1))
 				if err := coll.addRow(it.outRow); err != nil {

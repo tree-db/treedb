@@ -3113,6 +3113,9 @@ func (ec *extendedExecCtx) evalSelectWithModeHint(stmt *SelectStmt, outer *outer
 			}
 		} else {
 			rproj := ec.buildMemTableProjection(stmt, j.Table, rightAlias)
+			if zeroRowMode {
+				rproj.emptyResult = true
+			}
 			rightTbl, jErr = ec.loadTableSourceWithProjection(j.Table, rightAlias, rproj)
 			if jErr != nil {
 				return jErr
@@ -4510,6 +4513,9 @@ func (ec *extendedExecCtx) loadTableSourceWithProjection(name, alias string, pro
 		return cteTbl.cloneWithAlias(alias, name), nil
 	}
 	if spRel, ok := ec.spilledCTEs[name]; ok {
+		if proj.emptyResult {
+			return spRel.schema.cloneWithAlias(alias, name), nil
+		}
 		return ec.materializeSpilledCTE(spRel, alias, name)
 	}
 

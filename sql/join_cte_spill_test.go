@@ -1413,4 +1413,130 @@ func TestJoinAndCTESpill_AdversarialEdgeCases(t *testing.T) {
 			t.Fatalf("expected nextval() to have executed exactly once during non-equality join (next=2), got %v", cur)
 		}
 	})
+
+	// q027-style spilled self-CTE NOT EXISTS / EXISTS with outer AND inner local
+	// filters and non-aggregate outer SELECT (plus post-EXISTS conjunct ordering).
+	t.Run("spilled_cte_not_exists_with_outer_and_inner_filters_non_agg", func(t *testing.T) {
+		var antiCalls atomic.Int64
+		prev := testJoinCTESpillHooks.Swap(&joinCTESpillTestHooks{
+			onSpilledAntiJoin: func(leftCTE, rightCTE string, negated bool) {
+				antiCalls.Add(1)
+			},
+		})
+		defer testJoinCTESpillHooks.Store(prev)
+
+		qNotExists := `WITH d AS (
+				SELECT UserID, RegionID FROM hits GROUP BY UserID, RegionID
+			)
+			SELECT d1.UserID
+			FROM d d1
+			WHERE d1.RegionID = 1
+			  AND NOT EXISTS (
+				SELECT 1 FROM d d2 WHERE d2.UserID = d1.UserID AND d2.RegionID = 2
+			  )
+			ORDER BY d1.UserID`
+		want := cb1b6QueryRows(t, refDB, qNotExists)
+		got := cb1b6QueryRows(t, tightDB, qNotExists)
+		cb1b6AssertRowsEqual(t, "spilled_cte_not_exists_q027", got, want)
+		if antiCalls.Load() == 0 {
+			t.Fatalf("expected spilled anti-join fast path to fire for q027-style NOT EXISTS")
+		}
+
+		qExistsPostFilter := `WITH d AS (
+				SELECT UserID, RegionID FROM hits GROUP BY UserID, RegionID
+			)
+			SELECT d1.UserID
+			FROM d d1
+			WHERE EXISTS (
+				SELECT 1 FROM d d2 WHERE d2.UserID = d1.UserID AND d2.RegionID = 2
+			  )
+			  AND d1.RegionID = 1
+			ORDER BY d1.UserID`
+		wantPos := cb1b6QueryRows(t, refDB, qExistsPostFilter)
+		gotPos := cb1b6QueryRows(t, tightDB, qExistsPostFilter)
+		cb1b6AssertRowsEqual(t, "spilled_cte_exists_post_filter", gotPos, wantPos)
+	})
+
+	// treedb-autoreview P1: projected join must resolve unqualified columns
+	// against the full declared physical schema (including BYTEA[] columns that
+	// require read decoding) so a shared column name on a left physical table
+	// never silently binds to the right build side.
+	t.Run("projected_join_unqualified_nonprojectable_left_col", func(t *testing.T) {
+		if _, err := refDB.Exec(`CREATE TABLE cb1b6_bytea_arr (id BIGINT PRIMARY KEY, payload BYTEA[])`); err != nil {
+			t.Fatalf("create cb1b6_bytea_arr: %v", err)
+		}
+		if _, err := refDB.Exec(`INSERT INTO cb1b6_bytea_arr (id, payload) VALUES (1, ARRAY['\x0102'::bytea]), (2, ARRAY['\x0304'::bytea])`); err != nil {
+			t.Fatalf("insert cb1b6_bytea_arr: %v", err)
+		}
+		q := `WITH c AS (
+				SELECT 1::BIGINT AS id, 'wrong_right_1' AS payload
+				UNION ALL
+				SELECT 2::BIGINT AS id, 'wrong_right_2' AS payload
+			)
+			SELECT payload
+			FROM cb1b6_bytea_arr
+			INNER JOIN c ON cb1b6_bytea_arr.id = c.id
+			ORDER BY cb1b6_bytea_arr.id`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, tightDB, q)
+		cb1b6AssertRowsEqual(t, "projected_join_bytea_arr_left_precedence", got, want)
+	})
+
+	// treedb-autoreview P2: streaming GROUP BY internal slot names must never
+	// collide with a SELECT output alias like "__grp_0".
+	t.Run("streaming_groupby_order_by_grp_alias_collision", func(t *testing.T) {
+		q := `WITH c AS (SELECT DISTINCT RegionID AS k FROM hits)
+			SELECT c.k, COUNT(*) AS "__grp_0"
+			FROM hits h
+			INNER JOIN c ON h.RegionID = c.k
+			GROUP BY c.k
+			ORDER BY c.k DESC
+			LIMIT 3`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, tightDB, q)
+		cb1b6AssertRowsEqual(t, "streaming_groupby_grp0_alias_collision", got, want)
+	})
+
+	// treedb-autoreview P2: spilled join Top-K with large K uses O(N log K) max-heap
+	// and preserves exact tie-break rank parity.
+	t.Run("spilled_join_topk_large_k_heap_parity", func(t *testing.T) {
+		q := `WITH per_u AS (
+				SELECT RegionID, UserID, COUNT(*) AS cnt
+				FROM hits
+				GROUP BY RegionID, UserID
+			),
+			reg_tot AS (
+				SELECT RegionID, COUNT(*) AS rcnt
+				FROM hits
+				GROUP BY RegionID
+			),
+			ranked AS (
+				SELECT p.RegionID, p.UserID, p.cnt, r.rcnt,
+				       ROW_NUMBER() OVER (PARTITION BY p.RegionID ORDER BY p.cnt DESC, p.UserID ASC) AS rn
+				FROM per_u p
+				INNER JOIN reg_tot r ON p.RegionID = r.RegionID
+			)
+			SELECT RegionID, UserID, cnt, rcnt, rn
+			FROM ranked
+			WHERE rn <= 50
+			ORDER BY RegionID, rn`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, tightDB, q)
+		cb1b6AssertRowsEqual(t, "spilled_join_topk_large_k_heap", got, want)
+	})
+
+	// treedb-autoreview P2: LIMIT 0 referencing a spilled CTE twice must not
+	// materialize and charge every row of the spill under a tight budget.
+	t.Run("spilled_cte_limit_zero_no_materialize", func(t *testing.T) {
+		q := `WITH d AS (
+				SELECT UserID, RegionID, URL FROM hits GROUP BY UserID, RegionID, URL
+			)
+			SELECT d1.UserID, d2.RegionID
+			FROM d d1
+			INNER JOIN d d2 ON d1.UserID = d2.UserID
+			LIMIT 0`
+		want := cb1b6QueryRows(t, refDB, q)
+		got := cb1b6QueryRows(t, tightDB, q)
+		cb1b6AssertRowsEqual(t, "spilled_cte_limit_zero", got, want)
+	})
 }

@@ -591,3 +591,85 @@ func TestGroupRowSink_DistinctDeepCopyProtectsDedup(t *testing.T) {
 		)
 	})
 }
+
+func TestGroupRowSink_NoRetryOrFallbackAfterDelivery(t *testing.T) {
+	_, _, colCol, cleanup := openGroupRowSinkTestFixture(t, 2, 128)
+	defer cleanup()
+
+	ctx := context.Background()
+
+	// 1. Dispatcher (execColumnarGroupBy via Compile+Execute) must NOT retry or
+	// fall back when GroupRowSink returns ErrMemoryLimitExceeded or
+	// ErrColumnQueryPlanUnsupported after invoking the sink.
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"mem_limit_error", ErrMemoryLimitExceeded},
+		{"plan_unsupported_error", collections.ErrColumnQueryPlanUnsupported},
+	} {
+		t.Run("dispatcher_"+tc.name, func(t *testing.T) {
+			var calls atomic.Int64
+			cp, err := Compile(colCol, nil, QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "user_id", Expr: Field("user_id")}},
+					Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+				},
+			}, QueryOptions{
+				Workers:        2,
+				MaxMemoryBytes: 8 << 20,
+				NullSemantics:  NullSemanticsSQL,
+				GroupRowSink: func(_ Row) error {
+					calls.Add(1)
+					return tc.err
+				},
+			})
+			if err != nil {
+				t.Fatalf("compile: %v", err)
+			}
+			_, execErr := cp.Execute(ctx)
+			if !errors.Is(execErr, tc.err) {
+				t.Fatalf("expected %v, got %v", tc.err, execErr)
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("expected exactly 1 sink call without fallback/retry, got %d", calls.Load())
+			}
+		})
+	}
+
+	// 2. tryExecColumnarDictEvalPartitioned must NOT retry with allowDictRef=false
+	// once GroupRowSink has been invoked and returns ErrMemoryLimitExceeded.
+	t.Run("dictEval_no_dictRef_retry_after_sink", func(t *testing.T) {
+		var calls atomic.Int64
+		cp, err := Compile(colCol, nil, QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "url", Expr: Field("url")}},
+				Aggs: []AggSpec{
+					{Name: "cnt", Op: AggCountStar},
+					{Name: "avg_len", Op: AggAvg, Expr: Call("length", Field("url"))},
+				},
+			},
+		}, QueryOptions{
+			Workers:        2,
+			MaxMemoryBytes: 8 << 20,
+			NullSemantics:  NullSemanticsSQL,
+			GroupRowSink: func(_ Row) error {
+				calls.Add(1)
+				return ErrMemoryLimitExceeded
+			},
+		})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		_, used, execErr := cp.tryExecColumnarDictEvalPartitioned(ctx, 2, 8<<20, 0, &ExecutionStats{})
+		if !used {
+			t.Fatalf("expected used=true")
+		}
+		if !errors.Is(execErr, ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded, got %v", execErr)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected exactly 1 sink call without dictRef retry, got %d", calls.Load())
+		}
+	})
+}

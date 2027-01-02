@@ -562,4 +562,95 @@ func TestStreamOuterGroupBy_DeclinesAndSemantics(t *testing.T) {
 		gotLo := cb1b4QueryRows(t, db, caseLoSQL)
 		assertSQLRowsEqual(t, "exact_case_orderby_x", gotLo, memTableToAnyRows(refLo))
 	})
+
+	t.Run("derived_column_aliases_decline_and_exact_cte_names_and_norm_proj", func(t *testing.T) {
+		// 1. Derived table with column alias list must decline cleanly (not drop aliases).
+		derivedAliasSQL := `
+			SELECT k_renamed, COUNT(*) AS c
+			FROM (
+				SELECT UserID, COUNT(*) AS cnt
+				FROM hits
+				GROUP BY UserID
+			) AS d(k_renamed, v_renamed)
+			GROUP BY k_renamed
+		`
+		sel := parseSelectStmtForTest(t, mgr, derivedAliasSQL)
+		opts := query.QueryOptions{MaxMemoryBytes: 16 << 20, NullSemantics: query.NullSemanticsSQL}
+		ec := &extendedExecCtx{
+			ctx:    context.Background(),
+			mgr:    mgr,
+			opts:   opts,
+			budget: newMemBudget(opts),
+			ctes:   make(map[string]*memTable),
+		}
+		if _, handled, err := tryEvalStreamingOuterGroupBy(ec, sel, nil, false, nil); err != nil || handled {
+			t.Fatalf("derived ColumnAliases should decline: handled=%v err=%v", handled, err)
+		}
+
+		// 2. Quoted CTE "A" must NOT match lowercase table `a`!
+		cb1b4ExecMust(t, db, `CREATE TABLE a (k INT NOT NULL, v INT NOT NULL) ENGINE = column`)
+		cb1b4ExecMust(t, db, `INSERT INTO a VALUES (1, 100), (2, 200)`)
+		cteCaseSQL := `
+			WITH "A" AS (
+				SELECT UserID AS k, COUNT(*) AS v
+				FROM hits
+				GROUP BY UserID
+			)
+			SELECT k, SUM(v) AS sv
+			FROM a
+			GROUP BY k
+			ORDER BY k
+		`
+		refCase, err := runWithoutHook(t, mgr, cteCaseSQL, 16<<20)
+		if err != nil {
+			t.Fatalf("cteCase ref failed: %v", err)
+		}
+		gotCase := cb1b4QueryRows(t, db, cteCaseSQL)
+		assertSQLRowsEqual(t, "exact_cte_name_A_vs_a", gotCase, memTableToAnyRows(refCase))
+
+		// 3. Projection CTE selecting qualified column without explicit alias normalizes name.
+		normProjSQL := `
+			WITH u AS (
+				SELECT UserID, COUNT(*) AS cnt
+				FROM hits
+				GROUP BY UserID
+			),
+			p AS (
+				SELECT u.cnt
+				FROM u
+			)
+			SELECT SUM(cnt) AS total_cnt
+			FROM p
+		`
+		refNorm, err := runWithoutHook(t, mgr, normProjSQL, 16<<20)
+		if err != nil {
+			t.Fatalf("normProj ref failed: %v", err)
+		}
+		beforeHits := streamOuterGroupByHits.Load()
+		gotNorm := cb1b4QueryRows(t, db, normProjSQL)
+		if streamOuterGroupByHits.Load() <= beforeHits {
+			t.Fatalf("expected streaming path for normalized qualified projection CTE")
+		}
+		assertSQLRowsEqual(t, "norm_qualified_proj_cte", gotNorm, memTableToAnyRows(refNorm))
+
+		// 4. Exact-case GROUP BY and HAVING alias preservation ("X" vs "x").
+		gbCaseSQL := `
+			WITH u AS (
+				SELECT CounterID AS k, COUNT(*) AS cnt
+				FROM hits
+				GROUP BY CounterID
+			)
+			SELECT u.k % 5 AS "X", (u.k + 1) % 5 AS "x", COUNT(*) AS c
+			FROM u
+			GROUP BY "X", "x"
+			HAVING "X" >= 2
+			ORDER BY "X", "x"
+		`
+		refGBCase, err := runWithoutHook(t, mgr, gbCaseSQL, 16<<20)
+		if err != nil {
+			t.Fatalf("gbCase ref failed: %v", err)
+		}
+		gotGBCase := cb1b4QueryRows(t, db, gbCaseSQL)
+		assertSQLRowsEqual(t, "exact_case_groupby_having_X_x", gotGBCase, memTableToAnyRows(refGBCase))
+	})
 }

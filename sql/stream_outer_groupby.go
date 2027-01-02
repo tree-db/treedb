@@ -8,7 +8,6 @@ import (
 	"math"
 	"math/big"
 	"reflect"
-	"strings"
 	"sync/atomic"
 	"unsafe"
 
@@ -33,6 +32,7 @@ var (
 )
 
 type streamProjStage struct {
+	stmt      *SelectStmt
 	fromAlias string
 	fromName  string
 	filter    Expr
@@ -493,15 +493,16 @@ func matchStreamOuterPlan(ec *extendedExecCtx, stmt *SelectStmt) (*streamOuterPl
 		return nil, false
 	}
 
-	// Build CTE map for this statement only; decline if any CTE shadows or
-	// references pre-existing ec.ctes entries.
+	// Build CTE map for this statement only using exact CTE names (matching
+	// evalSelect's ec.ctes lookup); decline if any CTE shadows or references
+	// pre-existing ec.ctes entries.
 	cteMap := make(map[string]*CTEDef, len(stmt.With))
 	cteOrder := make(map[string]int, len(stmt.With))
 	for i, cte := range stmt.With {
 		if cte == nil || cte.Name == "" || cte.Query == nil {
 			return nil, false
 		}
-		key := strings.ToLower(cte.Name)
+		key := cte.Name
 		if _, dup := cteMap[key]; dup {
 			return nil, false
 		}
@@ -561,7 +562,7 @@ func matchStreamOuterPlan(ec *extendedExecCtx, stmt *SelectStmt) (*streamOuterPl
 		if br.Join != nil || len(br.ExtraJoins) > 0 || br.Unnest != nil {
 			return nil, false
 		}
-		if br.From.TableFunc != nil || br.From.Lateral {
+		if br.From.TableFunc != nil || br.From.Lateral || len(br.From.ColumnAliases) > 0 {
 			return nil, false
 		}
 		if !selectIsAggregateLike(br) {
@@ -576,7 +577,7 @@ func matchStreamOuterPlan(ec *extendedExecCtx, stmt *SelectStmt) (*streamOuterPl
 			if br.From.Subquery != nil || tailRef.Subquery != nil {
 				return nil, false
 			}
-			if !strings.EqualFold(br.From.Name, tailRef.Name) {
+			if br.From.Name != tailRef.Name {
 				return nil, false
 			}
 		}
@@ -603,7 +604,7 @@ func matchStreamOuterPlan(ec *extendedExecCtx, stmt *SelectStmt) (*streamOuterPl
 		if tailRef.Name == "" || len(cteMap) == 0 {
 			return nil, false
 		}
-		curName := strings.ToLower(tailRef.Name)
+		curName := tailRef.Name
 		curIdx := len(cteMap)
 		for {
 			cte, ok := cteMap[curName]
@@ -620,10 +621,13 @@ func matchStreamOuterPlan(ec *extendedExecCtx, stmt *SelectStmt) (*streamOuterPl
 			}
 			chain = append(chain, chainNode{cte: cte, stmt: cte.Query})
 			next := cte.Query.From
+			if len(next.ColumnAliases) > 0 {
+				return nil, false
+			}
 			if next.Subquery != nil || next.TableFunc != nil || next.Lateral ||
 				cte.Query.Join != nil || len(cte.Query.ExtraJoins) > 0 || cte.Query.Unnest != nil {
 				if next.Name != "" {
-					if _, isCTE := cteMap[strings.ToLower(next.Name)]; isCTE {
+					if _, isCTE := cteMap[next.Name]; isCTE {
 						return nil, false
 					}
 				}
@@ -632,7 +636,7 @@ func matchStreamOuterPlan(ec *extendedExecCtx, stmt *SelectStmt) (*streamOuterPl
 			if next.Name == "" {
 				return nil, false
 			}
-			nextKey := strings.ToLower(next.Name)
+			nextKey := next.Name
 			if _, isCTE := cteMap[nextKey]; !isCTE {
 				break
 			}
@@ -703,6 +707,7 @@ func matchStreamOuterPlan(ec *extendedExecCtx, stmt *SelectStmt) (*streamOuterPl
 			outCols = append([]string(nil), node.cte.Columns...)
 		}
 		ps := streamProjStage{
+			stmt:      s,
 			fromAlias: s.From.Alias,
 			fromName:  s.From.Name,
 			filter:    s.Where,
@@ -739,7 +744,7 @@ func isEligibleInnerGroupBy(ec *extendedExecCtx, s *SelectStmt, cteMap map[strin
 	if _, isCTE := ec.ctes[s.From.Name]; isCTE {
 		return false
 	}
-	if _, isLocalCTE := cteMap[strings.ToLower(s.From.Name)]; isLocalCTE {
+	if _, isLocalCTE := cteMap[s.From.Name]; isLocalCTE {
 		return false
 	}
 	// Must actually be a GROUP BY / aggregate query.
@@ -897,6 +902,9 @@ func compileStreamProjStages(stages []streamProjStage, inSchema *memTable, param
 		next.catalogCtx = cur.catalogCtx
 		next.sessionLookup = cur.sessionLookup
 		next.scalarTypes = scalarTypes
+		if len(st.outCol) != len(st.items) && st.stmt != nil {
+			next = normalizeDerivedMemTable(next, st.stmt)
+		}
 		out[i] = cs
 		cur = next
 	}
@@ -917,17 +925,18 @@ func compileStreamGroupStage(spec *streamGroupStageSpec, src *memTable, params [
 	out.limitExpr = stmt.Limit
 	out.offsetExpr = stmt.Offset
 
-	// Check source columns for alias resolution in GROUP BY.
+	// Check source columns and explicit SELECT aliases using exact spelling
+	// so quoted mixed-case aliases (e.g. "X" vs "x") never collide across
+	// GROUP BY, HAVING, or ORDER BY rewrites.
 	srcColSet := make(map[string]bool, len(src.columns))
 	for _, cn := range src.columns {
-		srcColSet[strings.ToLower(cn)] = true
+		srcColSet[cn] = true
 	}
 	explicitAliasExpr := make(map[string]Expr, len(stmt.Select))
 	exactAliasCounts := make(map[string]int, len(stmt.Select))
 	for _, item := range stmt.Select {
 		if item.Alias != "" {
-			low := strings.ToLower(item.Alias)
-			explicitAliasExpr[low] = item.Expr
+			explicitAliasExpr[item.Alias] = item.Expr
 			exactAliasCounts[item.Alias]++
 		}
 	}
@@ -944,10 +953,12 @@ func compileStreamGroupStage(spec *streamGroupStageSpec, src *memTable, params [
 			}
 			resolved = stmt.Select[pos-1].Expr
 		} else if id, ok := g.(*IdentExpr); ok && len(id.Parts) == 1 {
-			low := strings.ToLower(id.Parts[0])
-			if !srcColSet[low] {
-				if ae, found := explicitAliasExpr[low]; found {
-					resolved = ae
+			name := id.Parts[0]
+			if !srcColSet[name] {
+				if cnt := exactAliasCounts[name]; cnt == 1 {
+					resolved = explicitAliasExpr[name]
+				} else if cnt > 1 {
+					return nil, false
 				}
 			}
 		}
@@ -958,7 +969,8 @@ func compileStreamGroupStage(spec *streamGroupStageSpec, src *memTable, params [
 		out.groupKeyAlias[i] = fmt.Sprintf("__sog_gk_%d", i)
 	}
 
-	// Helper: check if e matches a GROUP BY expression or explicit SELECT alias for a GROUP BY expression.
+	// Helper: check if e matches a GROUP BY expression or unambiguous exact
+	// explicit SELECT alias for a GROUP BY expression.
 	findGroupKeyAlias := func(e Expr) (string, bool) {
 		for i, gk := range out.groupKeyExprs {
 			if reflect.DeepEqual(gk, e) {
@@ -966,9 +978,9 @@ func compileStreamGroupStage(spec *streamGroupStageSpec, src *memTable, params [
 			}
 		}
 		if id, ok := e.(*IdentExpr); ok && len(id.Parts) == 1 {
-			low := strings.ToLower(id.Parts[0])
-			if !srcColSet[low] {
-				if ae, found := explicitAliasExpr[low]; found {
+			name := id.Parts[0]
+			if !srcColSet[name] && exactAliasCounts[name] == 1 {
+				if ae, found := explicitAliasExpr[name]; found {
 					for i, gk := range out.groupKeyExprs {
 						if reflect.DeepEqual(gk, ae) {
 							return out.groupKeyAlias[i], true
@@ -993,10 +1005,12 @@ func compileStreamGroupStage(spec *streamGroupStageSpec, src *memTable, params [
 			return n, true
 		case *IdentExpr:
 			if allowAlias && len(n.Parts) == 1 {
-				low := strings.ToLower(n.Parts[0])
-				if !srcColSet[low] {
-					if ae, found := explicitAliasExpr[low]; found {
-						return rewrite(ae, false)
+				name := n.Parts[0]
+				if !srcColSet[name] {
+					if cnt := exactAliasCounts[name]; cnt == 1 {
+						return rewrite(explicitAliasExpr[name], false)
+					} else if cnt > 1 {
+						return nil, false
 					}
 				}
 			}
